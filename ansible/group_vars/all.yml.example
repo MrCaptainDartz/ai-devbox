@@ -52,7 +52,7 @@ ollama_enabled: true
 ollama_signin_required: false
 ollama_models:
   - deepseek-v4.1-flash:1017-cloud
-  - kimi-k3.1-pro:cloud
+  - ergo:cloud
 
 inference_gateway_enabled: true
 inference_gateway_port: 4000
@@ -62,7 +62,8 @@ inference_gateway_models:
   - alias: fast-cloud
     model: "ollama_chat/deepseek-v4.1-flash:1017-cloud"
   - alias: deep-cloud
-    model: "ollama_chat/kimi-k3.1-pro:cloud"
+    model: "ollama_chat/ergo:cloud"
+    input: ["text"]
 inference_gateway_debug_logging: false
 inference_gateway_log_prompts: false
 

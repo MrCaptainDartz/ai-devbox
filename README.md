@@ -130,7 +130,7 @@ cd ../ansible && ansible-playbook -i inventory/inventory.yml playbook.yml && ans
    ssh paseo@<vm> "devbox-import --url https://github.com/owner/repo.git"
    ssh paseo@<vm> "devbox-import --sync [forge/Owner/name]"
    ```
-3. **Create workspaces** (capped by `devbox_workspace_max_sandboxes`, default `12`; idle workers auto-stop after `devbox_workspace_idle_stop_hours`, default `4`h):
+3. **Create workspaces** (bounded by available SSH ports, host free disk `>= 15 GiB`, and free RAM `>= 2 GiB`; idle workers auto-stop after `devbox_workspace_idle_stop_hours`, default `4`h):
    - **Profiles** (toolbar icon picker; sidebar badges `WORKER`, `LAN`, `BOT`, `HOST`):
      - **`Worker`**: standalone Git clone + Docker microVM, no LAN or Paseo control.
      - **`Worker (LAN)`**: adds operator-chosen RFC1918 rules (network icon picker; defaults to `private`). Bots request these via `devbox_create_lan_workspace`, which triggers an in-chat approval card where you can edit, approve, or deny the rules.
@@ -138,7 +138,7 @@ cd ../ansible && ansible-playbook -i inventory/inventory.yml playbook.yml && ans
    - **Branches**: use the pencil button to name a **Branch off** branch, **Check out** to keep an existing branch name, or **Project directory** to inherit the mirror's branch on the latest forge commit.
    - **HTTP previews**: open the **Preview** panel (globe icon) on a Worker to forward a microVM port to `127.0.0.1:2400-2499` and view it in Paseo Desktop's Browser tab. Stop previews when finished (active tunnels keep the worker out of idle auto-stop).
    - **Interactive Pi**: `rpiv-ask-user-question` is enabled by default for human sessions (toggleable in the composer) and always disabled on bot-spawned agents.
-   - **Archiving**: archiving stops the microVM, revokes its relay key, and keeps up to `devbox_workspace_max_archived` (default `8`) restorable archives.
+   - **Archiving**: archiving stops the microVM, revokes its relay key, and keeps up to `devbox_workspace_max_archived` (default `40`) restorable archives. If host free disk drops below `devbox_workspace_min_free_disk_gb` at creation time, the oldest archives are evicted automatically down to `devbox_workspace_min_archived` (default `4`).
 4. **Manual inspection / maintenance**:
    ```bash
    ssh paseo@<vm> "sudo -n -u devbox devbox-workspace ls"

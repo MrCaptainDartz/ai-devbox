@@ -10,13 +10,16 @@ IMPORTS_DIR="$ROOT/_imports"
 LOCK_FILE="$ROOT/.lock"
 BASE={{ devbox_workspace_ssh_port_base }}
 SPAN={{ devbox_workspace_ssh_port_span }}
-DOCKER_GB={{ devbox_workspace_docker_disk_gb }}
-CPUS={{ devbox_workspace_cpus | default(4) }}
-BOT_CPUS={{ devbox_workspace_bot_cpus | default(2) }}
-MEMORY_MB={{ devbox_workspace_memory_mb }}
-BOT_MEMORY_MB={{ devbox_workspace_bot_memory_mb | default(2048) }}
-MAX_SANDBOXES={{ devbox_workspace_max_sandboxes | default(12) }}
-MAX_ARCHIVED={{ devbox_workspace_max_archived | default(8) }}
+ROOT_DISK_GB={{ devbox_workspace_root_disk_gb | int }}
+DOCKER_GB={{ devbox_workspace_docker_disk_gb | int }}
+CPUS={{ devbox_workspace_cpus | int }}
+BOT_CPUS={{ devbox_workspace_bot_cpus | int }}
+MEMORY_MB={{ devbox_workspace_memory_mb | int }}
+BOT_MEMORY_MB={{ devbox_workspace_bot_memory_mb | int }}
+MIN_FREE_DISK_GB={{ devbox_workspace_min_free_disk_gb | int }}
+MIN_FREE_MEM_MB={{ devbox_workspace_min_free_mem_mb | int }}
+MAX_ARCHIVED={{ devbox_workspace_max_archived | int }}
+MIN_ARCHIVED={{ devbox_workspace_min_archived | int }}
 LAN_ENABLED={{ '1' if (devbox_workspace_lan_enabled | default(true)) else '0' }}
 PASEO_PORT={{ paseo_server_port | default(6767) }}
 RELAY_HOST=127.0.0.1
@@ -332,7 +335,8 @@ cmd_create() {
     die "instance '$instance' already exists under another repository or runtime entry" 2
   fi
 
-  assert_sandbox_quota
+  assert_host_mem
+  ensure_host_disk
 
   local port; port="$(pick_port)"
   local sb="$dir/.devbox" sessions="$dir/.devbox/sessions" clone="$dir/repo"
@@ -454,6 +458,7 @@ CONF
     --mount-dir "$clone:$clone" --mount-dir "$sessions:$sessions"
     "${docker_args[@]}" "${msb_mounts[@]}"
     --conf "$MSB_NETWORK_CONFIG"
+    --root-disk "${ROOT_DISK_GB}G"
     --net-default-egress deny --net-rule "$rules" "${dns_args[@]}" "${secret_args[@]}"
     --cpus "$cpus" --memory "${mem_mb}M"
   )
@@ -554,20 +559,72 @@ assert_not_creating() {
   fi
 }
 
-# Caller must hold flock 8 on $LOCK_FILE.
-assert_sandbox_quota() {
-  [ "$MAX_SANDBOXES" -gt 0 ] || return 0
-  local active_count=0 m m_dir
+avail_mem_mb() { awk '/^MemAvailable:/ { print int($2 / 1024); exit }' /proc/meminfo; }
+avail_disk_gb() {
+  local target="$ROOT"; [ -d "$target" ] || target="/"
+  df -Pk "$target" | awk 'NR==2 { print int($4 / 1048576) }'
+}
+
+# Prints archived instances eligible for eviction (oldest first), keeping the $1 newest.
+archived_evictable() {
+  local keep="$1"
+  local -a metas=()
+  local m out
   for m in "$ROOT"/*/*/*/meta.json; do
-    [ -e "$m" ] || continue
-    [[ "$m" == "$IMPORTS_DIR/"* ]] && continue
-    m_dir="$(dirname "$m")"
-    [ "$(meta_get '.archived // false' "$m_dir" 2>/dev/null || echo false)" = "true" ] && continue
-    active_count=$((active_count + 1))
+    [ -e "$m" ] && [[ "$m" != "$IMPORTS_DIR/"* ]] && metas+=("$m")
   done
-  if [ "$active_count" -ge "$MAX_SANDBOXES" ]; then
+  [ -n "${metas[0]:-}" ] || return 0
+  if ! out="$(jq -rs --argjson keep "$keep" '
+    map(select((.creating // false | not) and (.archived // false)))
+    | sort_by(.archivedAt // .created // "")
+    | .[0:([length - $keep, 0] | max)][].instance
+  ' "${metas[@]}" 8>&-)"; then
+    say "warning: failed to inspect archived metadata for eviction"
+    return 0
+  fi
+  [ -n "$out" ] && printf '%s\n' "$out"
+}
+
+# Caller must hold flock 8 on $LOCK_FILE; reserves 1 GiB startup RAM per concurrent creation in flight.
+assert_host_mem() {
+  [ "$MIN_FREE_MEM_MB" -gt 0 ] || return 0
+  local free_mb creating=0 m cpid
+  free_mb="$(avail_mem_mb)"
+  for m in "$ROOT"/*/*/*/meta.json; do
+    [ -e "$m" ] && [[ "$m" != "$IMPORTS_DIR/"* ]] || continue
+    [ "$(jq -r '.creating // false' "$m" 2>/dev/null || echo false)" = "true" ] || continue
+    cpid="$(jq -r '.creatorPid // 0' "$m" 2>/dev/null || echo 0)"
+    [[ "$cpid" =~ ^[0-9]+$ ]] && [ "$cpid" -gt 0 ] && kill -0 "$cpid" 2>/dev/null && creating=$((creating + 1))
+  done
+  local effective_mb=$(( ${free_mb:-0} - creating * 1024 ))
+  if [ "$effective_mb" -lt "$MIN_FREE_MEM_MB" ]; then
     exec 8>&- 2>/dev/null || true
-    die "sandbox limit reached ($active_count/$MAX_SANDBOXES non-archived) — archive an unused workspace first" 4
+    die "insufficient free host RAM (${free_mb:-0} MiB available, ${creating} creating, need >= ${MIN_FREE_MEM_MB} MiB) — stop or archive a running workspace first" 4
+  fi
+}
+
+# Caller must hold flock 8 on $LOCK_FILE; evicts oldest archives down to MIN_ARCHIVED if disk is low.
+ensure_host_disk() {
+  [ "$MIN_FREE_DISK_GB" -gt 0 ] || return 0
+  local free_gb; free_gb="$(avail_disk_gb)"
+  if [ "${free_gb:-0}" -lt "$MIN_FREE_DISK_GB" ]; then
+    local -a evictable=()
+    mapfile -t evictable < <(archived_evictable "$MIN_ARCHIVED")
+    local inst
+    for inst in "${evictable[@]}"; do
+      [ -n "$inst" ] || continue
+      say "free disk ${free_gb} GiB < ${MIN_FREE_DISK_GB} GiB: evicting oldest archive $inst (keeping >= $MIN_ARCHIVED)"
+      if _destroy_unlocked "$inst"; then
+        free_gb="$(avail_disk_gb)"
+        [ "${free_gb:-0}" -ge "$MIN_FREE_DISK_GB" ] && break
+      else
+        say "warning: failed to evict $inst"
+      fi
+    done
+  fi
+  if [ "${free_gb:-0}" -lt "$MIN_FREE_DISK_GB" ]; then
+    exec 8>&- 2>/dev/null || true
+    die "insufficient free disk space (${free_gb:-0} GiB available, need >= ${MIN_FREE_DISK_GB} GiB) — archive or destroy unused workspaces" 4
   fi
 }
 
@@ -645,25 +702,14 @@ cmd_archive() {
 
   # Evict oldest archived sandboxes beyond MAX_ARCHIVED (also purges leftovers when MAX_ARCHIVED=0).
   local max_keep=$(( MAX_ARCHIVED > 0 ? MAX_ARCHIVED : 0 ))
-  local -a metas=()
-  local m evict_list old_inst
-  for m in "$ROOT"/*/*/*/meta.json; do
-    [ -e "$m" ] && [[ "$m" != "$IMPORTS_DIR/"* ]] && metas+=("$m")
+  local -a evictable=()
+  mapfile -t evictable < <(archived_evictable "$max_keep")
+  local old_inst
+  for old_inst in "${evictable[@]}"; do
+    [ -n "$old_inst" ] || continue
+    say "evicting oldest archived sandbox $old_inst (limit $max_keep)"
+    _destroy_unlocked "$old_inst" || say "warning: failed to evict $old_inst"
   done
-  if [ -n "${metas[0]:-}" ]; then
-    evict_list="$(jq -rs --argjson max "$max_keep" '
-      map(select((.creating // false | not) and (.archived // false)))
-      | sort_by(.archivedAt // .created // "")
-      | if length > $max then .[0:(length - $max)][].instance else empty end
-    ' "${metas[@]}" 8>&-)"
-    while IFS= read -r old_inst; do
-      [ -n "$old_inst" ] || continue
-      say "evicting oldest archived sandbox $old_inst (limit $max_keep)"
-      if ! _destroy_unlocked "$old_inst"; then
-        say "warning: failed to evict $old_inst"
-      fi
-    done <<< "$evict_list"
-  fi
   exec 8>&-
 }
 
@@ -685,12 +731,15 @@ cmd_resume() {
   assert_not_creating "$dir" "$instance"
   ensure_activity_dir "$dir"
 
+  local cur_state
+  cur_state="$("$MSB" list 2>/dev/null 8>&- | awk -v n="$instance" '$1 == n { print $3 }' || true)"
+  [[ "$cur_state" == "running" || "$cur_state" == "paused" ]] || assert_host_mem
+
   local forge was_archived prev_archived_at repo pub
   forge="$(meta_get .forge "$dir")"
   was_archived="$(meta_get '.archived // false' "$dir" 2>/dev/null || echo false)"
   prev_archived_at="$(meta_get '.archivedAt // ""' "$dir" 2>/dev/null || true)"
   if [ "$was_archived" = "true" ]; then
-    assert_sandbox_quota
     if [ "$forge" != "public" ] && [ "$forge" != "none" ]; then
       repo="$(meta_get .repo "$dir")"
       pub="$dir/.devbox/id_ed25519.pub"
@@ -784,6 +833,9 @@ cmd_doctor() {
   else
     say "  $MSB_NETWORK_CONFIG missing"; rc=3
   fi
+  say "capacity:"
+  say "  disk free: $(avail_disk_gb) GiB (min ${MIN_FREE_DISK_GB} GiB), RAM free: $(avail_mem_mb) MiB (min ${MIN_FREE_MEM_MB} MiB)"
+  say "  sizing: worker=${CPUS} vCPU / ${MEMORY_MB} MiB / root ${ROOT_DISK_GB}G / docker ${DOCKER_GB}G; archives=${MIN_ARCHIVED}..${MAX_ARCHIVED}"
   say "image:"
   local images_out
   images_out="$("$MSB" images 2>/dev/null || true)"

@@ -17,14 +17,19 @@ paseo_server_hostnames:
   - "devbox.local"
 
 devbox_msb_enabled: true
-devbox_workspace_max_sandboxes: 12
 devbox_workspace_lan_enabled: true
 devbox_workspace_idle_stop_hours: 4
-# Optional resource overrides (defaults shown):
-# devbox_workspace_cpus: 4
+# Optional resource & capacity overrides (defaults shown):
+# devbox_workspace_cpus: 4          # default: max(2, host vCPUs - 2)
 # devbox_workspace_bot_cpus: 2
-# devbox_workspace_memory_mb: 4096
+# devbox_workspace_memory_mb: 8192  # demand-paged ceiling per Worker
 # devbox_workspace_bot_memory_mb: 2048
+# devbox_workspace_root_disk_gb: 16
+# devbox_workspace_docker_disk_gb: 40
+# devbox_workspace_min_free_disk_gb: 15
+# devbox_workspace_min_free_mem_mb: 2048
+# devbox_workspace_max_archived: 40
+# devbox_workspace_min_archived: 4
 devbox_git_user_name: "Devbox Agent"
 devbox_git_user_email: "devbox-agent@local"
 # Optional internal root CA (PEM on control node) for self-hosted forges:

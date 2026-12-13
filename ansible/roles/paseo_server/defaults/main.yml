@@ -31,5 +31,6 @@ paseo_server_plugin_dir: /opt/paseo-plugins/paseo-msb
 paseo_server_wrap_binary: /usr/local/bin/devbox-wrap
 paseo_server_endpoint_key: "{{ dev_user_endpoint_key | default('/home/' ~ dev_name ~ '/.ssh/endpoint_ed25519') }}"
 
+paseo_server_memory_high: "70%"
 paseo_server_memory_max: "80%"
 paseo_server_tasks_max: 4096

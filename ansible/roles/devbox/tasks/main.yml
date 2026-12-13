@@ -3,7 +3,11 @@
   ansible.builtin.assert:
     that:
       - ansible_facts['architecture'] == 'x86_64'
-    fail_msg: "devbox pins linux-x86_64 assets; update URLs for {{ ansible_facts['architecture'] }}."
+      - (devbox_workspace_min_archived | int) >= 0
+      - (devbox_workspace_min_archived | int) <= (devbox_workspace_max_archived | int)
+    fail_msg: >-
+      Invalid devbox configuration (arch={{ ansible_facts['architecture'] }},
+      min_archived={{ devbox_workspace_min_archived }}, max_archived={{ devbox_workspace_max_archived }}).
 
 - name: Create the sandbox configuration directory
   ansible.builtin.file:

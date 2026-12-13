@@ -17,13 +17,16 @@ devbox_workspace_root: "/home/{{ devbox_msb_dev_name }}/work"
 devbox_workspace_helper: /usr/local/bin/devbox-workspace
 devbox_workspace_unit_dir: "/home/{{ devbox_msb_dev_name }}/.config/systemd/user"
 devbox_workspace_image: devbox/workspace:1
-devbox_workspace_cpus: 4
+devbox_workspace_cpus: "{{ [((ansible_facts['processor_vcpus'] | default(6)) | int) - 2, 2] | max }}"
 devbox_workspace_bot_cpus: 2
-devbox_workspace_memory_mb: 4096
+devbox_workspace_memory_mb: 8192
 devbox_workspace_bot_memory_mb: 2048
-devbox_workspace_docker_disk_gb: 20
-devbox_workspace_max_sandboxes: 12
-devbox_workspace_max_archived: 8
+devbox_workspace_root_disk_gb: 16
+devbox_workspace_docker_disk_gb: 40
+devbox_workspace_min_free_disk_gb: 15
+devbox_workspace_min_free_mem_mb: 2048
+devbox_workspace_max_archived: 40
+devbox_workspace_min_archived: 4
 devbox_workspace_idle_stop_hours: 4
 devbox_workspace_lan_enabled: true
 devbox_git_user_name: "Devbox Agent"

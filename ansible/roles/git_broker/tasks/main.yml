@@ -42,6 +42,43 @@
     label: "{{ item.name }}"
   when: git_broker_enabled | default(false)
 
+# Reject msb destination-group keywords, bad shapes, and duplicates across forge.host and api_hosts.
+- name: Assert forge host and api_hosts declarations are valid
+  vars:
+    api_hosts: "{{ forge.api_hosts | default([], false) }}"
+    msb_groups: ['any', 'host', 'meta', 'metadata', 'private', 'public', 'loopback', 'link-local', 'link_local', 'multicast', 'dns']
+  ansible.builtin.assert:
+    that:
+      - forge.host | lower not in msb_groups
+      - forge.host is not search('[\s,:]')
+      - api_hosts is not string
+      - api_hosts is not mapping
+      - api_hosts is sequence
+      - (api_hosts | map('lower') | unique | list | length) == (api_hosts | length)
+      - forge.host | lower not in (api_hosts | map('lower') | list)
+    fail_msg: >-
+      Invalid host or api_hosts on forge '{{ forge.name }}': host='{{ forge.host }}' must not be an
+      msb group keyword or contain whitespace/commas/colons, and api_hosts={{ api_hosts | to_json }}
+      must be a duplicate-free YAML list excluding forge.host.
+  loop: "{{ git_broker_forges }}"
+  loop_control:
+    loop_var: forge
+    label: "{{ forge.name }}"
+  when: git_broker_enabled | default(false)
+
+- name: Assert every forge API host is a qualified DNS name
+  ansible.builtin.assert:
+    that:
+      - item is string
+      - item is match('^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$')
+      - item is search('\.[A-Za-z][A-Za-z0-9-]*$')
+      - item | lower != 'host.microsandbox.internal'
+    fail_msg: >-
+      api_hosts entry {{ item | to_json }} must be a qualified DNS name (no scheme, port, wildcard,
+      IP literal, msb group keyword, or host.microsandbox.internal).
+  loop: "{{ git_broker_forges | map(attribute='api_hosts', default=[]) | flatten(levels=1) }}"
+  when: git_broker_enabled | default(false)
+
 - name: Assert every declared forge key is readable
   ansible.builtin.assert:
     that:
@@ -176,7 +213,7 @@
 # Forge coordinates and pinned relay host key used by devbox-workspace.
 - name: Declare the forges for the workspace helper
   ansible.builtin.copy:
-    content: "{% for forge in git_broker_forges %}{{ forge.name }} {{ forge.host }} {{ forge.port | default(22) }} {{ forge.ssh_user | default('git') }}\n{% endfor %}"
+    content: "{% for forge in git_broker_forges %}{{ forge.name }} {{ forge.host }} {{ forge.port | default(22) }} {{ forge.ssh_user | default('git') }}{% if forge.api_hosts | default([]) | length > 0 %} {{ forge.api_hosts | map('lower') | join(',') }}{% endif %}{{ '\n' }}{% endfor %}"
     dest: /etc/devbox/forges.detail
     owner: root
     group: "{{ git_broker_sandbox_user }}"

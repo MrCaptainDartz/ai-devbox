@@ -61,7 +61,9 @@ inference_gateway_models:
 inference_gateway_debug_logging: false
 inference_gateway_log_prompts: false
 
-# Forge entries: { name, host, port, ssh_user, key_src, api_token_src, host_key, lfs_base }.
+# Forge entries: { name, host, port, ssh_user, key_src, api_token_src, host_key, lfs_base, api_hosts }.
+# api_hosts extends the same token to API hostnames of the same provider/account
+# (e.g. [api.github.com] on the github.com entry). It does not restrict token permissions.
 git_broker_enabled: true
 git_broker_ssh_port: 2222
 git_broker_forges: []

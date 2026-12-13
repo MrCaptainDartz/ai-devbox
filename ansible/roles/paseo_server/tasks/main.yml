@@ -334,6 +334,7 @@
   loop:
     - paseo-plugin.json
     - shared/projects.ts
+    - shared/git.ts
     - shared/lan.ts
     - shared/previews.ts
     - index.client.tsx

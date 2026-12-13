@@ -26,6 +26,7 @@ RELAY_KEY_HELPER={{ devbox_relay_key_helper | quote }}
 HOST_ALIAS=host.microsandbox.internal
 TOKEN_DIR=/etc/devbox
 PI_MODELS_FILE=/etc/devbox/pi-models.json
+MSB_NETWORK_CONFIG={{ devbox_msb_network_config | quote }}
 SHARED_GROUP={{ devbox_shared_group | quote }}
 ENDPOINT_KEY={{ devbox_orchestrator_endpoint_key | quote }}
 export MSB_LIBKRUNFW_PATH={{ devbox_msb_libkrunfw | quote }}
@@ -240,16 +241,17 @@ checkout_branch() {
   local clone="$1" branch="$2" sha="$3" fetch_env="${4:-}"
   if [ -n "$sha" ]; then
     if ! safe_git -C "$clone" cat-file -e "$sha^{commit}" 2>/dev/null; then
+      local why="commit $sha is not available from the forge; push it and Sync the project, then retry"
       if [ -n "$fetch_env" ]; then
-        GIT_SSH_COMMAND="$fetch_env" git -c core.hooksPath=/dev/null -C "$clone" fetch --quiet origin "$sha" >&2 || die "commit $sha not found" 3
+        GIT_SSH_COMMAND="$fetch_env" git -c core.hooksPath=/dev/null -C "$clone" fetch --quiet origin "$sha" >&2 || die "$why" 3
       else
-        GIT_TERMINAL_PROMPT=0 safe_git -C "$clone" -c http.followRedirects=false fetch --quiet origin "$sha" >&2 || die "commit $sha not found" 3
+        GIT_TERMINAL_PROMPT=0 safe_git -C "$clone" -c http.followRedirects=false fetch --quiet origin "$sha" >&2 || die "$why" 3
       fi
     fi
     safe_git -C "$clone" checkout --quiet -B "$branch" "$sha"
   else
-    sha="$(safe_git -C "$clone" rev-parse HEAD)"
-    safe_git -C "$clone" checkout --quiet -B "$branch"
+    sha="$(safe_git -C "$clone" rev-parse --verify --quiet "refs/remotes/origin/$branch^{commit}" 2>/dev/null || safe_git -C "$clone" rev-parse HEAD)"
+    safe_git -C "$clone" checkout --quiet -B "$branch" "$sha"
   fi
   printf '%s' "$sha"
 }
@@ -274,6 +276,7 @@ cmd_create() {
   [ -n "$instance" ] || usage
   instance_ok "$instance" || die "instance must match [a-z0-9][a-z0-9-]*" 2
   [ -z "$sha" ] || sha_ok "$sha" || die "sha must be 7 to 40 lowercase hex characters" 2
+  [ -r "$MSB_NETWORK_CONFIG" ] || die "missing msb network config $MSB_NETWORK_CONFIG" 3
 
   local lan_allow_json="[]"
   if [ "$mode" = "worker-lan" ]; then
@@ -305,6 +308,8 @@ cmd_create() {
       [ -n "$repo" ] && repo_ok "$repo" || die "repo must be owner/name (letters, digits, '.', '_', '-')" 2
     fi
     branch="$(printf '%s' "${branch:-task-$instance}" | tr -c 'A-Za-z0-9._/-' '-')"
+    git check-ref-format --branch "$branch" >/dev/null 2>&1 \
+      || die "invalid branch name '$branch' (git check-ref-format rejects it)" 2
     owner="${repo%%/*}"; name="${repo#*/}"
   fi
 
@@ -351,7 +356,7 @@ cmd_create() {
 
   local -a msb_mounts=() secret_args=() docker_args=() dns_args=(--dns-nameserver 127.0.0.53)
   local cpus="$CPUS" mem_mb="$MEMORY_MB" no_rebind=0
-  local rules="allow@public:tcp:443,allow@host:tcp:{{ inference_gateway_port | default(4000) }},allow@dns"
+  local rules="allow@public,allow@host:tcp:{{ inference_gateway_port | default(4000) }},allow@dns"
 
   if [ "$mode" = "bot" ]; then
     mkdir -p "$clone"
@@ -393,13 +398,23 @@ Host git-broker
 CONF
     msb_mounts+=(--mount-file "$key:/root/.ssh/id_ed25519" --mount-file "$sb/known_hosts:/root/.ssh/known_hosts" --mount-file "$sb/ssh_config:/root/.ssh/config")
 
-    local fhost; fhost="$(forge_detail "$forge" 2 || true)"
+    local fhost fapi_hosts secret_hosts api_host
+    fhost="$(forge_detail "$forge" 2 || true)"
+    fapi_hosts="$(forge_detail "$forge" 5 || true)"
+    fapi_hosts="${fapi_hosts//[[:space:]]/}"
     [ -n "$fhost" ] || die "forge '$forge' has no host in /etc/devbox/forges.detail" 3
     rules="$rules,allow@host:tcp:$RELAY_PORT,allow@$fhost:tcp:443"
+    secret_hosts="$fhost${fapi_hosts:+,$fapi_hosts}"
+    if [ -n "$fapi_hosts" ]; then
+      local -a api_hosts=()
+      IFS=',' read -r -a api_hosts <<< "$fapi_hosts"
+      for api_host in "${api_hosts[@]}"; do [ -n "$api_host" ] && rules="$rules,allow@$api_host:tcp:443"; done
+    fi
     # Internal forge hostnames need private DNS answers for their RFC1918 addresses.
     no_rebind=1
+    # --tls-intercept blocks QUIC/HTTP3 on intercepted ports by default so HTTPS falls back to TCP for token substitution.
     if [ -r "$TOKEN_DIR/$forge.token" ]; then
-      secret_args+=(--tls-intercept --secret "FORGE_TOKEN:passthrough=$HOST_ALIAS@$fhost" --secret-violation-action block-and-log)
+      secret_args+=(--tls-intercept --secret "FORGE_TOKEN:passthrough=$HOST_ALIAS@$secret_hosts" --secret-violation-action block-and-log)
     else
       say "warning: $TOKEN_DIR/$forge.token absent — booting without forge API token"
     fi
@@ -438,6 +453,7 @@ CONF
     "$MSB" create "$IMAGE" --name "$instance"
     --mount-dir "$clone:$clone" --mount-dir "$sessions:$sessions"
     "${docker_args[@]}" "${msb_mounts[@]}"
+    --conf "$MSB_NETWORK_CONFIG"
     --net-default-egress deny --net-rule "$rules" "${dns_args[@]}" "${secret_args[@]}"
     --cpus "$cpus" --memory "${mem_mb}M"
   )
@@ -762,6 +778,12 @@ cmd_doctor() {
   fi
   say "forges:"
   for f in "$TOKEN_DIR"/*.token; do [ -e "$f" ] && say "  $(basename "$f" .token): token present"; done
+  say "network config:"
+  if [ -r "$MSB_NETWORK_CONFIG" ]; then
+    say "  $MSB_NETWORK_CONFIG present"
+  else
+    say "  $MSB_NETWORK_CONFIG missing"; rc=3
+  fi
   say "image:"
   local images_out
   images_out="$("$MSB" images 2>/dev/null || true)"

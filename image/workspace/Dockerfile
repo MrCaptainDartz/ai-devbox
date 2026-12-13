@@ -9,6 +9,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update -qq \
  && apt-get install -y -qq --no-install-recommends \
       bash ca-certificates coreutils curl fd-find file git git-lfs gnupg iputils-ping jq less libcap2-bin \
+      iproute2 traceroute bind9-dnsutils netcat-openbsd tcpdump lsof wget rsync \
       openssh-client procps python3 python3-venv python3-pip \
       ripgrep unzip nano xz-utils build-essential make \
       docker.io containerd iptables \

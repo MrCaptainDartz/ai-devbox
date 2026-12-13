@@ -34,6 +34,14 @@ check docker     docker --version
 check fd         fd --version
 check jq         jq --version
 check ping       ping -V
+check ip         ip -Version
+check traceroute traceroute --version
+check dig        dig -v
+check nc         sh -c 'command -v nc'
+check tcpdump    tcpdump --version
+check lsof       lsof -v
+check wget       wget --version
+check rsync      rsync --version
 
 if [ "${1:-}" = "--json" ]; then
   for name in "${!results[@]}"; do

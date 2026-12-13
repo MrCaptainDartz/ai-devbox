@@ -17,7 +17,6 @@ import {
   Icon,
   Modal,
   ScrollView,
-  Select,
   SidebarRow,
   TextInput,
   Toggle,
@@ -25,9 +24,10 @@ import {
   WorkspaceRowBadge,
 } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { useEffect, useMemo, useRef, useState, useCallback, type ReactNode } from "react";
+import { KeyboardAvoidingView, Modal as RNModal, Platform, Pressable, Text, useWindowDimensions, View } from "react-native";
 import { LAN_ENABLED, WORK_ROOT } from "./shared/config";
+import { sanitizeBranchName } from "./shared/git";
 import { listLanRequestsRpc, parseLanRules, resolveLanRequestRpc, validateLanRules, type LanApprovalRequest } from "./shared/lan";
 import { listPreviewsRpc, startPreviewRpc, stopPreviewRpc } from "./shared/previews";
 import { deleteProjectRpc, importProjectRpc, listProjectsRpc, syncProjectsRpc } from "./shared/projects";
@@ -40,10 +40,12 @@ const BOT_PREFIX = `${NORMALIZED_WORK_ROOT}/_bot/`;
 const WORK_PREFIX = `${NORMALIZED_WORK_ROOT}/`;
 const COMMON_PREVIEW_PORTS = [3000, 5173, 8000, 8080] as const;
 
-const PROFILE_OPTIONS: readonly { value: SandboxProfile; label: string; description: string }[] = [
-  { value: "worker", label: "Worker", description: "Git + Docker microVM, no Paseo control or LAN access" },
-  ...(LAN_ENABLED ? [{ value: "worker-lan" as const, label: "Worker (LAN)", description: "Worker microVM with controlled RFC1918 LAN access" }] : []),
-  { value: "bot", label: "Bot", description: "MicroVM with Paseo MCP control & /projects:ro, no git keys" },
+const PROFILE_OPTIONS: readonly { value: SandboxProfile; label: string; description: string; icon: string; warning?: boolean }[] = [
+  { value: "worker", label: "Worker", description: "Git + Docker microVM, no Paseo control or LAN access", icon: "Shield" },
+  ...(LAN_ENABLED
+    ? [{ value: "worker-lan" as const, label: "Worker (LAN)", description: "Worker microVM with controlled RFC1918 LAN access", icon: "ShieldAlert", warning: true }]
+    : []),
+  { value: "bot", label: "Bot", description: "MicroVM with Paseo MCP control & /projects:ro, no git keys", icon: "Bot" },
 ];
 
 const errMsg = (err: unknown): string => (err instanceof Error ? err.message : String(err));
@@ -76,6 +78,7 @@ function PillButton({
   disabled,
   flex,
   accessibilityLabel,
+  iconTint,
   onPress,
 }: {
   c: Colors;
@@ -86,15 +89,17 @@ function PillButton({
   disabled?: boolean;
   flex?: boolean;
   accessibilityLabel?: string;
+  iconTint?: string;
   onPress: () => void;
 }) {
   const bg = variant === "primary" ? c.accent : variant === "danger" ? c.statusDanger : variant === "outline" ? "transparent" : variant === "surface" ? c.surface1 : c.surface2;
   const fg = variant === "primary" || variant === "danger" ? c.accentForeground : variant === "dangerText" ? c.statusDanger : c.foreground;
-  const iconColor = variant === "outline" || variant === "surface" ? c.foregroundMuted : fg;
+  const iconColor = iconTint ?? (variant === "outline" || variant === "surface" ? c.foregroundMuted : fg);
   const hasBorder = variant === "outline" || variant === "surface";
-  const padX = !label ? 7 : size === "xs" ? 10 : size === "sm" ? 14 : 16;
-  const padY = !label ? 7 : size === "xs" ? 5 : size === "sm" ? 7 : 10;
+  const padX = !label ? 6 : size === "xs" ? 10 : size === "sm" ? 14 : 16;
+  const padY = !label ? 6 : size === "xs" ? 5 : size === "sm" ? 7 : 10;
   const fontSize = size === "xs" ? 12 : size === "sm" ? 13 : 14;
+  const iconSize = !label ? (size === "xs" ? 14 : 16) : size === "xs" ? 12 : 14;
   return (
     <Pressable
       accessibilityRole="button"
@@ -114,7 +119,7 @@ function PillButton({
         opacity: disabled ? 0.45 : pressed && !hasBorder ? 0.85 : 1,
       })}
     >
-      {icon ? <Icon name={icon} size={size === "xs" ? 12 : 14} color={iconColor} /> : null}
+      {icon ? <Icon name={icon} size={iconSize} color={iconColor} /> : null}
       {label ? (
         <Text style={{ color: fg, fontSize, fontWeight: variant === "primary" || variant === "danger" ? "600" : "500" }} numberOfLines={1}>
           {label}
@@ -124,38 +129,306 @@ function PillButton({
   );
 }
 
-function SandboxProfileField() {
-  const nw = useNewWorkspace();
-  const explicit = nw.metadata["paseo-msb.profile"];
-  const defaultProfile: SandboxProfile = nw.project?.name === "bot" ? "bot" : "worker";
-  const value: SandboxProfile =
-    explicit === "bot" || explicit === "worker" || (LAN_ENABLED && explicit === "worker-lan") ? explicit : defaultProfile;
+type AnchorRect = { x: number; y: number; width: number; height: number };
+
+function useAnchoredEditor(locked = false) {
+  const [open, setOpen] = useState(false);
+  const [anchor, setAnchor] = useState<AnchorRect | null>(null);
+  const triggerRef = useRef<View>(null);
+  const lockedRef = useRef(locked);
+  lockedRef.current = locked;
+
+  const show = useCallback(() => {
+    const node = triggerRef.current;
+    if (!node?.measureInWindow) { setAnchor(null); setOpen(true); return; }
+    node.measureInWindow((x, y, width, height) => {
+      setAnchor(width > 0 && height > 0 ? { x, y, width, height } : null);
+      setOpen(true);
+    });
+  }, []);
+
+  const close = useCallback(() => setOpen(false), []);
+  const dismiss = useCallback(() => { if (!lockedRef.current) setOpen(false); }, []);
+  return { open, anchor, triggerRef, show, close, dismiss };
+}
+
+// RNModal avoids clipping inside the composer toolbar.
+function AnchoredEditor({ c, anchor, sheet, onClose, children }: { c: Colors; anchor: AnchorRect | null; sheet: boolean; onClose: () => void; children: ReactNode }) {
+  const { width: viewportWidth, height: viewportHeight } = useWindowDimensions();
+  const [cardHeight, setCardHeight] = useState(0);
+  const width = Math.min(320, Math.max(220, viewportWidth - 24));
+  const maxHeight = Math.max(160, Math.min(viewportHeight - 24, Math.round(viewportHeight * 0.6)));
+  const left = anchor
+    ? Math.max(12, Math.min(anchor.x + anchor.width - width, viewportWidth - width - 12))
+    : (viewportWidth - width) / 2;
+  const top = anchor
+    ? Math.max(12, Math.min(anchor.y + anchor.height + 6, viewportHeight - (cardHeight || 180) - 12))
+    : Math.max(12, (viewportHeight - (cardHeight || 180)) / 2);
+
+  useEffect(() => {
+    if (Platform.OS !== "web") return;
+    const target = globalThis as typeof globalThis & {
+      addEventListener?: (type: string, listener: (event: { key?: string }) => void) => void;
+      removeEventListener?: (type: string, listener: (event: { key?: string }) => void) => void;
+    };
+    const onKeyDown = (event: { key?: string }) => { if (event.key === "Escape") onClose(); };
+    target.addEventListener?.("keydown", onKeyDown);
+    return () => target.removeEventListener?.("keydown", onKeyDown);
+  }, [onClose]);
+
+  // Bottom sheet lifts above the mobile keyboard; desktop uses the anchored card.
+  const position = sheet
+    ? { left: 12, right: 12, bottom: 12 }
+    : { top, left, width };
 
   return (
-    <Select
-      title="Sandbox profile"
-      icon="Shield"
+    <RNModal transparent visible animationType="none" onRequestClose={onClose} statusBarTranslucent>
+      <KeyboardAvoidingView behavior={Platform.OS === "ios" ? "padding" : undefined} style={{ flex: 1 }}>
+        <View style={{ flex: 1 }}>
+          <Pressable
+            accessibilityLabel="Close editor"
+            onPress={onClose}
+            style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0 }}
+          />
+          <View
+            onLayout={(event) => setCardHeight(event.nativeEvent.layout.height)}
+            style={{
+              position: "absolute",
+              ...position,
+              maxHeight,
+              backgroundColor: c.surface1,
+              borderColor: c.border,
+              borderWidth: 1,
+              borderRadius: 12,
+              padding: 10,
+              overflow: "hidden",
+              elevation: 24,
+              shadowColor: "#000",
+              shadowOpacity: 0.25,
+              shadowRadius: 16,
+              shadowOffset: { width: 0, height: 6 },
+            }}
+          >
+            <ScrollView style={{ flexGrow: 0, flexShrink: 1 }} contentContainerStyle={{ gap: 8 }} keyboardShouldPersistTaps="handled">
+              {children}
+            </ScrollView>
+          </View>
+        </View>
+      </KeyboardAvoidingView>
+    </RNModal>
+  );
+}
+
+function InlineEditorInput({ c, value, onChangeText, placeholder, color, onSubmit, disabled }: {
+  c: Colors;
+  value: string;
+  onChangeText: (value: string) => void;
+  placeholder: string;
+  color: string;
+  onSubmit: () => void;
+  disabled?: boolean;
+}) {
+  return (
+    <TextInput
       value={value}
-      options={PROFILE_OPTIONS}
-      onValueChange={({ value: next }) => {
-        if (next === "worker-lan") {
-          const existing = nw.metadata["paseo-msb.lanAllow"];
-          const lanAllow = Array.isArray(existing) && existing.length > 0 ? existing : ["private"];
-          void nw.setMetadata({ "paseo-msb.profile": next, "paseo-msb.lanAllow": lanAllow });
-        } else {
-          void nw.setMetadata({ "paseo-msb.profile": next, "paseo-msb.lanAllow": null });
-        }
+      onChangeText={onChangeText}
+      onSubmitEditing={onSubmit}
+      placeholder={placeholder}
+      placeholderTextColor={c.foregroundMuted}
+      autoCapitalize="none"
+      autoCorrect={false}
+      autoFocus
+      editable={!disabled}
+      returnKeyType="done"
+      style={{
+        color,
+        backgroundColor: "transparent",
+        borderWidth: 0,
+        paddingHorizontal: 0,
+        paddingVertical: 8,
+        fontSize: 12,
+        ...(Platform.OS === "web" ? { outlineWidth: 0, outlineColor: "transparent" } : {}),
       }}
     />
   );
 }
 
-function LanScopeField({ theme }: PluginNewWorkspaceItemProps) {
+function EditorActions({ c, saving, left, onCancel, onApply }: {
+  c: Colors;
+  saving: boolean;
+  left?: ReactNode;
+  onCancel: () => void;
+  onApply: () => void;
+}) {
+  return (
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+      {left}
+      <View style={{ flex: 1 }} />
+      <PillButton c={c} label="Cancel" variant="secondary" size="xs" disabled={saving} onPress={onCancel} />
+      <PillButton c={c} label="Apply" variant="primary" size="xs" disabled={saving} onPress={onApply} />
+    </View>
+  );
+}
+
+function SandboxProfileField({ theme, layout }: PluginNewWorkspaceItemProps) {
   const c = theme.colors;
   const nw = useNewWorkspace();
-  const [open, setOpen] = useState(false);
-  const [draft, setDraft] = useState("private");
+  const toast = useToast();
+  const [saving, setSaving] = useState(false);
+  const editor = useAnchoredEditor(saving);
+  const explicit = nw.metadata["paseo-msb.profile"];
+  const defaultProfile: SandboxProfile = nw.project?.name === "bot" ? "bot" : "worker";
+  const value: SandboxProfile =
+    explicit === "bot" || explicit === "worker" || (LAN_ENABLED && explicit === "worker-lan") ? explicit : defaultProfile;
+  const yellow = c.statusWarning ?? c.accent;
+  const visual = PROFILE_OPTIONS.find((option) => option.value === value) ?? PROFILE_OPTIONS[0];
+
+  const selectProfile = async (next: SandboxProfile) => {
+    if (saving) return;
+    setSaving(true);
+    try {
+      const existing = nw.metadata["paseo-msb.lanAllow"];
+      const lanAllow = next === "worker-lan" ? (Array.isArray(existing) && existing.length > 0 ? existing : ["private"]) : null;
+      await nw.setMetadata({ "paseo-msb.profile": next, "paseo-msb.lanAllow": lanAllow });
+      editor.close();
+    } catch (err) {
+      toast.error(errMsg(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <View ref={editor.triggerRef} collapsable={false}>
+      <PillButton
+        c={c}
+        icon={visual.icon}
+        iconTint={visual.warning ? yellow : c.foregroundMuted}
+        size="xs"
+        accessibilityLabel={`Sandbox profile: ${visual.label}`}
+        onPress={editor.show}
+      />
+      {editor.open ? (
+        <AnchoredEditor c={c} anchor={editor.anchor} sheet={layout.compact || layout.platform !== "web"} onClose={editor.dismiss}>
+          {PROFILE_OPTIONS.map((option) => {
+            const selected = option.value === value;
+            return (
+              <Pressable
+                key={option.value}
+                accessibilityRole="button"
+                accessibilityLabel={`${option.label}: ${option.description}`}
+                disabled={saving}
+                onPress={() => void selectProfile(option.value)}
+                style={({ pressed }) => ({
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 8,
+                  paddingHorizontal: 8,
+                  paddingVertical: 7,
+                  borderRadius: 8,
+                  backgroundColor: selected || pressed ? c.surface2 : "transparent",
+                })}
+              >
+                <Icon
+                  name={option.icon}
+                  size={14}
+                  color={option.warning ? yellow : selected ? c.foreground : c.foregroundMuted}
+                />
+                <Text
+                  style={{
+                    flex: 1,
+                    color: selected ? c.foreground : c.foregroundMuted,
+                    fontSize: 12,
+                    fontWeight: selected ? "600" : "500",
+                  }}
+                >
+                  {option.label}
+                </Text>
+                {selected ? <Icon name="Check" size={13} color={c.foregroundMuted} /> : null}
+              </Pressable>
+            );
+          })}
+        </AnchoredEditor>
+      ) : null}
+    </View>
+  );
+}
+
+function BranchNameField({ theme, layout }: PluginNewWorkspaceItemProps) {
+  const c = theme.colors;
+  const nw = useNewWorkspace();
+  const [draft, setDraft] = useState(nw.branch ?? "");
   const [err, setErr] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const editor = useAnchoredEditor(saving);
+
+  useEffect(() => { if (!editor.open) setDraft(nw.branch ?? ""); }, [nw.branch, editor.open]);
+  if (nw.isolation !== "worktree" || nw.baseRef?.type === "change-request") return null;
+
+  const saved = nw.branch ?? "";
+  const custom = saved.trim().length > 0;
+  const normalized = sanitizeBranchName(draft);
+  const invalidMsg = draft.trim() === "HEAD" ? "'HEAD' is reserved by Git." : "Use at least one letter, digit, '.', '_' or '-'.";
+  const yellow = c.statusWarning ?? c.accent;
+  const showEditor = () => {
+    setDraft(nw.branch ?? "");
+    setErr(null);
+    editor.show();
+  };
+  const apply = async () => {
+    if (saving) return;
+    if (draft.trim() && !normalized) { setErr(invalidMsg); return; }
+    setSaving(true);
+    setErr(null);
+    try {
+      await nw.setBranch(normalized || null);
+      editor.close();
+    } catch (error) {
+      setErr(errMsg(error));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <View ref={editor.triggerRef} collapsable={false}>
+      <PillButton
+        c={c}
+        icon="Pencil"
+        iconTint={custom ? yellow : c.foregroundMuted}
+        size="xs"
+        accessibilityLabel={custom ? `Branch off name: ${saved}` : "Name the Branch off branch"}
+        onPress={showEditor}
+      />
+      {editor.open ? (
+        <AnchoredEditor c={c} anchor={editor.anchor} sheet={layout.compact || layout.platform !== "web"} onClose={editor.dismiss}>
+          <InlineEditorInput
+            c={c}
+            value={draft}
+            onChangeText={(value) => { setDraft(value); if (err) setErr(null); }}
+            onSubmit={() => void apply()}
+            placeholder="Branch off name (empty = auto)"
+            color={normalized ? yellow : c.foregroundMuted}
+            disabled={saving}
+          />
+          {draft.trim() && normalized !== draft.trim() ? (
+            <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{normalized ? `Branch: ${normalized}` : invalidMsg}</Text>
+          ) : null}
+          {err ? <Text style={{ color: c.statusDanger, fontSize: 11 }}>{err}</Text> : null}
+          <EditorActions c={c} saving={saving} onCancel={editor.dismiss} onApply={() => void apply()} />
+        </AnchoredEditor>
+      ) : null}
+    </View>
+  );
+}
+
+function LanScopeField({ theme, layout }: PluginNewWorkspaceItemProps) {
+  const c = theme.colors;
+  const nw = useNewWorkspace();
+  const [draft, setDraft] = useState("");
+  const [err, setErr] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const editor = useAnchoredEditor(saving);
 
   if (!LAN_ENABLED || nw.metadata["paseo-msb.profile"] !== "worker-lan") return null;
 
@@ -164,52 +437,72 @@ function LanScopeField({ theme }: PluginNewWorkspaceItemProps) {
     Array.isArray(rawRules) && rawRules.every((r) => typeof r === "string") && rawRules.length > 0
       ? (rawRules as string[])
       : ["private"];
-  const summary = currentRules.length === 1 ? currentRules[0] : `${currentRules[0]} +${currentRules.length - 1}`;
-
-  const apply = () => {
-    const parsed = parseLanRules(draft);
+  const custom = currentRules.length !== 1 || currentRules[0] !== "private";
+  const yellow = c.statusWarning ?? c.accent;
+  const draftCustom = draft.trim().length > 0 && draft.trim() !== "private";
+  const showEditor = () => {
+    setDraft(custom ? currentRules.join(", ") : "");
+    setErr(null);
+    editor.show();
+  };
+  const apply = async (value: string = draft) => {
+    if (saving) return;
+    const parsed = value.trim() ? parseLanRules(value) : ["private"];
     const problem = validateLanRules(parsed);
     if (problem) { setErr(problem); return; }
-    void nw.setMetadata({ "paseo-msb.lanAllow": parsed });
+    setSaving(true);
     setErr(null);
-    setOpen(false);
+    try {
+      await nw.setMetadata({ "paseo-msb.lanAllow": parsed });
+      editor.close();
+    } catch (error) {
+      setErr(errMsg(error));
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
-    <>
+    <View ref={editor.triggerRef} collapsable={false}>
       <PillButton
         c={c}
         icon="Network"
-        label={`LAN: ${summary}`}
-        variant="surface"
+        iconTint={custom ? yellow : c.foregroundMuted}
         size="xs"
-        onPress={() => { setDraft(currentRules.join(", ")); setErr(null); setOpen(true); }}
+        accessibilityLabel={`LAN scope: ${currentRules.join(", ")}`}
+        onPress={showEditor}
       />
-
-      <Modal title="LAN egress scope" open={open} onOpenChange={setOpen}>
-        <Modal.Content>
-          <View style={{ gap: 14 }}>
-            <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>
-              Allowed RFC1918 targets (comma-separated). Use <Text style={{ color: c.foreground, fontWeight: "600" }}>private</Text> for the full LAN, or narrow rules such as <Text style={{ color: c.foreground }}>10.20.53.0/24:tcp:22</Text> or <Text style={{ color: c.foreground }}>10.20.53.3:icmp</Text>.
-            </Text>
-            <TextInput
-              value={draft}
-              onChangeText={(v) => { setDraft(v); if (err) setErr(null); }}
-              placeholder="private, 10.20.53.0/24:tcp:22, 10.20.53.3:icmp"
-              placeholderTextColor={c.foregroundMuted}
-              autoCapitalize="none"
-              autoCorrect={false}
-              style={textInputStyle(c)}
-            />
-            {err ? <Text style={{ color: c.statusDanger, fontSize: 12 }}>{err}</Text> : null}
-            <View style={{ flexDirection: "row", gap: 10 }}>
-              <PillButton c={c} label="All LAN (private)" variant="secondary" size="md" flex onPress={() => { setDraft("private"); setErr(null); }} />
-              <PillButton c={c} label="Apply" variant="primary" size="md" flex onPress={apply} />
-            </View>
-          </View>
-        </Modal.Content>
-      </Modal>
-    </>
+      {editor.open ? (
+        <AnchoredEditor c={c} anchor={editor.anchor} sheet={layout.compact || layout.platform !== "web"} onClose={editor.dismiss}>
+          <InlineEditorInput
+            c={c}
+            value={draft}
+            onChangeText={(value) => { setDraft(value); if (err) setErr(null); }}
+            onSubmit={() => void apply()}
+            placeholder="private | IP/CIDR[:icmp|tcp|udp[:port]]"
+            color={err ? c.statusDanger : draftCustom ? yellow : c.foregroundMuted}
+            disabled={saving}
+          />
+          {err ? <Text style={{ color: c.statusDanger, fontSize: 11 }}>{err}</Text> : null}
+          <EditorActions
+            c={c}
+            saving={saving}
+            left={
+              <PillButton
+                c={c}
+                label="Private"
+                variant="secondary"
+                size="xs"
+                disabled={saving}
+                onPress={() => { setDraft(""); void apply(""); }}
+              />
+            }
+            onCancel={editor.dismiss}
+            onApply={() => void apply()}
+          />
+        </AnchoredEditor>
+      ) : null}
+    </View>
   );
 }
 
@@ -308,7 +601,7 @@ function LanApprovalFooter({ agentId, host, theme }: PluginChatFooterItemProps) 
                   setDrafts((prev) => ({ ...prev, [req.id]: text }));
                   if (err) setErrors(({ [req.id]: _drop, ...rest }) => rest);
                 }}
-                placeholder="private, 10.20.53.0/24:tcp:22, 10.20.53.3:icmp"
+                placeholder="private, 10.1.1.1:tcp:22, 10.1.1.2:icmp"
                 placeholderTextColor={c.foregroundMuted}
                 autoCapitalize="none"
                 autoCorrect={false}
@@ -738,6 +1031,7 @@ export default function contribute(client: PluginClientContext) {
   };
 
   const disposers = [
+    client.addNewWorkspaceItem({ id: "branch-name", Component: BranchNameField }),
     client.addNewWorkspaceItem({ id: "sandbox-profile", Component: SandboxProfileField }),
     ...(LAN_ENABLED
       ? [

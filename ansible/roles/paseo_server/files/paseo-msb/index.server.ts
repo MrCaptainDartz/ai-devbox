@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { defineAgentTool, type PluginLaunchWrap, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { RUNTIME_CONFIG } from "./server/config";
+import { branchNameFromRef, sanitizeBranchName } from "./shared/git";
 import {
   listLanRequestsRpc,
   normalizeLanRules,
@@ -178,8 +179,7 @@ function parseRepoOrigin(originUrl: string, forges: DeclaredForge[]): { forge: s
   throw new Error(`Unsupported origin URL '${trimmed}': must match a declared forge or https:// URL.`);
 }
 
-const sanitizeBranch = (raw: string | undefined, fallback: string): string =>
-  (raw ?? "").trim().replace(/[^A-Za-z0-9._/-]+/g, "-").replace(/^[-./]+|[-./]+$/g, "") || fallback;
+const sanitizeBranch = (raw: string | undefined, fallback: string): string => sanitizeBranchName(raw) || fallback;
 
 function sanitizeSlug(raw: string | undefined, fallback: string): string {
   const cleaned = (raw ?? "").trim().replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[-.]+|[-.]+$/g, "");
@@ -618,7 +618,7 @@ const createLanWorkspaceTool = defineAgentTool({
     project: z.string().regex(PROJECT_ID_RE).describe("Imported project id matching /projects/<forge>/<owner>/<name>."),
     lanAllow: z
       .array(z.string().trim().min(1)).min(1).max(16)
-      .describe("Narrowest RFC1918 allow rules needed: 'private' or IP/CIDR, optionally with ':icmp' / ':icmpv4' / ':tcp' / ':udp' or ':(tcp|udp):<port[-port]>' (e.g. ['10.20.53.3:icmp', '10.20.53.0/24:tcp:22'])."),
+      .describe("Narrowest RFC1918 allow rules needed: 'private' or IP/CIDR, optionally with ':icmp' / ':icmpv4' / ':tcp' / ':udp' or ':(tcp|udp):<port[-port]>' (e.g. ['10.1.1.2:icmp', '10.1.1.0/24:tcp:22'])."),
     reason: z.string().trim().min(3).max(400).describe("Short explanation of why LAN access is needed (displayed to the operator)."),
     branch: z.string().trim().min(1).max(120).optional().describe("New Git branch name for this workspace."),
     baseBranch: z.string().trim().min(1).max(120).optional().describe("Base branch, tag, or commit ref from the mirrored repo."),
@@ -730,7 +730,11 @@ export default function contribute(server: PluginServerContext) {
         if (existing) return { ...request, metadata: { ...(request.metadata ?? {}), "paseo-msb": sandboxMeta(existing) } };
       } else if (request.source.kind === "worktree") {
         projectId = request.source.projectId;
-        requestedBranch = request.source.branchName ?? request.source.worktreeSlug;
+        // `branchName` names a NEW branch; a checkout keeps the branch it selected.
+        requestedBranch =
+          request.source.action === "checkout"
+            ? branchNameFromRef(request.source.refName) ?? request.source.worktreeSlug
+            : request.source.branchName ?? request.source.worktreeSlug;
         requestedRef = request.source.refName ?? request.source.baseBranch;
         if (request.source.cwd) {
           sourcePath = resolve(request.source.cwd);
@@ -804,6 +808,10 @@ export default function contribute(server: PluginServerContext) {
           if (parsedOrigin.repo && parsedOrigin.repo !== `${expectedOwner}/${expectedName}`) {
             throw new Error(`[paseo-msb] Origin repo '${parsedOrigin.repo}' does not match project path '${expectedOwner}/${expectedName}'.`);
           }
+          if (request.source.kind === "directory") {
+            const currentBranch = await safeHostGit(realSource, ["symbolic-ref", "--quiet", "--short", "HEAD"]).catch(() => "");
+            if (currentBranch) requestedBranch = currentBranch;
+          }
           if (requestedRef) {
             try {
               sha = await safeHostGit(realSource, ["rev-parse", "--verify", "--end-of-options", `${requestedRef}^{commit}`]);
@@ -849,11 +857,9 @@ export default function contribute(server: PluginServerContext) {
       state[record.projectRoot] = record;
       writeState(state);
 
-      const resolvedTitle = request.title ?? (requestedBranch ? recordBranch : undefined);
       return {
         ...request,
         source: { kind: "directory" as const, path: record.projectRoot, ...(projectId ? { projectId } : {}) },
-        ...(resolvedTitle ? { title: resolvedTitle } : {}),
         metadata: { ...(request.metadata ?? {}), "paseo-msb": sandboxMeta(record) },
       };
     }),

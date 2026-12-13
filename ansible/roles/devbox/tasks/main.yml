@@ -23,6 +23,18 @@
   vars:
     pi_models_base_url: "http://host.microsandbox.internal:{{ inference_gateway_port | default(4000) }}/v1"
 
+# Return network failures on policy denial instead of synthetic HTTP 403s (which look like origin auth errors).
+- name: Configure msb HTTP denial behavior
+  ansible.builtin.copy:
+    content: |
+      network:
+        http:
+          deny_response: false
+    dest: "{{ devbox_msb_network_config }}"
+    owner: root
+    group: "{{ devbox_msb_dev_name }}"
+    mode: '0640'
+
 - name: Look for each forge's API token
   ansible.builtin.stat:
     path: "{{ item.api_token_src }}"

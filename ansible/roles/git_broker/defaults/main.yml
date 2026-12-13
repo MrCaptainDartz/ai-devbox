@@ -23,5 +23,6 @@ git_broker_sessions_dir: "{{ git_broker_config_dir }}/sessions"
 git_broker_lfs_placeholder: '$MSB_FORGE_TOKEN'
 git_broker_lfs_expiry_seconds: 3600
 
-# Forge entries: { name, host, port, ssh_user, key_src, api_token_src, host_key, lfs_base }.
+# Forge entries: { name, host, port, ssh_user, key_src, api_token_src, host_key, lfs_base, api_hosts }.
+# api_hosts must belong to the same provider/account as host: the same token is substituted there.
 git_broker_forges: []

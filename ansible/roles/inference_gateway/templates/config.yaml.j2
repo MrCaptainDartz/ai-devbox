@@ -50,3 +50,7 @@ litellm_settings:
   # Message content never reaches a logging callback.
   turn_off_message_logging: true
 {% endif %}
+
+general_settings:
+  # Loopback-only proxy (127.0.0.1:4000) with no admin DB so limited risk
+  dangerously_permit_weak_or_unset_master_key: true

@@ -49,8 +49,7 @@ Proxmox VE VM (Ubuntu, cpu_type = host → /dev/kvm)
 │   ├── Dockerfile
 │   ├── devbox-warmup.sh            Background dockerd startup inside workers
 │   ├── settings.json               Default Pi packages & model settings
-│   ├── verify-tools.sh             Build-time & live audit toolchain verification
-│   └── virtiofs-xattr-shim.c       Minimal LD_PRELOAD shim for `ls` on virtiofs
+│   └── verify-tools.sh             Build-time & live audit toolchain verification
 └── ansible/
     ├── playbook.yml                Main provisioning playbook
     ├── audit.yml                   Read-only security & health audit

@@ -1,6 +1,6 @@
 ---
 devbox_msb_enabled: true
-devbox_msb_version: "0.7.16"
+devbox_msb_version: "0.8.5"
 devbox_msb_release_url: "https://github.com/superradcompany/microsandbox/releases/download/v{{ devbox_msb_version }}"
 devbox_msb_binary_asset: msb-linux-x86_64
 devbox_msb_libkrunfw_asset: libkrunfw-linux-x86_64.so

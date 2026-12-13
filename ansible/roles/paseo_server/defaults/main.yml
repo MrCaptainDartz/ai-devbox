@@ -7,15 +7,15 @@ paseo_server_service_name: paseo-server
 paseo_server_config_dir: /etc/paseo
 
 # Keep aligned with NODE_VERSION in image/workspace/Dockerfile.
-paseo_server_node_version: "22.23.5"
-paseo_server_node_sha256: "cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8"
+paseo_server_node_version: "22.24.0"
+paseo_server_node_sha256: "d97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2"
 paseo_server_node_url: "https://nodejs.org/dist/v{{ paseo_server_node_version }}/node-v{{ paseo_server_node_version }}-linux-x64.tar.xz"
 paseo_server_node_root: /opt/node
 paseo_server_npm_prefix: "{{ paseo_server_user_home }}/.npm-global"
 paseo_server_bin: "{{ paseo_server_npm_prefix }}/bin/paseo"
 paseo_server_download_dir: /var/cache/paseo-server
-paseo_server_version: "0.21.1"
-paseo_server_pi_version: "1.8.0"
+paseo_server_version: "0.21.2"
+paseo_server_pi_version: "1.10.0"
 
 paseo_server_listen_list: "127.0.0.1:{{ paseo_server_port }}"
 paseo_server_hostnames:

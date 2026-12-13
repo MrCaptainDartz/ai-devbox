@@ -26,7 +26,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-key="$(cd "$SRC" && sha256sum Dockerfile settings.json devbox-warmup.sh verify-tools.sh virtiofs-xattr-shim.c | sha256sum | awk '{print $1}')"
+key="$(cd "$SRC" && sha256sum Dockerfile settings.json devbox-warmup.sh verify-tools.sh | sha256sum | awk '{print $1}')"
 
 image_loaded() {
   sudo -u "$SANDBOX_USER" -H env MSB_LIBKRUNFW_PATH="$MSB_LIBKRUNFW" \
@@ -55,7 +55,7 @@ fi
 say "building $TAG (inputs ${key:0:12})"
 cd "$SRC"
 build_args=()
-[ "$MODE" = always ] && build_args=(--build-arg "PI_REFRESH=$(date -u +%Y%m%dT%H%M%SZ)")
+[ "$MODE" = always ] && build_args=(--pull=newer --no-cache)
 buildah bud --network host --format oci "${build_args[@]}" -t "$TAG" . >&2
 rm -f "$TAR"
 buildah push "$TAG" "oci-archive:${TAR}" >/dev/null
@@ -71,7 +71,6 @@ digest="$(printf '%s\n' "$inspect_out" | awk '$1 == "Digest:" { d = $2 } END { p
 [ -n "$digest" ] || { say "loaded, but msb reports no digest"; exit 3; }
 
 mkdir -p "$STATE"
-grep -E '^ARG [A-Z_]+_VERSION=' "$SRC/Dockerfile" | sed 's/^ARG //' > "${STATE}/versions.txt" || true
 printf '{}\n' > "${STATE}/resolved.json"
 resolved="$(buildah from "$TAG" 2>/dev/null || true)"
 if [ -n "$resolved" ]; then
@@ -83,10 +82,8 @@ fi
 # All jq options must precede the filter expression.
 jq -n --arg key "$key" --arg tag "$TAG" --arg digest "$digest" \
       --arg built "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg mode "$MODE" \
-      --rawfile versions "${STATE}/versions.txt" \
       --rawfile resolved "${STATE}/resolved.json" \
       '{key: $key, tag: $tag, digest: $digest, built: $built, mode: $mode,
-        versions: ($versions | split("\n") | map(select(length > 0))),
         resolved: ($resolved | try fromjson catch {})}' > "${MANIFEST}.tmp"
 mv -f "${MANIFEST}.tmp" "$MANIFEST"
 

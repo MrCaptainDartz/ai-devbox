@@ -1,4 +1,4 @@
-# IAC AI Devbox
+# AI Devbox
 
 OpenTofu + Ansible to provision a **Proxmox VE** VM as a 24/7 **AI development hub** built around **Paseo** and **microsandbox (`msb`)**.
 

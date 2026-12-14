@@ -1,5 +1,11 @@
 ---
 
+- name: Generate ECDSA P-384 SSH host key
+  ansible.builtin.command:
+    cmd: "ssh-keygen -q -t ecdsa -b 384 -N '' -f /etc/ssh/ssh_host_ecdsa_p384_key"
+    creates: /etc/ssh/ssh_host_ecdsa_p384_key
+  notify: Restart SSH service
+
 - name: Deploy SSH global security hardening configuration (first-match-wins before cloud-init)
   ansible.builtin.template:
     src: 99-security-hardening.conf.j2

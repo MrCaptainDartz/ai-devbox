@@ -31,6 +31,9 @@ TCPKeepAlive no
 ClientAliveInterval {{ security_hardening_ssh_client_alive_interval }}
 ClientAliveCountMax {{ security_hardening_ssh_client_alive_count_max }}
 
+# Serve only the ECDSA P-384 host key (drop default 256-bit Ed25519/P-256 and RSA host keys).
+HostKey /etc/ssh/ssh_host_ecdsa_p384_key
+
 # Keep OpenSSH defaults (so future PQ algorithms activate automatically) while dropping weak/P-256-only fallbacks.
 KexAlgorithms -ecdh-sha2-nistp256,curve25519-sha256,curve25519-sha256@libssh.org
 Ciphers -aes128-*,aes192-*,*-ctr

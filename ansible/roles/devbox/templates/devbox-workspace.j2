@@ -377,8 +377,8 @@ cmd_create() {
     sha="$(checkout_branch "$clone" "$branch" "$sha")"
     docker_args=(--mount-owned "/var/lib/docker:kind=disk,size=${DOCKER_GB}G")
   else
-    local key="$sb/id_ed25519"
-    ssh-keygen -q -t ed25519 -N '' -C "devbox-session:$instance" -f "$key"
+    local key="$sb/id_ecdsa"
+    ssh-keygen -q -t ecdsa -b 384 -N '' -C "devbox-session:$instance" -f "$key"
     sudo -n "$RELAY_KEY_HELPER" add "$instance" "$forge" "$repo.git" "$key.pub" >&2 || die "could not register session key" 3
     MADE_SESSION="$instance"
 
@@ -395,12 +395,12 @@ Host git-broker
     HostName $HOST_ALIAS
     Port $RELAY_PORT
     User git-broker
-    IdentityFile ~/.ssh/id_ed25519
+    IdentityFile ~/.ssh/id_ecdsa
     IdentitiesOnly yes
     UserKnownHostsFile ~/.ssh/known_hosts
     StrictHostKeyChecking yes
 CONF
-    msb_mounts+=(--mount-file "$key:/root/.ssh/id_ed25519" --mount-file "$sb/known_hosts:/root/.ssh/known_hosts" --mount-file "$sb/ssh_config:/root/.ssh/config")
+    msb_mounts+=(--mount-file "$key:/root/.ssh/id_ecdsa" --mount-file "$sb/known_hosts:/root/.ssh/known_hosts" --mount-file "$sb/ssh_config:/root/.ssh/config")
 
     local fhost fapi_hosts secret_hosts api_host
     fhost="$(forge_detail "$forge" 2 || true)"
@@ -507,13 +507,13 @@ cmd_import() {
   forge_exists "$forge" || die "forge '$forge' is not declared" 2
 
   local slug="imp$(date +%s)$$"; slug="${slug:0:28}"
-  local staging="$IMPORTS_DIR/$slug" key="$IMPORTS_DIR/$slug/id_ed25519" clone="$IMPORTS_DIR/$slug/repo"
+  local staging="$IMPORTS_DIR/$slug" key="$IMPORTS_DIR/$slug/id_ecdsa" clone="$IMPORTS_DIR/$slug/repo"
   mkdir -p "$staging"
   ROLLBACK=1; MADE_DIR="$staging"
   chgrp "$SHARED_GROUP" "$IMPORTS_DIR" "$staging"
   chmod 0750 "$IMPORTS_DIR" "$staging"
 
-  ssh-keygen -q -t ed25519 -N '' -C "devbox-import:$slug" -f "$key"
+  ssh-keygen -q -t ecdsa -b 384 -N '' -C "devbox-import:$slug" -f "$key"
   sudo -n "$RELAY_KEY_HELPER" add "$slug" "$forge" "$repo.git" "$key.pub" >&2 || die "could not register import key" 3
   MADE_SESSION="$slug"
 
@@ -742,7 +742,8 @@ cmd_resume() {
   if [ "$was_archived" = "true" ]; then
     if [ "$forge" != "public" ] && [ "$forge" != "none" ]; then
       repo="$(meta_get .repo "$dir")"
-      pub="$dir/.devbox/id_ed25519.pub"
+      pub="$dir/.devbox/id_ecdsa.pub"
+      [ -f "$pub" ] || pub="$dir/.devbox/id_ed25519.pub"
       [ -f "$pub" ] || { exec 8>&-; die "missing relay public key for archived instance $instance" 3; }
       sudo -n "$RELAY_KEY_HELPER" add "$instance" "$forge" "$repo.git" "$pub" >&2 8>&- \
         || { exec 8>&-; die "could not re-register relay key for $instance" 3; }

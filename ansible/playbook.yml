@@ -65,7 +65,7 @@
         - name: Generate the missing account keys
           ansible.builtin.command:
             cmd: >-
-              ssh-keygen -q -t ed25519 -N '' -C devbox-{{ item.item.name }}
+              ssh-keygen -q -t ecdsa -b 384 -N '' -C devbox-{{ item.item.name }}
               -f {{ item.item.key_src }}
             creates: "{{ item.item.key_src }}"
           loop: "{{ git_broker_forge_keys.results | selectattr('stat.exists', 'equalto', false) | list }}"

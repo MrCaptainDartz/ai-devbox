@@ -151,7 +151,7 @@
 
 - name: Generate the broker host key
   ansible.builtin.command:
-    cmd: "ssh-keygen -q -t ed25519 -N '' -C {{ git_broker_service_name }} -f {{ git_broker_host_key }}"
+    cmd: "ssh-keygen -q -t ecdsa -b 384 -N '' -C {{ git_broker_service_name }} -f {{ git_broker_host_key }}"
     creates: "{{ git_broker_host_key }}"
   when: git_broker_enabled | default(false)
   notify: Restart git broker

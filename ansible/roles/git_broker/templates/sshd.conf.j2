@@ -25,3 +25,8 @@ AcceptEnv GIT_PROTOCOL
 # The only possible source is this VM: the penalty would lock the agent out of its own broker.
 PerSourcePenalties no
 LogLevel VERBOSE
+
+# Keep OpenSSH PQ defaults (mlkem768x25519-sha256, sntrup761x25519-sha512) while dropping weak/256-bit-only fallbacks.
+KexAlgorithms -ecdh-sha2-nistp256,curve25519-sha256,curve25519-sha256@libssh.org
+Ciphers -aes128-*,aes192-*,*-ctr
+MACs -*sha1*,umac-64*,hmac-sha2-256,hmac-sha2-512,umac-128@openssh.com

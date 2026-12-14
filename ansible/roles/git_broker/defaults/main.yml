@@ -13,7 +13,7 @@ git_broker_bin_dir: "{{ git_broker_root }}/bin"
 git_broker_relay: "{{ git_broker_bin_dir }}/relay"
 git_broker_relay_key_helper: /usr/local/sbin/devbox-relay-key
 git_broker_config_dir: /etc/git-broker
-git_broker_host_key: "{{ git_broker_config_dir }}/ssh_host_ed25519_key"
+git_broker_host_key: "{{ git_broker_config_dir }}/ssh_host_ecdsa_key"
 git_broker_sshd_conf: "{{ git_broker_config_dir }}/sshd.conf"
 git_broker_known_hosts: "{{ git_broker_config_dir }}/known_hosts"
 git_broker_authorized_keys: "{{ git_broker_config_dir }}/authorized_keys"

@@ -756,6 +756,11 @@ function ProjectsSidebarItem({ currentScreen, openScreen }: PluginSidebarItemPro
   );
 }
 
+const FORGE_LABELS: Record<string, string> = { all: "All", public: "Public", github: "GitHub", gitlab: "GitLab" };
+function forgeLabel(name: string): string {
+  return FORGE_LABELS[name] ?? (name ? name[0].toUpperCase() + name.slice(1) : name);
+}
+
 function ProjectsScreen({ theme, host, layout }: PluginScreenProps) {
   const c = theme.colors;
   const toast = useToast();
@@ -862,7 +867,7 @@ function ProjectsScreen({ theme, host, layout }: PluginScreenProps) {
                   style={{ backgroundColor: active ? c.surface2 : "transparent", paddingHorizontal: 14, paddingVertical: 5, borderRadius: 999 }}
                 >
                   <Text style={{ color: active ? c.foreground : c.foregroundMuted, fontSize: 13, fontWeight: active ? "600" : "500" }}>
-                    {tab === "all" ? "All" : tab === "public" ? "Public" : tab}
+                    {forgeLabel(tab)}
                   </Text>
                 </Pressable>
               );
@@ -883,7 +888,7 @@ function ProjectsScreen({ theme, host, layout }: PluginScreenProps) {
           <View style={{ borderColor: c.border, borderWidth: 1, borderRadius: 12, padding: 32, alignItems: "center", gap: 10 }}>
             <Icon name="FolderGit2" size={24} color={c.foregroundMuted} />
             <Text style={{ color: c.foreground, fontSize: 14, fontWeight: "600" }}>
-              {projects.length === 0 ? "No projects imported yet" : `No ${filter} projects`}
+              {projects.length === 0 ? "No projects imported yet" : `No ${forgeLabel(filter)} projects`}
             </Text>
             <Text style={{ color: c.foregroundMuted, fontSize: 13, textAlign: "center" }}>
               Imported repos are cloned via git-broker and mounted read-only at /projects for bots.
@@ -925,7 +930,7 @@ function ProjectsScreen({ theme, host, layout }: PluginScreenProps) {
 
                   <View style={{ flexDirection: "row", alignItems: "center", justifyContent: layout.compact ? "flex-end" : "flex-start", gap: 8 }}>
                     <View style={{ backgroundColor: c.surface1, borderColor: c.border, borderWidth: 1, borderRadius: 999, paddingHorizontal: 10, paddingVertical: 3 }}>
-                      <Text style={{ color: isDeclaredForge ? c.statusSuccess : c.foregroundMuted, fontSize: 12, fontWeight: "500" }}>{p.forge}</Text>
+                      <Text style={{ color: isDeclaredForge ? c.statusSuccess : c.foregroundMuted, fontSize: 12, fontWeight: "500" }}>{forgeLabel(p.forge)}</Text>
                     </View>
                     <PillButton c={c} icon="Copy" variant="outline" accessibilityLabel={`Copy /projects/${p.id}`} onPress={() => void handleCopyBotPath(p.id)} />
                     <PillButton c={c} icon="RefreshCw" label={syncingId === p.id ? "Syncing…" : "Sync"} variant="surface" size="xs" disabled={busy} onPress={() => syncMut.mutate(p.id)} />
@@ -959,7 +964,7 @@ function ProjectsScreen({ theme, host, layout }: PluginScreenProps) {
                       style={{ flex: 1, minWidth: 100, alignItems: "center", backgroundColor: active ? c.surface2 : "transparent", borderRadius: 7, paddingVertical: 7, paddingHorizontal: 10 }}
                     >
                       <Text style={{ color: active ? c.foreground : c.foregroundMuted, fontSize: 13, fontWeight: active ? "600" : "500" }}>
-                        {s === "public" ? "Public HTTPS" : s}
+                        {s === "public" ? "Public HTTPS" : forgeLabel(s)}
                       </Text>
                     </Pressable>
                   );

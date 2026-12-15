@@ -8,6 +8,7 @@ ROOT={{ devbox_workspace_root | quote }}
 PROJECTS_ROOT={{ paseo_server_repos_root | default('/home/' ~ dev_name ~ '/projects') | quote }}
 IMPORTS_DIR="$ROOT/_imports"
 LOCK_FILE="$ROOT/.lock"
+SSH_HOST={{ devbox_workspace_ssh_host | quote }}
 BASE={{ devbox_workspace_ssh_port_base }}
 SPAN={{ devbox_workspace_ssh_port_span }}
 ROOT_DISK_GB={{ devbox_workspace_root_disk_gb | int }}
@@ -205,6 +206,19 @@ ensure_activity_dir() {
   rm -f "$1/.devbox/sessions/.paseo_active" 2>/dev/null || true
 }
 port_free() { [ -z "$(ss -H -ltn "sport = :$1" 2>/dev/null)" ]; }
+
+# Wait until msb ssh serve and guest sshd emit an SSH banner on loopback.
+wait_ssh_ready() {
+  local instance="$1" port="$2" i
+  for ((i = 0; i < 40; i++)); do
+    systemctl --user is-active --quiet "devbox-workspace@$instance" || return 1
+    if timeout 2 bash -c 'exec 3<>"/dev/tcp/$1/$2" && IFS= read -r -t 2 b <&3 && [[ "$b" == SSH-* ]]' _ "$SSH_HOST" "$port" 2>/dev/null; then
+      return 0
+    fi
+    sleep 0.25
+  done
+  return 1
+}
 
 pick_port() {
   local p m in_use
@@ -552,8 +566,7 @@ CONF
     > "$dir/meta.json.tmp" && mv -f "$dir/meta.json.tmp" "$dir/meta.json"
 
   systemctl --user start "devbox-workspace@$instance" >&2 || { journalctl --user -u "devbox-workspace@$instance" -n 20 >&2 || true; die "SSH endpoint failed to start" 3; }
-  sleep 1
-  systemctl --user is-active --quiet "devbox-workspace@$instance" || { journalctl --user -u "devbox-workspace@$instance" -n 20 >&2 || true; die "SSH endpoint is not up" 3; }
+  wait_ssh_ready "$instance" "$port" || { journalctl --user -u "devbox-workspace@$instance" -n 20 >&2 || true; die "SSH endpoint is not ready" 3; }
   ROLLBACK=0
   json_connection "$dir"
 }
@@ -832,8 +845,7 @@ cmd_resume() {
   fi
   sync_agy_auth "$instance" "$rmode" "$rroot" 8>&-
   systemctl --user start "devbox-workspace@$instance" >&2 8>&- || die "SSH endpoint failed to start for $instance" 3
-  sleep 1
-  systemctl --user is-active --quiet "devbox-workspace@$instance" 8>&- || die "SSH endpoint failed to come up for $instance" 3
+  wait_ssh_ready "$instance" "$(meta_get .port "$dir")" 8>&- || die "SSH endpoint did not become ready for $instance" 3
   touch "$dir/.devbox/last_active" 2>/dev/null || true
   ROLLBACK=0
   RESTORE_INST=""

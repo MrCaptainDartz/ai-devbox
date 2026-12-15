@@ -28,7 +28,10 @@ RELAY_KNOWN_HOSTS=/etc/devbox/relay_known_hosts
 RELAY_KEY_HELPER={{ devbox_relay_key_helper | quote }}
 HOST_ALIAS=host.microsandbox.internal
 TOKEN_DIR=/etc/devbox
+PI_ENABLED={{ '1' if ('pi' in (devbox_agents | default(['pi']))) else '0' }}
+AGY_ENABLED={{ '1' if ('antigravity' in (devbox_agents | default(['pi']))) else '0' }}
 PI_MODELS_FILE=/etc/devbox/pi-models.json
+AGY_AUTH_DIR={{ devbox_agy_auth_dir | quote }}
 MSB_NETWORK_CONFIG={{ devbox_msb_network_config | quote }}
 SHARED_GROUP={{ devbox_shared_group | quote }}
 ENDPOINT_KEY={{ devbox_orchestrator_endpoint_key | quote }}
@@ -211,6 +214,39 @@ pick_port() {
     fi
   done
   die "no free SSH port in $BASE-$((BASE + SPAN - 1))" 4
+}
+
+# Copy Antigravity OAuth tokens, onboarding marker, and workspace settings into the microVM.
+sync_agy_auth() {
+  [ "$AGY_ENABLED" = "1" ] || return 0
+  local instance="$1" mode="$2" workdir="$3"
+  local -a files=()
+  local f
+  for f in "$AGY_AUTH_DIR"/antigravity-oauth-token*; do
+    [ -r "$f" ] && files+=("$(basename "$f")")
+  done
+  if [ -n "${files[0]:-}" ]; then
+    tar -cf - -C "$AGY_AUTH_DIR" "${files[@]}" \
+      | "$MSB" exec "$instance" -- sh -c \
+        'set -e; d=/root/.gemini/antigravity-cli; mkdir -p "$d" && chmod 700 /root/.gemini "$d" && tar -xf - --no-same-owner -C "$d" && { [ -f "$d/antigravity-oauth-token" ] || [ ! -f "$d/antigravity-oauth-token-unified" ] || cp "$d/antigravity-oauth-token-unified" "$d/antigravity-oauth-token"; } && chmod 600 "$d"/antigravity-oauth-token*' >&2 \
+      || say "warning: failed to sync Antigravity credentials into $instance"
+  else
+    say "warning: $AGY_AUTH_DIR has no credentials — run 'sudo devbox-agy-login' on the host"
+  fi
+  local base_settings='{}'
+  [ -r "$AGY_AUTH_DIR/settings.json" ] && base_settings="$(jq -c 'if type=="object" then del(.trustedWorkspaces) else {} end' "$AGY_AUTH_DIR/settings.json" 2>/dev/null || echo '{}')"
+  local settings_json
+  settings_json="$(jq -cn --argjson base "$base_settings" --arg dir "$workdir" --arg mode "$mode" '
+    $base
+    | .trustedWorkspaces = ((.trustedWorkspaces // []) + ["/workspace", $dir] | map(select(length > 0)) | unique)
+    | if $mode == "bot" then
+        .permissions = ((.permissions // {}) | .deny = (((.deny // []) + ["read_url(*)", "execute_url(*)", "download_url(*)"]) | unique))
+      else . end
+  ')"
+  printf '%s\n' "$settings_json" \
+    | "$MSB" exec "$instance" -- sh -c \
+      'set -e; d=/root/.gemini/antigravity-cli; mkdir -p "$d/cache" && chmod 700 /root/.gemini "$d" "$d/cache"; [ -f "$d/cache/onboarding.json" ] || { printf "%s\n" "{\"consumerOnboardingComplete\":true,\"enterpriseOnboardingComplete\":false,\"onboardingComplete\":true}" > "$d/cache/onboarding.json" && chmod 600 "$d/cache/onboarding.json"; }; patch="$(cat)"; cur="{}"; [ -s "$d/settings.json" ] && cur="$(cat "$d/settings.json")"; jq -n --argjson cur "$cur" --argjson p "$patch" "(\$cur * \$p) | .trustedWorkspaces = (((\$cur.trustedWorkspaces // []) + (\$p.trustedWorkspaces // [])) | unique) | if \$p.permissions.deny then .permissions.deny = (((\$cur.permissions.deny // []) + \$p.permissions.deny) | unique) else . end" > "$d/settings.json.tmp" && chmod 600 "$d/settings.json.tmp" && mv -f "$d/settings.json.tmp" "$d/settings.json"' >&2 \
+    || say "warning: failed to write Antigravity settings in $instance"
 }
 
 # Inject FORGE_TOKEN via shell builtin (not external env) to avoid /proc/<pid>/cmdline exposure.
@@ -451,8 +487,10 @@ CONF
     chmod 2750 "$clone"
   fi
 
-  [ -r "$PI_MODELS_FILE" ] || die "missing Pi models catalog $PI_MODELS_FILE" 3
-  msb_mounts+=(--mount-file "$PI_MODELS_FILE:/root/.pi/agent/models.json:ro")
+  if [ "$PI_ENABLED" = "1" ]; then
+    [ -r "$PI_MODELS_FILE" ] || die "missing Pi models catalog $PI_MODELS_FILE" 3
+    msb_mounts+=(--mount-file "$PI_MODELS_FILE:/root/.pi/agent/models.json:ro")
+  fi
   local -a msb_cmd=(
     "$MSB" create "$IMAGE" --name "$instance"
     --mount-dir "$clone:$clone" --mount-dir "$sessions:$sessions"
@@ -471,6 +509,7 @@ CONF
     post_cmd="$post_cmd; nohup /usr/local/bin/devbox-warmup >/var/log/devbox-warmup.log 2>&1 </dev/null &"
   fi
   "$MSB" exec "$instance" -- sh -c "$post_cmd" _ "$clone" </dev/null >&2 || say "warning: post-boot setup failed in $instance"
+  sync_agy_auth "$instance" "$mode" "$clone"
 
   local image_digest
   image_digest="$("$MSB" image inspect "$IMAGE" 2>/dev/null | awk '$1 == "Digest:" { d = $2 } END { print d }' || true)"
@@ -761,10 +800,11 @@ cmd_resume() {
   list_out="$("$MSB" list 2>/dev/null 8>&- || true)"
   [ "$(printf '%s\n' "$list_out" | awk -v n="$instance" '$1 == n { print $3 }')" = "running" ] \
     || die "microVM $instance is not running" 3
-  local rmode; rmode="$(meta_get '.mode // "worker"' "$dir")"
+  local rmode rroot; rmode="$(meta_get '.mode // "worker"' "$dir")"; rroot="$(meta_get '.projectRoot // ""' "$dir")"
   if [ "$rmode" = "worker" ] || [ "$rmode" = "worker-lan" ]; then
     run_msb_with_forge "$forge" "$MSB" exec "$instance" -- sh -c 'nohup /usr/local/bin/devbox-warmup >/var/log/devbox-warmup.log 2>&1 </dev/null &' </dev/null >&2 8>&- || true
   fi
+  sync_agy_auth "$instance" "$rmode" "$rroot" 8>&-
   systemctl --user start "devbox-workspace@$instance" >&2 8>&- || die "SSH endpoint failed to start for $instance" 3
   sleep 1
   systemctl --user is-active --quiet "devbox-workspace@$instance" 8>&- || die "SSH endpoint failed to come up for $instance" 3
@@ -828,6 +868,12 @@ cmd_doctor() {
   fi
   say "forges:"
   for f in "$TOKEN_DIR"/*.token; do [ -e "$f" ] && say "  $(basename "$f" .token): token present"; done
+  if [ "$AGY_ENABLED" = "1" ]; then
+    say "antigravity:"
+    local agy_found=0 af
+    for af in "$AGY_AUTH_DIR"/antigravity-oauth-token*; do [ -r "$af" ] && agy_found=1; done
+    [ "$agy_found" = 1 ] && say "  credentials present in $AGY_AUTH_DIR" || say "  no credentials in $AGY_AUTH_DIR (run 'sudo devbox-agy-login')"
+  fi
   say "network config:"
   if [ -r "$MSB_NETWORK_CONFIG" ]; then
     say "  $MSB_NETWORK_CONFIG present"

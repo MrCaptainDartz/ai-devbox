@@ -1,0 +1,99 @@
+#!/bin/bash
+# One-time host login for Google Antigravity CLI (agy) and sync into /etc/devbox/agy-auth for microVMs.
+set -euo pipefail
+
+[ "$(id -u)" -eq 0 ] || { echo "devbox-agy-login: run with sudo" >&2; exit 1; }
+
+PASEO_USER={{ paseo_server_user | default(dev_name | default('paseo')) | quote }}
+SANDBOX_USER={{ devbox_msb_dev_name | quote }}
+AGY_BIN={{ paseo_server_agy_bin | default('/usr/local/bin/agy') | quote }}
+SRC_DIR="/home/${PASEO_USER}/.gemini/antigravity-cli"
+DST_DIR={{ devbox_agy_auth_dir | quote }}
+
+STAGE=""
+trap '[ -n "$STAGE" ] && rm -rf "$STAGE"' EXIT
+
+run_as_paseo_agy() {
+  sudo -u "$PASEO_USER" -H env -u SSH_CONNECTION -u SSH_CLIENT -u SSH_TTY "$AGY_BIN" "$@"
+}
+
+sync_creds() {
+  install -d -o root -g "$SANDBOX_USER" -m 0750 "$DST_DIR"
+  STAGE="$(mktemp -d "${DST_DIR}/.sync.XXXXXX")"
+
+  # Enumerate and read files as PASEO_USER (rejecting symlinks) so root never reads arbitrary paths.
+  local -a names=() staged=()
+  mapfile -t names < <(
+    sudo -u "$PASEO_USER" -H bash -c '
+      shopt -s nullglob
+      for f in "$1"/antigravity-oauth-token*; do
+        [ ! -L "$f" ] && [ -f "$f" ] && basename "$f"
+      done
+    ' _ "$SRC_DIR"
+  )
+
+  local base
+  for base in "${names[@]}"; do
+    [[ "$base" == antigravity-oauth-token* ]] && [[ "$base" != */* ]] || continue
+    sudo -u "$PASEO_USER" -H cat -- "$SRC_DIR/$base" > "$STAGE/$base"
+    chown root:"$SANDBOX_USER" "$STAGE/$base"
+    chmod 0640 "$STAGE/$base"
+    staged+=("$base")
+  done
+
+  if [ -z "${staged[0]:-}" ]; then
+    echo "devbox-agy-login: no Antigravity OAuth token files found in $SRC_DIR" >&2
+    return 1
+  fi
+
+  for base in "${staged[@]}"; do mv -f "$STAGE/$base" "$DST_DIR/$base"; done
+  local existing eb
+  for existing in "$DST_DIR"/antigravity-oauth-token*; do
+    [ -e "$existing" ] || continue
+    eb="$(basename "$existing")"
+    case " ${staged[*]} " in *" $eb "*) ;; *) rm -f "$existing" ;; esac
+  done
+
+  # Optionally mirror non-symlink host settings.json (minus host-specific trustedWorkspaces).
+  if sudo -u "$PASEO_USER" -H test ! -L "$SRC_DIR/settings.json" -a -f "$SRC_DIR/settings.json"; then
+    if sudo -u "$PASEO_USER" -H cat -- "$SRC_DIR/settings.json" | jq 'if type=="object" then del(.trustedWorkspaces) else empty end' > "$STAGE/settings.json" 2>/dev/null && [ -s "$STAGE/settings.json" ]; then
+      chown root:"$SANDBOX_USER" "$STAGE/settings.json"
+      chmod 0640 "$STAGE/settings.json"
+      mv -f "$STAGE/settings.json" "$DST_DIR/settings.json"
+    fi
+  fi
+
+  echo "devbox-agy-login: synced {% raw %}${#staged[@]}{% endraw %} credential file(s) to $DST_DIR"
+}
+
+show_status() {
+  echo "Host ($PASEO_USER):"
+  local out="" rc=0
+  out="$(run_as_paseo_agy login --status 2>&1)" || rc=$?
+  [ -n "$out" ] && printf '%s\n' "$out" | sed 's/^/  /'
+  if [ "$rc" -eq 0 ]; then
+    echo "  signed in"
+  elif printf '%s' "$out" | grep -qi "not signed in"; then
+    echo "  not signed in"
+  else
+    echo "  status check failed (rc=$rc)"
+  fi
+  echo "MicroVM mirror ($DST_DIR):"
+  local count=0 f
+  for f in "$DST_DIR"/antigravity-oauth-token*; do
+    [ -f "$f" ] && { echo "  $(basename "$f")"; count=$((count + 1)); }
+  done
+  [ "$count" -gt 0 ] || echo "  (empty — run 'sudo devbox-agy-login')"
+}
+
+case "${1:-}" in
+  --status)  show_status ;;
+  --sync)    sync_creds ;;
+  --help|-h) echo "usage: sudo devbox-agy-login [--sync | --status]" ;;
+  "")
+    run_as_paseo_agy login --no-browser
+    sync_creds
+    echo "devbox-agy-login: done. New and resumed workspaces will automatically receive these credentials."
+    ;;
+  *) echo "usage: sudo devbox-agy-login [--sync | --status]" >&2; exit 2 ;;
+esac

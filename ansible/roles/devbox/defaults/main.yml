@@ -29,6 +29,9 @@ devbox_workspace_max_archived: 40
 devbox_workspace_min_archived: 4
 devbox_workspace_idle_stop_hours: 4
 devbox_workspace_lan_enabled: true
+devbox_agents:
+  - pi
+devbox_agy_auth_dir: /etc/devbox/agy-auth
 devbox_git_user_name: "Devbox Agent"
 devbox_git_user_email: "devbox-agent@local"
 

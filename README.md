@@ -15,7 +15,7 @@ OpenTofu + Ansible to provision a **Proxmox VE** VM as a 24/7 **AI development h
 |---|---|---|---|
 | **Laptop (Paseo Desktop)** | Thin client (UI / CLI) | Operator SSH key + Paseo password | Working clones, forge keys, KVM |
 | **`paseo`** *(host)* | Paseo daemon + `paseo-msb` plugin | `PASEO_PASSWORD`, loopback microVM SSH key, narrow `sudo` for `devbox-workspace` | Forge keys/tokens, LLM keys, `/dev/kvm`, LAN (`nftables` drop), `devbox-workspace exec` |
-| **`devbox`** *(host)* | Owns KVM microVMs (`msb`) & workspaces | `/dev/kvm`, `/etc/devbox/<forge>.token` (`0640`), workspace clones | Forge SSH keys, LLM keys, Paseo DB/password |
+| **`devbox`** *(host)* | Owns KVM microVMs (`msb`) & workspaces | `/dev/kvm`, `/etc/devbox/<forge>.token` (`0640`), optional `/etc/devbox/agy-auth` (`0640`), workspace clones | Forge SSH keys, LLM keys, Paseo DB/password |
 | **`git-broker`** *(host)* | Loopback SSH Git relay (`127.0.0.1:2222`) | Forge machine-account SSH keys (`0700`) | Forge API tokens, microVMs, LLM keys |
 | **`infer-gateway`** *(host)* | Loopback LiteLLM proxy (`127.0.0.1:4000`) | LLM / Ollama `:cloud` credentials (`0700`) | Forge keys, microVMs, Paseo |
 | **`Worker` microVM** | Coding + Docker (`devbox/workspace:1`) | Ephemeral 1-repo relay SSH key + optional placeholder `FORGE_TOKEN` | Real forge keys/tokens, LLM keys, LAN, Paseo `6767`, other repos over SSH |
@@ -99,6 +99,12 @@ If using Ollama `:cloud` models, open the sign-in URL exported by the play:
 
 ```bash
 cat ansible/output/ollama-signin-url.txt
+```
+
+If `antigravity` is enabled in `devbox_agents`, sign in once on the VM so both Paseo and new/resumed microVMs receive the credentials:
+
+```bash
+ssh ubuntu@<vm> sudo devbox-agy-login
 ```
 
 ### Targeted Updates & Rebuild

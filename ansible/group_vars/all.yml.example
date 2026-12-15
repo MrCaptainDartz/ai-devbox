@@ -17,6 +17,10 @@ paseo_server_hostnames:
   - "devbox.local"
 
 devbox_msb_enabled: true
+# Coding agents installed on the host + workspace image (supported: pi, antigravity).
+devbox_agents:
+  - pi
+  - antigravity
 devbox_workspace_lan_enabled: true
 devbox_workspace_idle_stop_hours: 4
 # Optional resource & capacity overrides (defaults shown):

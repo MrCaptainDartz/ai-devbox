@@ -65,24 +65,44 @@ RUN set -eu; cd /tmp; \
     ln -sf /opt/ansible-lint/bin/ansible-lint /usr/local/bin/ansible-lint; \
     ln -sf /opt/ansible-lint/bin/ansible-playbook /usr/local/bin/ansible-playbook
 
-# Latest Pi + extensions.
+# Latest coding agents (selected via build-args INSTALL_PI / INSTALL_AGY).
+ARG INSTALL_PI=1
+ARG INSTALL_AGY=0
 COPY settings.json /tmp/settings.json
 RUN set -eu; \
-    npm install --global --no-audit --no-fund "@earendil-works/pi-coding-agent@latest" \
- && jq -r '.packages[]' /tmp/settings.json | while read -r pkg; do pi install "$pkg"; done \
- && mkdir -p /opt/pi-ask-user \
- && npm install --prefix /opt/pi-ask-user --no-audit --no-fund "@juicesharp/rpiv-ask-user-question@latest" \
- && npm cache clean --force \
- && mv /usr/local/bin/pi /usr/local/bin/pi-real \
- && printf '#!/bin/sh\ncase "${1:-}" in install|remove|update|list|config|--version|-v|--help|-h) exec /usr/local/bin/pi-real "$@" ;; esac\nif [ "${DEVBOX_NO_ASK_USER:-0}" != "1" ] && [ -d /opt/pi-ask-user/node_modules/@juicesharp/rpiv-ask-user-question ]; then\n  exec /usr/local/bin/pi-real --extension /opt/pi-ask-user/node_modules/@juicesharp/rpiv-ask-user-question "$@"\nfi\nexec /usr/local/bin/pi-real "$@"\n' > /usr/local/bin/pi \
- && chmod 0755 /usr/local/bin/pi
+    : > /etc/devbox-agents; \
+    if [ "${INSTALL_PI}" = "1" ]; then \
+      npm install --global --no-audit --no-fund "@earendil-works/pi-coding-agent@latest"; \
+      jq -r '.packages[]' /tmp/settings.json | while read -r pkg; do pi install "$pkg"; done; \
+      mkdir -p /opt/pi-ask-user; \
+      npm install --prefix /opt/pi-ask-user --no-audit --no-fund "@juicesharp/rpiv-ask-user-question@latest"; \
+      npm cache clean --force; \
+      mv /usr/local/bin/pi /usr/local/bin/pi-real; \
+      printf '#!/bin/sh\ncase "${1:-}" in install|remove|update|list|config|--version|-v|--help|-h) exec /usr/local/bin/pi-real "$@" ;; esac\nif [ "${DEVBOX_NO_ASK_USER:-0}" != "1" ] && [ -d /opt/pi-ask-user/node_modules/@juicesharp/rpiv-ask-user-question ]; then\n  exec /usr/local/bin/pi-real --extension /opt/pi-ask-user/node_modules/@juicesharp/rpiv-ask-user-question "$@"\nfi\nexec /usr/local/bin/pi-real "$@"\n' > /usr/local/bin/pi; \
+      chmod 0755 /usr/local/bin/pi; \
+      install -D -m 0600 /tmp/settings.json /root/.pi/agent/settings.json; \
+      echo pi >> /etc/devbox-agents; \
+    fi; \
+    if [ "${INSTALL_AGY}" = "1" ]; then \
+      manifest="$(curl -fsSL --retry 3 "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json")"; \
+      agy_url="$(printf '%s' "$manifest" | jq -r '.url // empty')"; \
+      agy_sha512="$(printf '%s' "$manifest" | jq -r '.sha512 // empty')"; \
+      [ -n "$agy_url" ] && [ -n "$agy_sha512" ] || { echo "missing agy manifest url/sha512" >&2; exit 1; }; \
+      curl -fsSL --retry 3 -o /tmp/agy.tar.gz "$agy_url"; \
+      echo "${agy_sha512}  /tmp/agy.tar.gz" | sha512sum -c --quiet -; \
+      tar -xzf /tmp/agy.tar.gz -C /tmp antigravity; \
+      install -m 0755 /tmp/antigravity /usr/local/bin/agy; \
+      rm -f /tmp/agy.tar.gz /tmp/antigravity; \
+      mkdir -p /root/.gemini/antigravity-cli; \
+      chmod 700 /root/.gemini /root/.gemini/antigravity-cli; \
+      echo antigravity >> /etc/devbox-agents; \
+    fi; \
+    rm -f /tmp/settings.json
 
 # Pi models.json is mounted read-only from /etc/devbox/pi-models.json at microVM creation.
 COPY devbox-warmup.sh /usr/local/bin/devbox-warmup
 COPY verify-tools.sh /usr/local/bin/verify-tools
 RUN chmod 0755 /usr/local/bin/devbox-warmup /usr/local/bin/verify-tools \
- && install -D -m 0600 /tmp/settings.json /root/.pi/agent/settings.json \
- && rm -f /tmp/settings.json \
  && git config --system init.defaultBranch main \
  && git config --system pull.rebase false \
  && git config --system core.editor nano \

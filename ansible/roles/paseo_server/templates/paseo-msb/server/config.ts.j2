@@ -13,5 +13,6 @@ export const RUNTIME_CONFIG = {
   lanEnabled: {{ (devbox_workspace_lan_enabled | default(true)) | bool | to_json }},
   previewPortBase: {{ devbox_workspace_preview_port_base | default(2400) | int }},
   previewPortSpan: {{ devbox_workspace_preview_port_span | default(100) | int }},
+  agents: {{ (devbox_agents | default(['pi'])) | to_json }},
   models: {{ (inference_gateway_models | default([]) | map(attribute='alias') | list) | to_json }},
 } as const;

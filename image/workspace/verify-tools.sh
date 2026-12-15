@@ -21,7 +21,12 @@ check git-lfs    git lfs version
 check ssh        ssh -V
 check node       node --version
 check npm        npm --version
-check pi         pi --version
+if [ ! -f /etc/devbox-agents ] || grep -qx pi /etc/devbox-agents; then
+  check pi         pi --version
+fi
+if [ -f /etc/devbox-agents ] && grep -qx antigravity /etc/devbox-agents; then
+  check agy        agy --version
+fi
 check python3    python3 --version
 check ansible-lint ansible-lint --version
 check tofu       tofu version

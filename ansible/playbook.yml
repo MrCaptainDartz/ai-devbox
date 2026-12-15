@@ -15,6 +15,18 @@
         timeout: 600
 
     # Checked before egress/roles so a misconfigured deployment fails fast.
+    - name: Pre-flight check that devbox_agents is a valid non-empty list
+      ansible.builtin.assert:
+        that:
+          - devbox_agents | default(['pi']) is sequence
+          - devbox_agents | default(['pi']) is not string
+          - (devbox_agents | default(['pi'])) | length > 0
+          - ((devbox_agents | default(['pi'])) | difference(['pi', 'antigravity'])) | length == 0
+        fail_msg: >-
+          devbox_agents must be a non-empty subset of ['pi', 'antigravity']
+          (got {{ devbox_agents | default([]) }}).
+      tags: [always]
+
     - name: Pre-flight check that the inference gateway has an alias table
       ansible.builtin.assert:
         that:

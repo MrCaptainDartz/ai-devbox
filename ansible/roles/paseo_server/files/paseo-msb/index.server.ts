@@ -39,10 +39,14 @@ const {
   lanEnabled: LAN_ENABLED,
   previewPortBase: PREVIEW_PORT_BASE,
   previewPortSpan: PREVIEW_PORT_SPAN,
+  agents: ENABLED_AGENTS,
   models: MODEL_ALIASES,
 } = RUNTIME_CONFIG;
+const PI_ENABLED = (ENABLED_AGENTS as readonly string[]).includes("pi");
+const AGY_ENABLED = (ENABLED_AGENTS as readonly string[]).includes("antigravity");
 const DEFAULT_MODEL = MODEL_ALIASES[0] ?? "fast-cloud";
 const OTHER_MODELS = MODEL_ALIASES.slice(1);
+const DEFAULT_WORKER_PROVIDER = PI_ENABLED ? `pi/devbox/${DEFAULT_MODEL}` : "antigravity";
 const IMPORT_BIN = "/usr/local/bin/devbox-import";
 const PROJECTS_ROOT = resolve(RUNTIME_CONFIG.projectsRoot);
 const BOT_ROOT = resolve(RUNTIME_CONFIG.botRoot);
@@ -600,7 +604,7 @@ const createWorkspaceTool = defineAgentTool({
       if ("error" in resolved) return { isError: true, text: resolved.error };
       const result = await createWorkerWorkspace(paseo, resolved.sourcePath, input, "worker");
       return {
-        text: `Created isolated worker microVM workspace ${result.workspaceId} (branch=${result.branch ?? "auto"}, directory=${result.directory ?? "?"}). Launch an agent inside it with create_agent({ workspaceId: "${result.workspaceId}", provider: "pi/devbox/${DEFAULT_MODEL}", initialPrompt: "..." }).`,
+        text: `Created isolated worker microVM workspace ${result.workspaceId} (branch=${result.branch ?? "auto"}, directory=${result.directory ?? "?"}). Launch an agent inside it with create_agent({ workspaceId: "${result.workspaceId}", provider: "${DEFAULT_WORKER_PROVIDER}", initialPrompt: "..." }).`,
         structuredContent: result,
       };
     } catch (err) {
@@ -673,7 +677,7 @@ const createLanWorkspaceTool = defineAgentTool({
       });
       const effectiveLan = result.lanAllow ?? decision.lanAllow;
       return {
-        text: `Approved and created worker-lan microVM workspace ${result.workspaceId} (branch=${result.branch ?? "auto"}, lanAllow=${effectiveLan.join(", ")}, directory=${result.directory ?? "?"}). Launch an agent inside it with create_agent({ workspaceId: "${result.workspaceId}", provider: "pi/devbox/${DEFAULT_MODEL}", initialPrompt: "..." }).`,
+        text: `Approved and created worker-lan microVM workspace ${result.workspaceId} (branch=${result.branch ?? "auto"}, lanAllow=${effectiveLan.join(", ")}, directory=${result.directory ?? "?"}). Launch an agent inside it with create_agent({ workspaceId: "${result.workspaceId}", provider: "${DEFAULT_WORKER_PROVIDER}", initialPrompt: "..." }).`,
         structuredContent: { ...result, lanAllow: effectiveLan },
       };
     } catch (err) {
@@ -877,7 +881,11 @@ export default function contribute(server: PluginServerContext) {
       const disableAskQuestions = isChildAgent || request.metadata?.["paseo-msb.askQuestions"] === false;
       const wrap = buildWrap("agent", live, request.cwd, disableAskQuestions);
       if (live.mode !== "bot") return { ...request, wrap };
-      const otherModelsHint = OTHER_MODELS.length ? ` (other models: ${OTHER_MODELS.map((m) => `pi/devbox/${m}`).join(", ")})` : "";
+      const altProviders: string[] = [
+        ...(PI_ENABLED ? OTHER_MODELS.map((m) => `pi/devbox/${m}`) : []),
+        ...(AGY_ENABLED && PI_ENABLED ? ["antigravity"] : []),
+      ];
+      const otherModelsHint = altProviders.length ? ` (other providers/models: ${altProviders.join(", ")})` : "";
       return {
         ...request,
         wrap,
@@ -888,8 +896,11 @@ export default function contribute(server: PluginServerContext) {
             "Isolated bot microVM: imported repositories are mounted read-only at /projects/<forge>/<owner>/<name>; keep persistent notes/AGENTS.md in /workspace.",
             `Use devbox_sync_projects to refresh /projects mirrors and devbox_import_project to add repos into ${PROJECTS_ROOT}/<forge>/<owner>/<name>.`,
             LAN_ENABLED
-              ? `To delegate work, create a Worker microVM with devbox_create_workspace (no LAN) or devbox_create_lan_workspace (narrowest RFC1918 rules; call directly without asking in text first), then launch an agent in that new Worker workspace with create_agent({ workspaceId, provider: 'pi/devbox/${DEFAULT_MODEL}', initialPrompt })${otherModelsHint}. Never pass your own Bot workspaceId to create_agent.`
-              : `To delegate work, create a Worker microVM with devbox_create_workspace, then launch an agent in that new Worker workspace with create_agent({ workspaceId, provider: 'pi/devbox/${DEFAULT_MODEL}', initialPrompt })${otherModelsHint}. Never pass your own Bot workspaceId to create_agent.`,
+              ? `To delegate work, create a Worker microVM with devbox_create_workspace (no LAN) or devbox_create_lan_workspace (narrowest RFC1918 rules; call directly without asking in text first), then launch an agent in that new Worker workspace with create_agent({ workspaceId, provider: '${DEFAULT_WORKER_PROVIDER}', initialPrompt })${otherModelsHint}. Never pass your own Bot workspaceId to create_agent.`
+              : `To delegate work, create a Worker microVM with devbox_create_workspace, then launch an agent in that new Worker workspace with create_agent({ workspaceId, provider: '${DEFAULT_WORKER_PROVIDER}', initialPrompt })${otherModelsHint}. Never pass your own Bot workspaceId to create_agent.`,
+            ...(request.provider === "antigravity"
+              ? ["Do not use web search or web browsing tools unless the user explicitly asks for them."]
+              : []),
           ].join(" "),
         ],
       };

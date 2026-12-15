@@ -26,6 +26,25 @@
     mode: '0640'
   vars:
     pi_models_base_url: "http://host.microsandbox.internal:{{ inference_gateway_port | default(4000) }}/v1"
+  when: "'pi' in (devbox_agents | default(['pi']))"
+
+- name: Create Antigravity credential mirror directory for microVMs
+  ansible.builtin.file:
+    path: "{{ devbox_agy_auth_dir }}"
+    state: directory
+    owner: root
+    group: "{{ devbox_msb_dev_name }}"
+    mode: '0750'
+  when: "'antigravity' in (devbox_agents | default(['pi']))"
+
+- name: Deploy one-time Antigravity login and credential sync helper
+  ansible.builtin.template:
+    src: devbox-agy-login.sh.j2
+    dest: /usr/local/bin/devbox-agy-login
+    owner: root
+    group: root
+    mode: '0755'
+  when: "'antigravity' in (devbox_agents | default(['pi']))"
 
 # Return network failures on policy denial instead of synthetic HTTP 403s (which look like origin auth errors).
 - name: Configure msb HTTP denial behavior

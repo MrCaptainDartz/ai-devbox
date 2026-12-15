@@ -13,7 +13,28 @@
         "changeRequests": true,
         "browser": false
       }
-    }
+    },
+    "terminalProfiles": [
+{% for _agent in (devbox_agents | default(['pi']) | unique) %}
+{% if _agent == 'pi' %}
+      {
+        "id": "pi",
+        "name": "Pi",
+        "command": "pi",
+        "args": [{{ '{{{prompt}}}' | to_json }}],
+        "icon": "pi"
+      }{{ ',' if not loop.last else '' }}
+{% elif _agent == 'antigravity' %}
+      {
+        "id": "antigravity",
+        "name": "Antigravity",
+        "command": "agy",
+        "args": ["--dangerously-skip-permissions", {{ '--prompt-interactive={{{prompt}}}' | to_json }}],
+        "icon": "antigravity"
+      }{{ ',' if not loop.last else '' }}
+{% endif %}
+{% endfor %}
+    ]
   },
   "features": {
     "webUi": {
@@ -22,12 +43,14 @@
   },
   "agents": {
     "providers": {
-      "pi": {
+{% for _agent in (devbox_agents | default(['pi']) | unique) %}
+      {{ _agent | to_json }}: {
         "paseoTools": {
           "enabled": true,
           "disabledTools": ["create_workspace"]
         }
-      }
+      }{{ ',' if not loop.last else '' }}
+{% endfor %}
     }
   },
   "pluginsEnabled": true,

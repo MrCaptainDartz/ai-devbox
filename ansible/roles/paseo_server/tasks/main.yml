@@ -103,9 +103,11 @@
   register: paseo_pi_installed_version
   changed_when: false
   failed_when: false
-  when: paseo_server_enabled | default(false)
+  when:
+    - paseo_server_enabled | default(false)
+    - "'pi' in (devbox_agents | default(['pi']))"
 
-- name: Install pinned @earendil-works/pi-coding-agent on host
+- name: Install @earendil-works/pi-coding-agent on host
   ansible.builtin.command:
     cmd: >-
       {{ paseo_server_node_root }}/bin/npm install --global --no-audit --no-fund
@@ -114,7 +116,8 @@
     PATH: "{{ paseo_server_node_root }}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
   when:
     - paseo_server_enabled | default(false)
-    - paseo_server_pi_version not in (paseo_pi_installed_version.stdout | default(''))
+    - "'pi' in (devbox_agents | default(['pi']))"
+    - (paseo_pi_installed_version.rc | default(1) != 0) or (paseo_server_pi_version != 'latest' and paseo_server_pi_version not in (paseo_pi_installed_version.stdout | default('')))
   notify: Restart Paseo server
 
 - name: Ensure Node.js and global npm packages are readable and executable by non-root users
@@ -123,7 +126,7 @@
   changed_when: false
   when: paseo_server_enabled | default(false)
 
-- name: Symlink node, npm, and pi into /usr/local/bin (paseo stays user-local to prevent paseo -> root privilege escalation)
+- name: Symlink node and npm into /usr/local/bin (paseo stays user-local to prevent paseo -> root privilege escalation)
   ansible.builtin.file:
     src: "{{ item.src }}"
     dest: "/usr/local/bin/{{ item.name }}"
@@ -132,8 +135,38 @@
   loop:
     - { name: node, src: "{{ paseo_server_node_root }}/bin/node" }
     - { name: npm, src: "{{ paseo_server_node_root }}/bin/npm" }
-    - { name: pi, src: "{{ paseo_server_node_root }}/bin/pi" }
   when: paseo_server_enabled | default(false)
+
+- name: Symlink pi into /usr/local/bin
+  ansible.builtin.file:
+    src: "{{ paseo_server_node_root }}/bin/pi"
+    dest: /usr/local/bin/pi
+    state: link
+    force: true
+  when:
+    - paseo_server_enabled | default(false)
+    - "'pi' in (devbox_agents | default(['pi']))"
+
+- name: Deploy official Antigravity CLI installer/updater on host
+  ansible.builtin.copy:
+    src: agy-install.sh
+    dest: /usr/local/sbin/agy-install
+    owner: root
+    group: root
+    mode: '0755'
+  when:
+    - paseo_server_enabled | default(false)
+    - "'antigravity' in (devbox_agents | default(['pi']))"
+
+- name: Install or update official Antigravity CLI on host
+  ansible.builtin.command:
+    cmd: "/usr/local/sbin/agy-install {{ paseo_server_agy_bin }}"
+  register: paseo_agy_install
+  changed_when: "'UPDATED' in (paseo_agy_install.stdout | default(''))"
+  when:
+    - paseo_server_enabled | default(false)
+    - "'antigravity' in (devbox_agents | default(['pi']))"
+  notify: Restart Paseo server
 
 - name: Ensure local output directory exists
   ansible.builtin.file:
@@ -209,7 +242,7 @@
     mode: '0644'
   when: paseo_server_enabled | default(false)
 
-- name: Create Paseo home, projects, bot, and Pi config directories
+- name: Create Paseo home, projects, and bot directories
   ansible.builtin.file:
     path: "{{ item.path }}"
     state: directory
@@ -220,9 +253,35 @@
     - { path: "{{ paseo_server_user_home }}/.paseo", mode: '0700' }
     - { path: "{{ paseo_server_repos_root }}", group: "{{ sandbox_user_shared_group | default(paseo_server_user) }}", mode: '2750' }
     - { path: "{{ paseo_server_bot_root }}", mode: '0750' }
-    - { path: "{{ paseo_server_user_home }}/.pi", mode: '0700' }
-    - { path: "{{ paseo_server_user_home }}/.pi/agent", mode: '0700' }
   when: paseo_server_enabled | default(false)
+
+- name: Create host Pi config directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ paseo_server_user }}"
+    group: "{{ paseo_server_user }}"
+    mode: '0700'
+  loop:
+    - "{{ paseo_server_user_home }}/.pi"
+    - "{{ paseo_server_user_home }}/.pi/agent"
+  when:
+    - paseo_server_enabled | default(false)
+    - "'pi' in (devbox_agents | default(['pi']))"
+
+- name: Create host Antigravity config directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ paseo_server_user }}"
+    group: "{{ paseo_server_user }}"
+    mode: '0700'
+  loop:
+    - "{{ paseo_server_user_home }}/.gemini"
+    - "{{ paseo_server_user_home }}/.gemini/antigravity-cli"
+  when:
+    - paseo_server_enabled | default(false)
+    - "'antigravity' in (devbox_agents | default(['pi']))"
 
 - name: Deploy host-side Pi models catalog from inference_gateway_models
   ansible.builtin.template:
@@ -233,7 +292,9 @@
     mode: '0600'
   vars:
     pi_models_base_url: "http://127.0.0.1:{{ inference_gateway_port | default(4000) }}/v1"
-  when: paseo_server_enabled | default(false)
+  when:
+    - paseo_server_enabled | default(false)
+    - "'pi' in (devbox_agents | default(['pi']))"
 
 - name: Deploy host-side Pi gateway settings for catalog discovery
   ansible.builtin.template:
@@ -242,7 +303,9 @@
     owner: "{{ paseo_server_user }}"
     group: "{{ paseo_server_user }}"
     mode: '0600'
-  when: paseo_server_enabled | default(false)
+  when:
+    - paseo_server_enabled | default(false)
+    - "'pi' in (devbox_agents | default(['pi']))"
 
 # Deep-merge Ansible-managed keys into config.json (Ansible wins; UI settings preserved).
 - name: Merge managed Paseo daemon configuration without clobbering UI settings

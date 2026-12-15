@@ -1,11 +1,22 @@
 [Unit]
-Description=Refresh Devbox workspace OCI image (Pi & extensions latest)
+Description=Refresh Devbox workspace OCI image (agents & toolchain latest)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=oneshot
+Environment=PATH={{ paseo_server_node_root | default('/opt/node') }}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=SANDBOX_USER={{ sandbox_user_name }}
+Environment=INSTALL_PI={{ '1' if ('pi' in (devbox_agents | default(['pi']))) else '0' }}
+Environment=INSTALL_AGY={{ '1' if ('antigravity' in (devbox_agents | default(['pi']))) else '0' }}
+{% if 'pi' in (devbox_agents | default(['pi'])) %}
+# Keep host pi aligned with the newly built workspace image.
+ExecStartPre=-/bin/sh -c '{{ paseo_server_node_root | default("/opt/node") }}/bin/npm install --global --no-audit --no-fund @earendil-works/pi-coding-agent@latest && chmod -R a+rX {{ paseo_server_node_root | default("/opt/node") }}'
+{% endif %}
+{% if 'antigravity' in (devbox_agents | default(['pi'])) %}
+# Keep host agy aligned with the newly built workspace image.
+ExecStartPre=-/usr/local/sbin/agy-install {{ paseo_server_agy_bin | default('/usr/local/bin/agy') }}
+{% endif %}
 ExecStart={{ workspace_image_builder }} always {{ workspace_image_tag }} {{ workspace_image_state_dir }}/src {{ workspace_image_state_dir }}
 Nice=10
 IOSchedulingClass=idle

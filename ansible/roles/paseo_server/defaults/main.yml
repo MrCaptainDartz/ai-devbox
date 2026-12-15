@@ -14,8 +14,11 @@ paseo_server_node_root: /opt/node
 paseo_server_npm_prefix: "{{ paseo_server_user_home }}/.npm-global"
 paseo_server_bin: "{{ paseo_server_npm_prefix }}/bin/paseo"
 paseo_server_download_dir: /var/cache/paseo-server
-paseo_server_version: "0.21.2"
-paseo_server_pi_version: "1.10.0"
+paseo_server_version: "0.21.3"
+paseo_server_pi_version: "latest"
+devbox_agents:
+  - pi
+paseo_server_agy_bin: /usr/local/bin/agy
 
 paseo_server_listen_list: "127.0.0.1:{{ paseo_server_port }}"
 paseo_server_hostnames:

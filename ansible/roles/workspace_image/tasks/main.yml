@@ -40,6 +40,8 @@
       {{ workspace_image_tag }} {{ workspace_image_state_dir }}/src {{ workspace_image_state_dir }}
   environment:
     SANDBOX_USER: "{{ sandbox_user_name }}"
+    INSTALL_PI: "{{ '1' if ('pi' in (devbox_agents | default(['pi']))) else '0' }}"
+    INSTALL_AGY: "{{ '1' if ('antigravity' in (devbox_agents | default(['pi']))) else '0' }}"
   register: workspace_image_build
   changed_when: "'building ' in workspace_image_build.stderr | default('')"
 

@@ -51,7 +51,7 @@ system_reboot_on_kernel_update: true
 ollama_enabled: true
 ollama_signin_required: false
 ollama_models:
-  - deepseek-v4.1-flash:1017-cloud
+  - deepseek-v4.1-flash:1214-cloud
   - ergo:cloud
 
 inference_gateway_enabled: true
@@ -60,7 +60,7 @@ inference_gateway_upstream_url: "http://127.0.0.1:11434"
 inference_gateway_models:
   # Optional per-model fields: name, context_window, max_tokens, reasoning, input, thinking_map, rpm, tpm.
   - alias: fast-cloud
-    model: "ollama_chat/deepseek-v4.1-flash:1017-cloud"
+    model: "ollama_chat/deepseek-v4.1-flash:1214-cloud"
   - alias: deep-cloud
     model: "ollama_chat/ergo:cloud"
     input: ["text"]

@@ -21,12 +21,12 @@ RUN apt-get update -qq \
  && mkdir -p /root/.ssh /workspace \
  && chmod 700 /root/.ssh
 
-# Latest Node 22 LTS (checksum-verified from official SHASUMS256.txt) and latest ast-grep.
+# Latest Node 24 LTS (checksum-verified from official SHASUMS256.txt) and latest ast-grep.
 RUN set -eu; mkdir -p /tmp/node; cd /tmp/node; \
-    curl -fsSL -o SHASUMS256.txt "https://nodejs.org/dist/latest-v22.x/SHASUMS256.txt"; \
+    curl -fsSL -o SHASUMS256.txt "https://nodejs.org/dist/latest-v24.x/SHASUMS256.txt"; \
     grep "linux-x64\.tar\.xz\$" SHASUMS256.txt > node.sum; \
     node_archive="$(awk '{print $2}' node.sum)"; \
-    curl -fsSL -o "$node_archive" "https://nodejs.org/dist/latest-v22.x/${node_archive}"; \
+    curl -fsSL -o "$node_archive" "https://nodejs.org/dist/latest-v24.x/${node_archive}"; \
     sha256sum -c --quiet node.sum; \
     tar -xJf "$node_archive" -C /usr/local --strip-components=1 --exclude CHANGELOG.md --exclude LICENSE; \
     cd /; rm -rf /tmp/node; \

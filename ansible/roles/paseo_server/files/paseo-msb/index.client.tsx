@@ -26,7 +26,7 @@ import {
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState, useCallback, type ReactNode } from "react";
 import { KeyboardAvoidingView, Modal as RNModal, Platform, Pressable, Text, useWindowDimensions, View } from "react-native";
-import { LAN_ENABLED, WORK_ROOT } from "./shared/config";
+import { BOTS_PLUGIN_ROOTS, LAN_ENABLED, WORK_ROOT } from "./shared/config";
 import { sanitizeBranchName } from "./shared/git";
 import { listLanRequestsRpc, parseLanRules, resolveLanRequestRpc, validateLanRules, type LanApprovalRequest } from "./shared/lan";
 import { listPreviewsRpc, startPreviewRpc, stopPreviewRpc } from "./shared/previews";
@@ -38,6 +38,9 @@ type SandboxProfile = "worker" | "worker-lan" | "bot";
 const NORMALIZED_WORK_ROOT = WORK_ROOT.replace(/\/+$/, "");
 const BOT_PREFIX = `${NORMALIZED_WORK_ROOT}/_bot/`;
 const WORK_PREFIX = `${NORMALIZED_WORK_ROOT}/`;
+const BOTS_PLUGIN_PREFIXES = BOTS_PLUGIN_ROOTS.map((r) => `${r.replace(/\/+$/, "")}/`);
+const isBotPath = (path: string | null | undefined): boolean =>
+  Boolean(path && (path.startsWith(BOT_PREFIX) || BOTS_PLUGIN_PREFIXES.some((prefix) => path.startsWith(prefix))));
 const COMMON_PREVIEW_PORTS = [3000, 5173, 8000, 8080] as const;
 
 const PROFILE_OPTIONS: readonly { value: SandboxProfile; label: string; description: string; icon: string; warning?: boolean }[] = [
@@ -277,7 +280,7 @@ function SandboxProfileField({ theme, layout }: PluginNewWorkspaceItemProps) {
   const [saving, setSaving] = useState(false);
   const editor = useAnchoredEditor(saving);
   const explicit = nw.metadata["paseo-msb.profile"];
-  const defaultProfile: SandboxProfile = nw.project?.name === "bot" ? "bot" : "worker";
+  const defaultProfile: SandboxProfile = nw.project?.name === "bot" || nw.project?.name === "Bots" ? "bot" : "worker";
   const value: SandboxProfile =
     explicit === "bot" || explicit === "worker" || (LAN_ENABLED && explicit === "worker-lan") ? explicit : defaultProfile;
   const yellow = c.statusWarning ?? c.accent;
@@ -524,7 +527,7 @@ function AskQuestionsToggle() {
 function SandboxProfileBadge({ workspaceId }: PluginWorkspaceRowBadgeItemProps) {
   const directory = useWorkspace(workspaceId, (workspace) => workspace.directory);
   if (!directory) return null;
-  if (directory.startsWith(BOT_PREFIX)) return <WorkspaceRowBadge icon="Bot" label="BOT" tone="info" accessibilityLabel="Bot microVM" />;
+  if (isBotPath(directory)) return <WorkspaceRowBadge icon="Bot" label="BOT" tone="info" accessibilityLabel="Bot microVM" />;
   if (directory.startsWith(WORK_PREFIX)) {
     const slug = directory.slice(WORK_PREFIX.length).split("/")[2] ?? "";
     return slug.startsWith("wlan")
@@ -540,7 +543,7 @@ function LanApprovalFooter({ agentId, host, theme }: PluginChatFooterItemProps) 
   const queryClient = useQueryClient();
   const listRequests = useRpc(listLanRequestsRpc);
   const resolveRequest = useRpc(resolveLanRequestRpc);
-  const isBotAgent = Boolean(useAgent(agentId, (a) => a?.cwd?.startsWith(BOT_PREFIX) ?? false));
+  const isBotAgent = Boolean(useAgent(agentId, (a) => isBotPath(a?.cwd)));
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
 
@@ -630,7 +633,7 @@ function PreviewPanel({ workspaceId, host, theme, navigation }: PluginWorkspaceP
   const stopPreview = useRpc(stopPreviewRpc);
   const [portInput, setPortInput] = useState("3000");
 
-  const isBot = Boolean(directory?.startsWith(BOT_PREFIX));
+  const isBot = isBotPath(directory);
   const queryKey = ["devbox-previews", host.id, workspaceId];
 
   const query = useQuery({ queryKey, queryFn: () => listPreviews({ workspaceId }), enabled: !isBot, refetchInterval: 5_000 });
@@ -1068,7 +1071,7 @@ export default function contribute(client: PluginClientContext) {
   const syncPreviewButton = (ws: WsLike) => {
     if (disposed) return;
     const dir = ws.workspaceDirectory ?? ws.directory ?? "";
-    const isWorker = dir.startsWith(WORK_PREFIX) && !dir.startsWith(BOT_PREFIX) && !ws.archivingAt;
+    const isWorker = dir.startsWith(WORK_PREFIX) && !isBotPath(dir) && !ws.archivingAt;
     if (isWorker) {
       if (!headerButtons.has(ws.id)) {
         headerButtons.set(

@@ -13,10 +13,22 @@ dev_egress_loopback_extra_ports: []
 
 paseo_server_enabled: true
 paseo_server_port: 6767
+# Initial install pins (Paseo daemon and paseo-bots can also self-update from the Paseo UI afterwards).
+paseo_server_version: "0.21.3"
+paseo_server_node_version: "24.24.0"
+paseo_server_node_sha256: "e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17"
+# Bot systems (each independently toggleable; all bots run in isolated Bot microVMs):
+# - paseo_native_bot_enabled: built-in /home/<dev>/bot project in Paseo.
+# - paseo_bots_plugin_enabled: @oliexe/paseo-bots plugin (relay pinned to a fixed loopback port).
+paseo_native_bot_enabled: true
+paseo_bots_plugin_enabled: false
+paseo_bots_version: "0.5.1"
+paseo_bots_relay_port: 6768
 paseo_server_hostnames:
   - "devbox.local"
 
 devbox_msb_enabled: true
+devbox_msb_version: "0.8.5"
 # Coding agents installed on the host + workspace image (supported: pi, antigravity).
 devbox_agents:
   - pi
@@ -59,6 +71,7 @@ ollama_models:
   - ergo:cloud
 
 inference_gateway_enabled: true
+inference_gateway_version: "1.113.4"
 inference_gateway_port: 4000
 inference_gateway_upstream_url: "http://127.0.0.1:11434"
 inference_gateway_models:

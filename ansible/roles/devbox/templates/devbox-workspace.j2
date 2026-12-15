@@ -22,6 +22,12 @@ MAX_ARCHIVED={{ devbox_workspace_max_archived | int }}
 MIN_ARCHIVED={{ devbox_workspace_min_archived | int }}
 LAN_ENABLED={{ '1' if (devbox_workspace_lan_enabled | default(true)) else '0' }}
 PASEO_PORT={{ paseo_server_port | default(6767) }}
+PASEO_BOTS_ENABLED={{ '1' if (paseo_server_enabled | default(false) and paseo_bots_plugin_enabled | default(false)) else '0' }}
+BOTS_RELAY_PORT={{ paseo_bots_relay_port | int }}
+PASEO_BOTS_HOST_DIR={{ paseo_bots_host_dir | quote }}
+PASEO_BOTS_ROOT={{ paseo_bots_root | quote }}
+PASEO_BOTS_SKILLS_HOST_DIR={{ paseo_bots_skills_host_dir | quote }}
+PASEO_BOTS_SKILLS_ROOT={{ paseo_bots_skills_root | quote }}
 RELAY_HOST=127.0.0.1
 RELAY_PORT={{ git_broker_ssh_port | default(2222) }}
 RELAY_KNOWN_HOSTS=/etc/devbox/relay_known_hosts
@@ -86,7 +92,7 @@ trap rollback EXIT
 
 usage() {
   cat >&2 <<'USAGE'
-usage: devbox-workspace create [--mode <worker|worker-lan|bot>] [--lan-allow <rule>]... --forge <name|public|none> (--repo <owner/name> | --url <https-url>) [--branch <name>] [--sha <commit>] --instance <slug>
+usage: devbox-workspace create [--mode <worker|worker-lan|bot>] [--lan-allow <rule>]... [--bot-name <slug>] --forge <name|public|none> (--repo <owner/name> | --url <https-url>) [--branch <name>] [--sha <commit>] --instance <slug>
        devbox-workspace archive|destroy|suspend|resume <instance>
        devbox-workspace import --forge <name> --repo <owner/name> | cleanup-import <slug>
        devbox-workspace ls [--json] | prune [--apply] | doctor | exec <instance> -- <cmd...>
@@ -101,6 +107,10 @@ repo_ok() {
   [ "$a" != "." ] && [ "$a" != ".." ] && [ "$b" != "." ] && [ "$b" != ".." ]
 }
 bot_name_ok() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] && [ "$1" != "." ] && [ "$1" != ".." ]; }
+assert_bot_dir_safe() {
+  [ ! -L "$1" ] && [ -d "$1" ] && [ "$(realpath "$1")" = "$(realpath "$PASEO_BOTS_HOST_DIR")/$2" ] \
+    || die "bot directory '$1' must be a non-symlink directory under $PASEO_BOTS_HOST_DIR" 2
+}
 instance_ok() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; }
 sha_ok() { [[ "$1" =~ ^[0-9a-f]{7,40}$ ]]; }
 url_ok() { [[ "$1" =~ ^https://[A-Za-z0-9._:/-]+$ ]]; }
@@ -296,12 +306,13 @@ checkout_branch() {
 }
 
 cmd_create() {
-  local mode="worker" forge="" repo="" url="" branch="" sha="" instance=""
+  local mode="worker" forge="" repo="" url="" branch="" sha="" instance="" bot_name_arg="" bot_dir=""
   local -a lan_allow=()
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --mode) mode="${2:-}"; shift 2 ;;
       --lan-allow) lan_allow+=("${2:-}"); shift 2 ;;
+      --bot-name) bot_name_arg="${2:-}"; shift 2 ;;
       --forge) forge="${2:-}"; shift 2 ;;
       --repo) repo="${2:-}"; shift 2 ;;
       --url) url="${2:-}"; shift 2 ;;
@@ -330,12 +341,18 @@ cmd_create() {
   local owner="" name=""
   if [ "$mode" = "bot" ]; then
     forge="none"
-    local bot_name="${repo##*/}"
-    bot_name="$(printf '%s' "${bot_name:-bot}" | tr -c 'A-Za-z0-9._-' '-' | sed 's/^-*//;s/-*$//')"
+    if [ -n "$bot_name_arg" ]; then
+      [ "$PASEO_BOTS_ENABLED" = "1" ] || die "--bot-name is disabled by host policy" 2
+      bot_name_ok "$bot_name_arg" || die "invalid --bot-name '$bot_name_arg'" 2
+      bot_dir="$PASEO_BOTS_HOST_DIR/$bot_name_arg"
+      assert_bot_dir_safe "$bot_dir" "$bot_name_arg"
+    fi
+    local bot_name="${bot_name_arg:-$(printf '%s' "${repo##*/}" | tr -c 'A-Za-z0-9._-' '-' | sed 's/^-*//;s/-*$//')}"
     bot_name="${bot_name:-bot}"
     bot_name_ok "$bot_name" || die "invalid bot workspace name: $bot_name" 2
     owner="_bot"; name="$bot_name"; repo="_bot/$bot_name"; branch="${branch:-bot}"
   else
+    [ -z "$bot_name_arg" ] || die "--bot-name is only valid with --mode bot" 2
     [ -n "$forge" ] || usage
     if [ "$forge" = "public" ]; then
       [ -n "$url" ] && url_ok "$url" || die "--forge public requires a valid https:// --url" 2
@@ -375,7 +392,9 @@ cmd_create() {
   ensure_host_disk
 
   local port; port="$(pick_port)"
-  local sb="$dir/.devbox" sessions="$dir/.devbox/sessions" clone="$dir/repo"
+  local sb="$dir/.devbox" sessions="$dir/.devbox/sessions" clone="${bot_dir:-$dir/repo}"
+  local guest_root="$clone"
+  [ -n "$bot_name_arg" ] && guest_root="$PASEO_BOTS_ROOT/$bot_name_arg"
   ROLLBACK=1; MADE_DIR="$dir"; MADE_PARENTS="$ROOT/$owner/$name $ROOT/$owner"
   mkdir -p "$sessions" "$ROOT/$owner/$name"
   chgrp "$SHARED_GROUP" "$ROOT/$owner" "$ROOT/$owner/$name" "$dir" "$sb" "$sessions"
@@ -384,7 +403,7 @@ cmd_create() {
   ensure_activity_dir "$dir"
   jq -n --arg repo "$repo" --arg mode "$mode" --arg forge "$forge" --arg url "$url" \
         --arg branch "$branch" --arg instance "$instance" --arg port "$port" \
-        --arg root "$clone" --arg sessions "$sessions" --arg key "$ENDPOINT_KEY" --arg dir "$dir" \
+        --arg root "$guest_root" --arg sessions "$sessions" --arg key "$ENDPOINT_KEY" --arg dir "$dir" \
         --arg image "$IMAGE" --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg pid "$$" \
         --argjson lan "$lan_allow_json" \
         '{repo: $repo, mode: $mode, forge: $forge, url: $url, branch: $branch, sha: "", instance: $instance,
@@ -399,11 +418,17 @@ cmd_create() {
   local rules="allow@public,allow@host:tcp:{{ inference_gateway_port | default(4000) }},allow@dns"
 
   if [ "$mode" = "bot" ]; then
-    mkdir -p "$clone"
-    chgrp "$SHARED_GROUP" "$clone"
-    chmod 2750 "$clone"
+    if [ -z "$bot_dir" ]; then
+      mkdir -p "$clone"
+      chgrp "$SHARED_GROUP" "$clone"
+      chmod 2750 "$clone"
+    fi
     [ -d "$PROJECTS_ROOT" ] && msb_mounts+=(--mount-dir "$PROJECTS_ROOT:/projects:ro,uid=0,gid=0")
     rules="$rules,allow@host:tcp:$PASEO_PORT"
+    if [ -n "$bot_name_arg" ]; then
+      [ -d "$PASEO_BOTS_SKILLS_HOST_DIR" ] && msb_mounts+=(--mount-dir "$PASEO_BOTS_SKILLS_HOST_DIR:$PASEO_BOTS_SKILLS_ROOT:ro,uid=0,gid=0")
+      rules="$rules,allow@host:tcp:$BOTS_RELAY_PORT"
+    fi
     cpus="$BOT_CPUS"
     mem_mb="$BOT_MEMORY_MB"
   elif [ "$forge" = "public" ]; then
@@ -491,9 +516,10 @@ CONF
     [ -r "$PI_MODELS_FILE" ] || die "missing Pi models catalog $PI_MODELS_FILE" 3
     msb_mounts+=(--mount-file "$PI_MODELS_FILE:/root/.pi/agent/models.json:ro")
   fi
+  [ -n "$bot_name_arg" ] && assert_bot_dir_safe "$bot_dir" "$bot_name_arg"
   local -a msb_cmd=(
     "$MSB" create "$IMAGE" --name "$instance"
-    --mount-dir "$clone:$clone" --mount-dir "$sessions:$sessions"
+    --mount-dir "$clone:$guest_root" --mount-dir "$sessions:$sessions"
     "${docker_args[@]}" "${msb_mounts[@]}"
     --conf "$MSB_NETWORK_CONFIG"
     --root-disk "${ROOT_DISK_GB}G"
@@ -508,14 +534,14 @@ CONF
   if [ "$mode" = "worker" ] || [ "$mode" = "worker-lan" ]; then
     post_cmd="$post_cmd; nohup /usr/local/bin/devbox-warmup >/var/log/devbox-warmup.log 2>&1 </dev/null &"
   fi
-  "$MSB" exec "$instance" -- sh -c "$post_cmd" _ "$clone" </dev/null >&2 || say "warning: post-boot setup failed in $instance"
-  sync_agy_auth "$instance" "$mode" "$clone"
+  "$MSB" exec "$instance" -- sh -c "$post_cmd" _ "$guest_root" </dev/null >&2 || say "warning: post-boot setup failed in $instance"
+  sync_agy_auth "$instance" "$mode" "$guest_root"
 
   local image_digest
   image_digest="$("$MSB" image inspect "$IMAGE" 2>/dev/null | awk '$1 == "Digest:" { d = $2 } END { print d }' || true)"
   jq -n --arg repo "$repo" --arg mode "$mode" --arg forge "$forge" --arg url "$url" --arg branch "$branch" \
         --arg sha "$sha" --arg instance "$instance" --arg port "$port" \
-        --arg root "$clone" --arg sessions "$sessions" --arg key "$ENDPOINT_KEY" --arg dir "$dir" \
+        --arg root "$guest_root" --arg sessions "$sessions" --arg key "$ENDPOINT_KEY" --arg dir "$dir" \
         --arg image "$IMAGE" --arg image_digest "${image_digest:-unknown}" \
         --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
         --argjson lan "$lan_allow_json" \

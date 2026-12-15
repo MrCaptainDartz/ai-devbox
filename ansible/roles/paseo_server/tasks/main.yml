@@ -43,13 +43,32 @@
     mode: '0755'
   when: paseo_server_enabled | default(false)
 
-- name: Install Node.js into /opt/node
-  ansible.builtin.command:
-    cmd: >-
-      tar -xJf {{ paseo_server_download_dir }}/node-v{{ paseo_server_node_version }}-linux-x64.tar.xz
-      -C {{ paseo_server_node_root }} --strip-components=1
-    creates: "{{ paseo_server_node_root }}/bin/node"
+- name: Install or update Node.js in /opt/node
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      root={{ paseo_server_node_root | quote }}
+      want="v{{ paseo_server_node_version }}"
+      if [ -x "$root/bin/node" ] && [ "$(cat "$root/.devbox-node-version" 2>/dev/null || true)" = "$want" ] && [ "$("$root/bin/node" -v 2>/dev/null || true)" = "$want" ]; then
+        exit 0
+      fi
+      stage="$(mktemp -d "${root}.stage.XXXXXX")"
+      trap 'rm -rf "$stage"' EXIT
+      tar -xJf {{ (paseo_server_download_dir ~ '/node-v' ~ paseo_server_node_version ~ '-linux-x64.tar.xz') | quote }} \
+        -C "$stage" --strip-components=1
+      chmod 0755 "$stage"
+      chmod -R a+rX "$stage"
+      rm -rf "$root/.devbox-node-version" "$root/bin/node" "$root/bin/npm" "$root/bin/npx" "$root/bin/corepack" \
+        "$root/include/node" "$root/lib/node_modules/npm" "$root/lib/node_modules/corepack" "$root/share/doc/node"
+      cp -a "$stage"/. "$root/"
+      chmod 0755 "$root"
+      printf '%s\n' "$want" > "$root/.devbox-node-version"
+      echo CHANGED
+  register: paseo_node_install
+  changed_when: "'CHANGED' in paseo_node_install.stdout"
   when: paseo_server_enabled | default(false)
+  notify: Restart Paseo server
 
 - name: Publish Node.js, npm, Paseo, and Pi on PATH
   ansible.builtin.copy:
@@ -242,7 +261,7 @@
     mode: '0644'
   when: paseo_server_enabled | default(false)
 
-- name: Create Paseo home, projects, and bot directories
+- name: Create Paseo home and projects directories
   ansible.builtin.file:
     path: "{{ item.path }}"
     state: directory
@@ -252,8 +271,141 @@
   loop:
     - { path: "{{ paseo_server_user_home }}/.paseo", mode: '0700' }
     - { path: "{{ paseo_server_repos_root }}", group: "{{ sandbox_user_shared_group | default(paseo_server_user) }}", mode: '2750' }
-    - { path: "{{ paseo_server_bot_root }}", mode: '0750' }
   when: paseo_server_enabled | default(false)
+
+- name: Create native bot project directory
+  ansible.builtin.file:
+    path: "{{ paseo_server_bot_root }}"
+    state: directory
+    owner: "{{ paseo_server_user }}"
+    group: "{{ paseo_server_user }}"
+    mode: '0750'
+  when:
+    - paseo_server_enabled | default(false)
+    - paseo_native_bot_enabled | default(true)
+
+- name: Create private paseo-bots plugin-data parent directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ paseo_server_user }}"
+    group: "{{ paseo_server_user }}"
+    mode: '0700'
+  loop:
+    - "{{ paseo_server_user_home }}/.paseo/plugin-data"
+    - "{{ paseo_bots_data_dir }}"
+    - "{{ paseo_bots_data_dir }}/shared"
+    - "{{ paseo_bots_data_dir }}/library"
+  when:
+    - paseo_server_enabled | default(false)
+    - paseo_bots_plugin_enabled | default(false)
+
+# Shared dirs live outside ~/.paseo (which Paseo resets to 0700) so devbox mounts them without traversing ~/.paseo.
+- name: Create shared host directories for paseo-bots
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ paseo_server_user }}"
+    group: "{{ sandbox_user_shared_group | default(paseo_server_user) }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ paseo_bots_host_dir }}", mode: '2770' }
+    - { path: "{{ paseo_bots_skills_host_dir }}", mode: '2750' }
+  when:
+    - paseo_server_enabled | default(false)
+    - paseo_bots_plugin_enabled | default(false)
+
+- name: Symlink paseo-bots data directories to shared host directories
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      link={{ item.link | quote }}
+      target={{ item.target | quote }}
+      if [ -L "$link" ] && [ "$(readlink "$link")" = "$target" ]; then
+        exit 0
+      fi
+      if [ -d "$link" ] && [ ! -L "$link" ]; then
+        shopt -s dotglob nullglob
+        for f in "$link"/*; do
+          mv -n "$f" "$target/"
+        done
+        rmdir "$link"
+      fi
+      ln -sfn "$target" "$link"
+      echo CHANGED
+  loop:
+    - { link: "{{ paseo_bots_root }}", target: "{{ paseo_bots_host_dir }}" }
+    - { link: "{{ paseo_bots_skills_root }}", target: "{{ paseo_bots_skills_host_dir }}" }
+  become: true
+  become_user: "{{ paseo_server_user }}"
+  register: paseo_bots_symlink
+  changed_when: "'CHANGED' in paseo_bots_symlink.stdout"
+  when:
+    - paseo_server_enabled | default(false)
+    - paseo_bots_plugin_enabled | default(false)
+
+- name: Apply group ownership and default ACLs on paseo-bots shared directories
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      dir={{ item.path | quote }}
+      grp={{ (sandbox_user_shared_group | default(paseo_server_user)) | quote }}
+      perm={{ item.acl | quote }}
+      gmode={{ item.gmode | quote }}
+      need_fix=0
+      getfacl -p "$dir" 2>/dev/null | grep -qx "default:group:${grp}:${perm}" || need_fix=1
+      [ -n "$(find "$dir" ! -type l ! -group "$grp" -print -quit 2>/dev/null || true)" ] && need_fix=1
+      [ {{ '1' if (paseo_bots_symlink.changed | default(false)) else '0' }} = 1 ] && need_fix=1
+      if [ "$need_fix" = 1 ]; then
+        chgrp -Rh "$grp" "$dir"
+        chmod -R "$gmode" "$dir"
+        setfacl -R -m "g:${grp}:${perm}" "$dir"
+        find "$dir" -type d -exec setfacl -d -m "g:${grp}:${perm}" {} +
+        echo CHANGED
+      fi
+  loop:
+    - { path: "{{ paseo_bots_host_dir }}", acl: "rwx", gmode: "g+rwX" }
+    - { path: "{{ paseo_bots_skills_host_dir }}", acl: "r-x", gmode: "g+rX" }
+  register: paseo_bots_acl
+  changed_when: "'CHANGED' in paseo_bots_acl.stdout"
+  when:
+    - paseo_server_enabled | default(false)
+    - paseo_bots_plugin_enabled | default(false)
+
+- name: Pin paseo-bots HTTP relay port in composio.json without overwriting existing secrets
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      f={{ (paseo_bots_data_dir ~ '/composio.json') | quote }}
+      port={{ paseo_bots_relay_port | int }}
+      tmp="$(mktemp "${f}.XXXXXX")"
+      trap 'rm -f "$tmp"' EXIT
+      if [ -s "$f" ]; then
+        if ! jq -e 'type == "object"' "$f" >/dev/null 2>&1; then
+          echo "refusing to overwrite non-object or corrupt $f" >&2
+          exit 1
+        fi
+        [ "$(jq -r '.port // empty' "$f")" = "$port" ] && exit 0
+        jq --argjson port "$port" '. + {port: $port}' "$f" > "$tmp"
+      else
+        openssl rand -hex 32 | jq -R --arg uid "paseo_bots_$(cat /proc/sys/kernel/random/uuid)" \
+              --argjson port "$port" \
+              '{apiKey: null, userId: $uid, sessionId: null, mcpUrl: null, secret: ., port: $port}' > "$tmp"
+      fi
+      chmod 0600 "$tmp"
+      mv -f "$tmp" "$f"
+      echo CHANGED
+  become: true
+  become_user: "{{ paseo_server_user }}"
+  register: paseo_bots_state_pin
+  changed_when: "'CHANGED' in paseo_bots_state_pin.stdout"
+  when:
+    - paseo_server_enabled | default(false)
+    - paseo_bots_plugin_enabled | default(false)
+  notify: Restart Paseo server
 
 - name: Create host Pi config directories
   ansible.builtin.file:
@@ -459,7 +611,7 @@
   until: paseo_web_probe.stdout in ['200', '302', '401']
   when: paseo_server_enabled | default(false)
 
-- name: Register the bot project in Paseo when absent
+- name: Install @oliexe/paseo-bots plugin when absent
   ansible.builtin.shell:
     executable: /bin/bash
     cmd: |
@@ -469,26 +621,69 @@
         PASEO_PASSWORD="$(awk '/^PASEO_PASSWORD=/{sub(/^PASEO_PASSWORD=/,""); print; exit}' "$env_file")"
         export PASEO_PASSWORD
       fi
-      bot_root={{ paseo_server_bot_root | quote }}
-      if {{ paseo_server_bin | quote }} project ls --json | jq -e --arg p "$bot_root" '(if type == "array" then . else (.projects // .entries // []) end) | any(.[]; (.path // .rootPath // .cwd) == $p)' >/dev/null 2>&1; then
+      if {{ paseo_server_bin | quote }} plugin ls --json | jq -e '(if type == "array" then . else (.plugins // .entries // []) end) | any(.[]; .id == "paseo-bots")' >/dev/null 2>&1; then
         exit 0
       fi
-      {{ paseo_server_bin | quote }} project create "$bot_root" --json >/dev/null
+      {{ paseo_server_bin | quote }} plugin install {{ paseo_bots_package | quote }} --json >/dev/null
       echo CHANGED
   become: true
   become_user: "{{ paseo_server_user }}"
   environment:
     HOME: "{{ paseo_server_user_home }}"
     PASEO_HOME: "{{ paseo_server_user_home }}/.paseo"
-  register: paseo_bot_project_register
-  changed_when: "'CHANGED' in paseo_bot_project_register.stdout"
-  when: paseo_server_enabled | default(false)
+    PATH: "{{ paseo_server_npm_prefix }}/bin:{{ paseo_server_node_root }}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  register: paseo_bots_install
+  changed_when: "'CHANGED' in paseo_bots_install.stdout"
+  when:
+    - paseo_server_enabled | default(false)
+    - paseo_bots_plugin_enabled | default(false)
+
+- name: Wait for paseo-bots relay to listen on its fixed loopback port
+  ansible.builtin.wait_for:
+    host: "127.0.0.1"
+    port: "{{ paseo_bots_relay_port }}"
+    timeout: 30
+  when:
+    - paseo_server_enabled | default(false)
+    - paseo_bots_plugin_enabled | default(false)
+
+- name: Register enabled bot projects in Paseo when absent
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      env_file={{ (paseo_server_config_dir ~ '/daemon.env') | quote }}
+      if [ -r "$env_file" ]; then
+        PASEO_PASSWORD="$(awk '/^PASEO_PASSWORD=/{sub(/^PASEO_PASSWORD=/,""); print; exit}' "$env_file")"
+        export PASEO_PASSWORD
+      fi
+      proj_path={{ item.path | quote }}
+      proj_alt={{ item.alt | quote }}
+      if {{ paseo_server_bin | quote }} project ls --json | jq -e --arg p "$proj_path" --arg a "$proj_alt" '(if type == "array" then . else (.projects // .entries // []) end) | any(.[]; (.path // .rootPath // .cwd) as $d | $d == $p or $d == $a)' >/dev/null 2>&1; then
+        exit 0
+      fi
+      {{ paseo_server_bin | quote }} project create "$proj_path" --json >/dev/null
+      echo CHANGED
+  loop:
+    - { path: "{{ paseo_server_bot_root }}", alt: "{{ paseo_server_bot_root }}", enabled: "{{ paseo_native_bot_enabled | default(true) | bool }}" }
+    - { path: "{{ paseo_bots_root }}", alt: "{{ paseo_bots_host_dir }}", enabled: "{{ paseo_bots_plugin_enabled | default(false) | bool }}" }
+  become: true
+  become_user: "{{ paseo_server_user }}"
+  environment:
+    HOME: "{{ paseo_server_user_home }}"
+    PASEO_HOME: "{{ paseo_server_user_home }}/.paseo"
+  register: paseo_bot_projects_register
+  changed_when: "'CHANGED' in paseo_bot_projects_register.stdout"
+  when:
+    - paseo_server_enabled | default(false)
+    - item.enabled | bool
 
 - name: Report the Paseo SSH endpoint and password path
   ansible.builtin.debug:
     msg:
       - "Paseo Remote SSH endpoint: ssh://{{ paseo_server_user }}@<vm-ip> (daemon bound to 127.0.0.1:{{ paseo_server_port }} only)"
       - "Paseo password file (control node): {{ paseo_server_password_file }}"
-      - "Bot project (auto-sandboxed in bot microVMs with /projects:ro): {{ paseo_server_bot_root }}"
+      - "Native bot project: {{ paseo_server_bot_root if (paseo_native_bot_enabled | default(true)) else 'disabled' }}"
+      - "paseo-bots plugin: {{ ('enabled (bots dir: ' ~ paseo_bots_host_dir ~ ', relay: 127.0.0.1:' ~ (paseo_bots_relay_port | string) ~ ')') if (paseo_bots_plugin_enabled | default(false)) else 'disabled' }}"
       - "Projects directory (auto-sandboxed in worker microVMs): {{ paseo_server_repos_root }}"
   when: paseo_server_enabled | default(false)

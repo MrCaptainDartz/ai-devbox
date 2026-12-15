@@ -6,9 +6,8 @@ paseo_server_port: 6767
 paseo_server_service_name: paseo-server
 paseo_server_config_dir: /etc/paseo
 
-# Keep aligned with NODE_VERSION in image/workspace/Dockerfile.
-paseo_server_node_version: "22.24.0"
-paseo_server_node_sha256: "d97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2"
+paseo_server_node_version: "24.24.0"
+paseo_server_node_sha256: "e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17"
 paseo_server_node_url: "https://nodejs.org/dist/v{{ paseo_server_node_version }}/node-v{{ paseo_server_node_version }}-linux-x64.tar.xz"
 paseo_server_node_root: /opt/node
 paseo_server_npm_prefix: "{{ paseo_server_user_home }}/.npm-global"
@@ -29,7 +28,17 @@ paseo_server_password: ""
 paseo_server_password_file: "{{ playbook_dir }}/output/paseo-password.txt"
 
 paseo_server_repos_root: "{{ paseo_server_user_home }}/projects"
+paseo_native_bot_enabled: true
 paseo_server_bot_root: "{{ paseo_server_user_home }}/bot"
+paseo_bots_plugin_enabled: false
+paseo_bots_relay_port: 6768
+paseo_bots_version: "0.5.1"
+paseo_bots_package: "npm:@oliexe/paseo-bots@{{ paseo_bots_version }}"
+paseo_bots_host_dir: "{{ paseo_server_user_home }}/bots"
+paseo_bots_skills_host_dir: "{{ paseo_server_user_home }}/bots-skills"
+paseo_bots_data_dir: "{{ paseo_server_user_home }}/.paseo/plugin-data/paseo-bots"
+paseo_bots_root: "{{ paseo_bots_data_dir }}/shared/Bots"
+paseo_bots_skills_root: "{{ paseo_bots_data_dir }}/library/skills"
 paseo_server_plugin_dir: /opt/paseo-plugins/paseo-msb
 paseo_server_wrap_binary: /usr/local/bin/devbox-wrap
 paseo_server_endpoint_key: "{{ dev_user_endpoint_key | default('/home/' ~ dev_name ~ '/.ssh/endpoint_ed25519') }}"

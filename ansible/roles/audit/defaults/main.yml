@@ -19,6 +19,7 @@ audit_expected_ports: >-
       + ([inference_gateway_port | default(4000)] if inference_gateway_enabled | default(true) else [])
       + ([git_broker_ssh_port | default(2222)] if git_broker_enabled | default(false) else [])
       + ([paseo_server_port | default(6767)] if paseo_server_enabled | default(false) else [])
+      + ([paseo_bots_relay_port | default(6768)] if (paseo_server_enabled | default(false) and paseo_bots_plugin_enabled | default(false)) else [])
       + (range(devbox_workspace_ssh_port_base | default(2300) | int,
                 (devbox_workspace_ssh_port_base | default(2300) | int) + (devbox_workspace_ssh_port_span | default(100) | int))
          | list if devbox_msb_enabled | default(false) else [])
@@ -43,6 +44,7 @@ audit_doors: >-
   {{ (([inference_gateway_port | default(4000)] if inference_gateway_enabled | default(true) else
       [inference_gateway_upstream_url | default('http://127.0.0.1:11434') | urlsplit('port') | default(11434, true)])
      + ([paseo_server_port | default(6767)] if paseo_server_enabled | default(false) else [])
+     + ([paseo_bots_relay_port | default(6768)] if (paseo_server_enabled | default(false) and paseo_bots_plugin_enabled | default(false)) else [])
      + (dev_egress_loopback_extra_ports | default([]))) | map('string') | list }}
 
 audit_gateway_admin_probes:

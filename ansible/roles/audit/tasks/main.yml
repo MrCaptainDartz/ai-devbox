@@ -590,6 +590,17 @@
     - paseo_server_enabled | default(false)
     - devbox_msb_enabled | default(false)
 
+- name: Assert the paseo-bots plugin is running when enabled
+  ansible.builtin.assert:
+    that:
+      - audit_paseo_plugins.rc | default(1) == 0
+      - "((audit_paseo_plugins.stdout | default('[]', true) | from_json) if (audit_paseo_plugins.rc | default(1) == 0) else []) | selectattr('id', 'equalto', 'paseo-bots') | selectattr('status', 'equalto', 'running') | list | length == 1"
+    fail_msg: "paseo-bots plugin is not running: {{ audit_paseo_plugins.stdout | default(audit_paseo_plugins.stderr | default('')) | truncate(300) }}."
+  when:
+    - paseo_server_enabled | default(false)
+    - devbox_msb_enabled | default(false)
+    - paseo_bots_plugin_enabled | default(false)
+
 - name: Assert Paseo port is not exposed in UFW (SSH-only loopback daemon)
   ansible.builtin.assert:
     that:

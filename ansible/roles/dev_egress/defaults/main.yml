@@ -11,6 +11,7 @@ dev_egress_loopback_allowed_ports: >-
   {{ (([inference_gateway_port | default(4000)] if inference_gateway_enabled | default(true) else
       [inference_gateway_upstream_url | default('http://127.0.0.1:11434') | urlsplit('port') | default(11434, true)])
      + ([paseo_server_port | default(6767)] if paseo_server_enabled | default(false) else [])
+     + ([paseo_bots_relay_port | default(6768)] if (paseo_server_enabled | default(false) and paseo_bots_plugin_enabled | default(false)) else [])
      + (dev_egress_loopback_extra_ports | default([]))
      + ((([((devbox_workspace_ssh_port_base | default(2300) | int) | string) ~ '-' ~ (((devbox_workspace_ssh_port_base | default(2300) | int) + (devbox_workspace_ssh_port_span | default(100) | int) - 1) | string)] if (devbox_workspace_ssh_port_span | default(100) | int) > 0 else [])
          + ([((devbox_workspace_preview_port_base | default(2400) | int) | string) ~ '-' ~ (((devbox_workspace_preview_port_base | default(2400) | int) + (devbox_workspace_preview_port_span | default(100) | int) - 1) | string)] if (devbox_workspace_preview_port_span | default(100) | int) > 0 else []))

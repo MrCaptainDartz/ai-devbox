@@ -16,6 +16,8 @@ ENDPOINT_KEY = {{ paseo_server_endpoint_key | to_json }}
 HOST_NODE_BIN = {{ (paseo_server_node_root ~ "/bin") | to_json }}
 SSH_HOST = {{ devbox_workspace_ssh_host | default("127.0.0.1") | to_json }}
 PASEO_PORT = {{ paseo_server_port | default(6767) }}
+BOTS_RELAY_PORT = {{ paseo_bots_relay_port | default(6768) if (paseo_bots_plugin_enabled | default(false)) else 0 }}
+HOST_MCP_PORTS = tuple(p for p in (PASEO_PORT, BOTS_RELAY_PORT) if p > 0)
 GUEST_PI_BIN = "/usr/local/bin/pi"
 GUEST_AGY_BIN = "/usr/local/bin/agy"
 SAFE_ENV_KEYS = ("TERM", "COLORTERM", "LANG", "LC_ALL", "COLUMNS", "LINES", "NO_COLOR", "FORCE_COLOR")
@@ -73,11 +75,11 @@ def is_paseo_mcp_url(url: str) -> bool:
         port = parsed.port
     except ValueError:
         return False
-    return (
-        parsed.hostname in PASEO_MCP_HOSTS
-        and port == PASEO_PORT
-        and (parsed.path == "/mcp" or parsed.path.startswith("/mcp/"))
-    )
+    if parsed.hostname not in PASEO_MCP_HOSTS or port not in HOST_MCP_PORTS:
+        return False
+    if port == PASEO_PORT:
+        return parsed.path == "/mcp" or parsed.path.startswith("/mcp/")
+    return parsed.path == "/mcp" or parsed.path.startswith(("/mcp/", "/bots/", "/mcp-oauth/"))
 
 
 def rewrite_paseo_mcp_url(url: str) -> str:
@@ -86,8 +88,8 @@ def rewrite_paseo_mcp_url(url: str) -> str:
         port = parsed.port
     except ValueError:
         return url
-    if parsed.hostname in ("127.0.0.1", "::1", "localhost") and port == PASEO_PORT:
-        return urllib.parse.urlunsplit(parsed._replace(netloc=f"host.microsandbox.internal:{PASEO_PORT}"))
+    if parsed.hostname in ("127.0.0.1", "::1", "localhost") and port in HOST_MCP_PORTS:
+        return urllib.parse.urlunsplit(parsed._replace(netloc=f"host.microsandbox.internal:{port}"))
     return url
 
 
@@ -121,17 +123,20 @@ def strip_paseo_entries_from_js(text: str) -> str:
 
 
 def has_paseo_mcp_bytes(data: bytes) -> bool:
-    return (
-        f":{PASEO_PORT}/mcp".encode("ascii") in data
-        or f"host.microsandbox.internal:{PASEO_PORT}".encode("ascii") in data
+    return any(
+        f":{port}/mcp".encode("ascii") in data
+        or f"host.microsandbox.internal:{port}".encode("ascii") in data
+        or (port == BOTS_RELAY_PORT and f":{port}/bots/".encode("ascii") in data)
+        for port in HOST_MCP_PORTS
     )
 
 
 def patch_temp_file_bytes(path: str, data: bytes, sandbox_mode: str) -> bytes:
     if sandbox_mode == "bot":
-        target = f"http://host.microsandbox.internal:{PASEO_PORT}".encode("ascii")
-        for host in ("127.0.0.1", "[::1]", "localhost"):
-            data = data.replace(f"http://{host}:{PASEO_PORT}".encode("ascii"), target)
+        for port in HOST_MCP_PORTS:
+            target = f"http://host.microsandbox.internal:{port}".encode("ascii")
+            for host in ("127.0.0.1", "[::1]", "localhost"):
+                data = data.replace(f"http://{host}:{port}".encode("ascii"), target)
         return data
 
     text, base, patched = data.decode("utf-8", errors="surrogateescape"), os.path.basename(path), data

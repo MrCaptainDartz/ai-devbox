@@ -50,6 +50,27 @@
           the gateway upstream URL, or the devbox workspace/preview port ranges.
       when: dev_egress_filter_enabled | default(true)
 
+    - name: Pre-flight check that paseo_bots_relay_port is valid and does not collide
+      vars:
+        relay_port: "{{ paseo_bots_relay_port | default(6768) | int }}"
+        ssh_base: "{{ devbox_workspace_ssh_port_base | default(2300) | int }}"
+        ssh_end: "{{ (devbox_workspace_ssh_port_base | default(2300) | int) + (devbox_workspace_ssh_port_span | default(100) | int) }}"
+        preview_base: "{{ devbox_workspace_preview_port_base | default(2400) | int }}"
+        preview_end: "{{ (devbox_workspace_preview_port_base | default(2400) | int) + (devbox_workspace_preview_port_span | default(100) | int) }}"
+      ansible.builtin.assert:
+        that:
+          - 1024 <= (relay_port | int) <= 65535
+          - (relay_port | int) != (paseo_server_port | default(6767) | int)
+          - (not (inference_gateway_enabled | default(true))) or ((relay_port | int) not in [inference_gateway_port | default(4000) | int, inference_gateway_upstream_url | default('http://127.0.0.1:11434') | urlsplit('port') | default(11434, true) | int])
+          - (not (git_broker_enabled | default(false))) or ((relay_port | int) != (git_broker_ssh_port | default(2222) | int))
+          - (not (devbox_msb_enabled | default(false))) or not ((ssh_base | int) <= (relay_port | int) < (ssh_end | int))
+          - (not (devbox_msb_enabled | default(false))) or not ((preview_base | int) <= (relay_port | int) < (preview_end | int))
+        fail_msg: "paseo_bots_relay_port ({{ relay_port }}) must be in 1024..65535 and distinct from active service ports and SSH/preview ranges."
+      when:
+        - paseo_server_enabled | default(false)
+        - paseo_bots_plugin_enabled | default(false)
+      tags: [always]
+
     - name: Check whether each forge's account key exists on the control node
       ansible.builtin.stat:
         path: "{{ item.key_src }}"

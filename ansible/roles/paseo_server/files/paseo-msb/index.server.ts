@@ -1,6 +1,6 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fchmodSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { basename, dirname, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -49,7 +49,12 @@ const OTHER_MODELS = MODEL_ALIASES.slice(1);
 const DEFAULT_WORKER_PROVIDER = PI_ENABLED ? `pi/devbox/${DEFAULT_MODEL}` : "antigravity";
 const IMPORT_BIN = "/usr/local/bin/devbox-import";
 const PROJECTS_ROOT = resolve(RUNTIME_CONFIG.projectsRoot);
-const BOT_ROOT = resolve(RUNTIME_CONFIG.botRoot);
+const NATIVE_BOT_ENABLED = Boolean(RUNTIME_CONFIG.nativeBotEnabled);
+const BOT_ROOT = NATIVE_BOT_ENABLED ? resolve(RUNTIME_CONFIG.botRoot) : null;
+const BOTS_PLUGIN_ENABLED = Boolean(RUNTIME_CONFIG.botsPluginEnabled);
+const BOTS_PLUGIN_ROOT = BOTS_PLUGIN_ENABLED ? resolve(RUNTIME_CONFIG.botsPluginRoot) : null;
+const BOTS_PLUGIN_HOST_DIR = BOTS_PLUGIN_ENABLED ? resolve(RUNTIME_CONFIG.botsPluginHostDir) : null;
+const BOTS_PLUGIN_SKILLS_HOST_DIR = BOTS_PLUGIN_ENABLED ? resolve(RUNTIME_CONFIG.botsPluginSkillsHostDir) : null;
 const WORK_ROOT = resolve(RUNTIME_CONFIG.workRoot);
 const STATE_FILE = resolve(RUNTIME_CONFIG.stateFile);
 const FORGES_FILE = resolve(RUNTIME_CONFIG.forgesFile);
@@ -121,6 +126,58 @@ const isInside = (child: string, parent: string): boolean => {
   const c = realOrResolve(child), p = realOrResolve(parent);
   return c === p || c.startsWith(`${p}/`);
 };
+const BOT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const botsPluginName = (p: string): string | null => {
+  if (!BOTS_PLUGIN_HOST_DIR) return null;
+  let realChild: string;
+  try { realChild = realpathSync(p); } catch { return null; }
+  const realRoot = realOrResolve(BOTS_PLUGIN_HOST_DIR);
+  const name = basename(realChild);
+  return dirname(realChild) === realRoot && BOT_NAME_RE.test(name) ? name : null;
+};
+
+// Widen mode 0600 files written by paseo-bots (uploads, logs, skills) for the shared group without following symlinks.
+function ensureGroupAccess(root: string, writable: boolean, depth = 0, budget = { left: 2000, warned: false }): void {
+  if (depth > 8) return;
+  const myUid = process.getuid?.() ?? -1;
+  const widenFd = (path: string): boolean => {
+    let fd = -1;
+    try {
+      fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+      const st = fstatSync(fd);
+      if (st.uid === myUid) {
+        const add = st.isDirectory() ? (writable ? 0o070 : 0o050) : st.isFile() ? (writable ? 0o060 : 0o040) : 0;
+        const next = (st.mode & 0o7777) | add;
+        if (add && next !== (st.mode & 0o7777)) fchmodSync(fd, next);
+      }
+      return st.isDirectory();
+    } catch { return false; } finally {
+      if (fd >= 0) closeSync(fd);
+    }
+  };
+  if (depth === 0 && !widenFd(root)) return;
+  let entries;
+  try { entries = readdirSync(root, { withFileTypes: true }); } catch { return; }
+  for (const entry of entries) {
+    if (budget.left <= 0) {
+      if (!budget.warned) {
+        budget.warned = true;
+        console.warn(`[paseo-msb] ensureGroupAccess hit entry cap while scanning ${root}`);
+      }
+      return;
+    }
+    if (entry.isSymbolicLink()) continue;
+    budget.left -= 1;
+    const full = resolve(root, entry.name);
+    if (widenFd(full)) ensureGroupAccess(full, writable, depth + 1, budget);
+  }
+}
+
+function syncPluginBotPerms(botName: string | null): void {
+  if (!botName) return;
+  if (BOTS_PLUGIN_HOST_DIR) ensureGroupAccess(resolve(BOTS_PLUGIN_HOST_DIR, botName), true);
+  if (BOTS_PLUGIN_SKILLS_HOST_DIR) ensureGroupAccess(BOTS_PLUGIN_SKILLS_HOST_DIR, false);
+}
 
 function findSandboxForPath(targetPath: string | null | undefined): SandboxRecord | null {
   if (!targetPath) return null;
@@ -249,7 +306,7 @@ async function resolveSandbox(cwd: string | null | undefined): Promise<SandboxRe
   if (!cwd) return null;
   const cached = findSandboxForPath(cwd);
   if (cached) return cached;
-  if (isInside(cwd, WORK_ROOT)) {
+  if (isInside(cwd, WORK_ROOT) || (BOTS_PLUGIN_HOST_DIR && isInside(cwd, BOTS_PLUGIN_HOST_DIR))) {
     await refreshSandboxState();
     return findSandboxForPath(cwd);
   }
@@ -273,9 +330,16 @@ async function ensureSandboxRunning(record: SandboxRecord): Promise<SandboxRecor
   return updated;
 }
 
+const guestCwdFor = (record: SandboxRecord, cwd: string): string => {
+  const realCwd = realOrResolve(cwd), realRoot = realOrResolve(record.projectRoot);
+  if (realCwd === realRoot) return record.projectRoot;
+  if (realCwd.startsWith(`${realRoot}/`)) return `${record.projectRoot}${realCwd.slice(realRoot.length)}`;
+  return cwd;
+};
+
 const buildWrap = (kind: "agent" | "terminal" | "command", record: SandboxRecord, cwd: string, disableAskQuestions = false): PluginLaunchWrap => {
   const wrapMode = record.mode === "bot" ? "bot" : "worker";
-  return [WRAP_BIN, kind, disableAskQuestions ? `${wrapMode}+noask` : wrapMode, record.instance, String(record.port), cwd, record.sessionsDir || "-"];
+  return [WRAP_BIN, kind, disableAskQuestions ? `${wrapMode}+noask` : wrapMode, record.instance, String(record.port), guestCwdFor(record, cwd), record.sessionsDir || "-"];
 };
 
 const sandboxMeta = (record: SandboxRecord) => ({
@@ -731,7 +795,13 @@ export default function contribute(server: PluginServerContext) {
         sourcePath = resolve(request.source.path);
         projectId = request.source.projectId;
         const existing = await resolveSandbox(sourcePath);
-        if (existing) return { ...request, metadata: { ...(request.metadata ?? {}), "paseo-msb": sandboxMeta(existing) } };
+        if (existing) {
+          return {
+            ...request,
+            source: { ...request.source, path: existing.projectRoot },
+            metadata: { ...(request.metadata ?? {}), "paseo-msb": sandboxMeta(existing) },
+          };
+        }
       } else if (request.source.kind === "worktree") {
         projectId = request.source.projectId;
         // `branchName` names a NEW branch; a checkout keeps the branch it selected.
@@ -753,18 +823,25 @@ export default function contribute(server: PluginServerContext) {
       if (!sourcePath) throw new Error("[paseo-msb] Refused workspace creation: missing source project path.");
 
       const parentSandbox = await resolveSandbox(sourcePath);
+      const pluginBotName = request.source.kind === "directory" ? botsPluginName(sourcePath) : null;
+      const botsPluginDir = pluginBotName !== null;
+      const nativeBotDir = Boolean(BOT_ROOT) && isInside(sourcePath, BOT_ROOT!);
       const rawProfile = request.metadata?.["paseo-msb.profile"];
       const effectiveMode: SandboxMode =
-        rawProfile === "bot" || rawProfile === "worker" || rawProfile === "worker-lan" ? rawProfile
-          : isInside(sourcePath, BOT_ROOT) || parentSandbox?.mode === "bot" ? "bot"
-            : isInside(sourcePath, PROJECTS_ROOT) || isWorkerMode(parentSandbox?.mode) ? "worker"
-              : (() => { throw new Error(`[paseo-msb] Refused workspace creation for '${sourcePath}': must be under ${PROJECTS_ROOT} or ${BOT_ROOT}.`); })();
+        botsPluginDir ? "bot"
+          : rawProfile === "bot" || rawProfile === "worker" || rawProfile === "worker-lan" ? rawProfile
+            : nativeBotDir || parentSandbox?.mode === "bot" ? "bot"
+              : isInside(sourcePath, PROJECTS_ROOT) || isWorkerMode(parentSandbox?.mode) ? "worker"
+                : (() => {
+                    const allowed = [PROJECTS_ROOT, ...(BOT_ROOT ? [BOT_ROOT] : []), ...(BOTS_PLUGIN_ROOT ? [BOTS_PLUGIN_ROOT] : [])].join(" or ");
+                    throw new Error(`[paseo-msb] Refused workspace creation for '${sourcePath}': must be under ${allowed}.`);
+                  })();
 
       if (isWorkerMode(effectiveMode) && !isInside(sourcePath, PROJECTS_ROOT) && !isWorkerMode(parentSandbox?.mode)) {
         throw new Error(`[paseo-msb] Refused Worker microVM for '${sourcePath}': must be under ${PROJECTS_ROOT}.`);
       }
-      if (effectiveMode === "bot" && !isInside(sourcePath, BOT_ROOT) && !isInside(sourcePath, PROJECTS_ROOT) && !parentSandbox) {
-        throw new Error(`[paseo-msb] Refused Bot microVM for '${sourcePath}': must be under ${BOT_ROOT} or ${PROJECTS_ROOT}.`);
+      if (effectiveMode === "bot" && !botsPluginDir && !nativeBotDir && !isInside(sourcePath, PROJECTS_ROOT) && !parentSandbox) {
+        throw new Error(`[paseo-msb] Refused Bot microVM for '${sourcePath}': must be under an enabled bot root or ${PROJECTS_ROOT}.`);
       }
 
       let lanAllow: string[] = [];
@@ -787,9 +864,13 @@ export default function contribute(server: PluginServerContext) {
 
       if (effectiveMode === "bot") {
         recordForge = "none";
-        recordRepo = `_bot/${sanitizeSlug(basename(sourcePath), "bot")}`;
+        recordRepo = `_bot/${sanitizeSlug(pluginBotName ?? basename(sourcePath), "bot")}`;
         recordBranch = sanitizeBranch(requestedBranch ?? request.title, `bot-${instance}`);
-        helperArgs = ["create", "--mode", "bot", "--repo", recordRepo, "--branch", recordBranch, "--instance", instance];
+        syncPluginBotPerms(pluginBotName);
+        helperArgs = [
+          "create", "--mode", "bot", "--repo", recordRepo, "--branch", recordBranch, "--instance", instance,
+          ...(pluginBotName ? ["--bot-name", pluginBotName] : []),
+        ];
       } else {
         let parsedOrigin: { forge: string; repo?: string; url?: string; label: string };
         let sha = "";
@@ -879,6 +960,7 @@ export default function contribute(server: PluginServerContext) {
         throw new Error("[paseo-msb] Bots cannot spawn agents inside a Bot microVM (Bot workspaces are UI-only). Call devbox_create_workspace first, then create_agent with that workspaceId.");
       }
       const disableAskQuestions = isChildAgent || request.metadata?.["paseo-msb.askQuestions"] === false;
+      if (live.mode === "bot" && BOTS_PLUGIN_ENABLED) syncPluginBotPerms(botsPluginName(live.projectRoot));
       const wrap = buildWrap("agent", live, request.cwd, disableAskQuestions);
       if (live.mode !== "bot") return { ...request, wrap };
       const altProviders: string[] = [

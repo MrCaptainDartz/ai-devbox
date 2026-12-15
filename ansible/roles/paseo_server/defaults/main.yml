@@ -39,6 +39,8 @@ paseo_bots_skills_host_dir: "{{ paseo_server_user_home }}/bots-skills"
 paseo_bots_data_dir: "{{ paseo_server_user_home }}/.paseo/plugin-data/paseo-bots"
 paseo_bots_root: "{{ paseo_bots_data_dir }}/shared/Bots"
 paseo_bots_skills_root: "{{ paseo_bots_data_dir }}/library/skills"
+# Extra Paseo plugins ({ id, source, ref? }) installed once when absent; must not impact the sandbox.
+paseo_extra_plugins: []
 paseo_server_plugin_dir: /opt/paseo-plugins/paseo-msb
 paseo_server_wrap_binary: /usr/local/bin/devbox-wrap
 paseo_server_endpoint_key: "{{ dev_user_endpoint_key | default('/home/' ~ dev_name ~ '/.ssh/endpoint_ed25519') }}"

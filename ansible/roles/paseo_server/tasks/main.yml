@@ -611,7 +611,7 @@
   until: paseo_web_probe.stdout in ['200', '302', '401']
   when: paseo_server_enabled | default(false)
 
-- name: Install @oliexe/paseo-bots plugin when absent
+- name: Install configured Paseo plugins when absent
   ansible.builtin.shell:
     executable: /bin/bash
     cmd: |
@@ -621,22 +621,24 @@
         PASEO_PASSWORD="$(awk '/^PASEO_PASSWORD=/{sub(/^PASEO_PASSWORD=/,""); print; exit}' "$env_file")"
         export PASEO_PASSWORD
       fi
-      if {{ paseo_server_bin | quote }} plugin ls --json | jq -e '(if type == "array" then . else (.plugins // .entries // []) end) | any(.[]; .id == "paseo-bots")' >/dev/null 2>&1; then
+      plugin_id={{ item.id | quote }}
+      if {{ paseo_server_bin | quote }} plugin ls --json | jq -e --arg id "$plugin_id" '(if type == "array" then . else (.plugins // .entries // []) end) | any(.[]; .id == $id)' >/dev/null 2>&1; then
         exit 0
       fi
-      {{ paseo_server_bin | quote }} plugin install {{ paseo_bots_package | quote }} --json >/dev/null
+      {{ paseo_server_bin | quote }} plugin install {{ item.source | quote }} --id "$plugin_id"{% if item.ref | default('', true) | string | trim | length > 0 %} --ref {{ item.ref | quote }}{% endif %} --json >/dev/null
       echo CHANGED
+  loop: "{{ ([{'id': 'paseo-bots', 'source': paseo_bots_package}] if (paseo_bots_plugin_enabled | default(false)) else []) + (paseo_extra_plugins | default([], true)) }}"
+  loop_control:
+    label: "{{ item.id }}"
   become: true
   become_user: "{{ paseo_server_user }}"
   environment:
     HOME: "{{ paseo_server_user_home }}"
     PASEO_HOME: "{{ paseo_server_user_home }}/.paseo"
     PATH: "{{ paseo_server_npm_prefix }}/bin:{{ paseo_server_node_root }}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-  register: paseo_bots_install
-  changed_when: "'CHANGED' in paseo_bots_install.stdout"
-  when:
-    - paseo_server_enabled | default(false)
-    - paseo_bots_plugin_enabled | default(false)
+  register: paseo_plugins_install
+  changed_when: "'CHANGED' in paseo_plugins_install.stdout"
+  when: paseo_server_enabled | default(false)
 
 - name: Wait for paseo-bots relay to listen on its fixed loopback port
   ansible.builtin.wait_for:

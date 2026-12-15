@@ -24,6 +24,13 @@ paseo_native_bot_enabled: true
 paseo_bots_plugin_enabled: false
 paseo_bots_version: "0.5.1"
 paseo_bots_relay_port: 6768
+# Optional extra Paseo plugins (unsandboxed on host, installed once when absent; UI self-updates preserved; only sandbox-neutral plugins).
+paseo_extra_plugins: []
+#  - id: mermaid
+#    source: "npm:paseo-plugin-mermaid@0.6.0"
+#  - id: paseo-doc-viewer
+#    source: "git:nkwib/paseo-doc-viewer"
+#    ref: "v0.8.0"
 paseo_server_hostnames:
   - "devbox.local"
 

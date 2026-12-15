@@ -71,6 +71,21 @@
         - paseo_bots_plugin_enabled | default(false)
       tags: [always]
 
+    - name: Pre-flight check that paseo_extra_plugins entries are valid
+      ansible.builtin.assert:
+        that:
+          - item is mapping
+          - item.id is defined and item.id is string and item.id == (item.id | trim) and (item.id | length) > 0
+          - item.source is defined and item.source is string and item.source == (item.source | trim) and (item.source | length) > 0
+          - not (item.id is match('^-')) and not (item.source is match('^-'))
+          - item.id not in ['paseo-msb', 'paseo-bots']
+          - (item.ref is not defined) or (item.ref is none) or (item.ref is string and item.ref == (item.ref | trim) and (item.ref | length) > 0 and not (item.ref is match('^-')) and (item.source is match('^(git:|https?://|ssh://|git@)')))
+          - (paseo_extra_plugins | default([], true) | select('mapping') | map(attribute='id', default='') | list | unique | length) == (paseo_extra_plugins | default([], true) | length)
+        fail_msg: "Invalid paseo_extra_plugins entry {{ item }}: requires unique trimmed id (not paseo-msb/paseo-bots), trimmed source, and optional git ref."
+      loop: "{{ paseo_extra_plugins | default([], true) }}"
+      when: paseo_server_enabled | default(false)
+      tags: [always]
+
     - name: Check whether each forge's account key exists on the control node
       ansible.builtin.stat:
         path: "{{ item.key_src }}"

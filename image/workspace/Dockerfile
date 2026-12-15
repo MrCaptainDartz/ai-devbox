@@ -81,7 +81,7 @@ RUN set -eu; \
       printf '#!/bin/sh\ncase "${1:-}" in install|remove|update|list|config|--version|-v|--help|-h) exec /usr/local/bin/pi-real "$@" ;; esac\nif [ "${DEVBOX_NO_ASK_USER:-0}" != "1" ] && [ -d /opt/pi-ask-user/node_modules/@juicesharp/rpiv-ask-user-question ]; then\n  exec /usr/local/bin/pi-real --extension /opt/pi-ask-user/node_modules/@juicesharp/rpiv-ask-user-question "$@"\nfi\nexec /usr/local/bin/pi-real "$@"\n' > /usr/local/bin/pi; \
       chmod 0755 /usr/local/bin/pi; \
       install -D -m 0600 /tmp/settings.json /root/.pi/agent/settings.json; \
-      printf '{"type":"get_commands"}\n' | timeout 60 /usr/local/bin/pi --mode rpc --no-session >/dev/null 2>&1 || true; \
+      (printf '{"type":"get_commands"}\n'; sleep 5) | timeout 60 /usr/local/bin/pi --mode rpc --no-session >/dev/null 2>&1 || true; \
       echo pi >> /etc/devbox-agents; \
     fi; \
     if [ "${INSTALL_AGY}" = "1" ]; then \

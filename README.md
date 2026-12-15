@@ -43,9 +43,9 @@ Proxmox VE VM (Ubuntu, cpu_type = host → /dev/kvm)
 
 ```text
 .
-├── iac/                            OpenTofu config for the Proxmox VE VM (cloud-init, CPU host/KVM)
+├── iac/                            OpenTofu config for the Proxmox VE VM (cloud-init, CPU host/KVM, 40 GiB OS + 120 GiB XFS reflink disk for msb)
 │   └── terraform.tfvars.example
-├── image/workspace/                OCI image `devbox/workspace:1` (Debian, Pi, Docker, dev/IaC/net tools)
+├── image/workspace/                OCI image `devbox/workspace:1` (Debian, Pi, Antigravity, Docker, dev/IaC/net tools)
 │   ├── Dockerfile
 │   ├── devbox-warmup.sh            Background dockerd startup inside workers
 │   ├── settings.json               Default Pi packages & model settings
@@ -142,6 +142,7 @@ cd ../ansible && ansible-playbook -i inventory/inventory.yml playbook.yml && ans
      - **`Bot`** (UI-only): persistent `/workspace`, read-only `/projects:ro`, and Paseo MCP tools (`devbox_import_project`, `devbox_sync_projects`, `devbox_create_workspace`, `devbox_create_lan_workspace`) to orchestrate worker microVMs 24/7. The dedicated `/home/paseo/bot` project (`paseo_native_bot_enabled`) and the optional `@oliexe/paseo-bots` plugin (`paseo_bots_plugin_enabled`, relay on `127.0.0.1:6768`) are independently toggleable in `all.yml`.
    - **Branches**: use the pencil button to name a **Branch off** branch, **Check out** to keep an existing branch name, or **Project directory** to inherit the mirror's branch on the latest forge commit.
    - **HTTP previews**: open the **Preview** panel (globe icon) on a Worker to forward a microVM port to `127.0.0.1:2400-2499` and view it in Paseo Desktop's Browser tab. Stop previews when finished (active tunnels keep the worker out of idle auto-stop).
+   - **Coding agents & plugins**: `devbox_agents` selects the agents installed on host + microVMs (`pi`, `antigravity`). Optional UI-only Paseo plugins can be listed in `paseo_extra_plugins` (unsandboxed on host; only add sandbox-neutral plugins).
    - **Interactive Pi**: `rpiv-ask-user-question` is enabled by default for human sessions (toggleable in the composer) and always disabled on bot-spawned agents.
    - **Archiving**: archiving stops the microVM, revokes its relay key, and keeps up to `devbox_workspace_max_archived` (default `40`) restorable archives. If host free disk drops below `devbox_workspace_min_free_disk_gb` at creation time, the oldest archives are evicted automatically down to `devbox_workspace_min_archived` (default `4`).
 4. **Manual inspection / maintenance**:

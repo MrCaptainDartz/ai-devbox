@@ -1,6 +1,7 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { closeSync, constants as fsConstants, existsSync, fchmodSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, watch, writeFileSync, type FSWatcher } from "node:fs";
+import { rm } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { basename, dirname, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -55,6 +56,7 @@ const BOTS_PLUGIN_ENABLED = Boolean(RUNTIME_CONFIG.botsPluginEnabled);
 const BOTS_PLUGIN_ROOT = BOTS_PLUGIN_ENABLED ? resolve(RUNTIME_CONFIG.botsPluginRoot) : null;
 const BOTS_PLUGIN_HOST_DIR = BOTS_PLUGIN_ENABLED ? resolve(RUNTIME_CONFIG.botsPluginHostDir) : null;
 const BOTS_PLUGIN_SKILLS_HOST_DIR = BOTS_PLUGIN_ENABLED ? resolve(RUNTIME_CONFIG.botsPluginSkillsHostDir) : null;
+const BOTS_PLUGIN_SETTINGS_FILE = BOTS_PLUGIN_ENABLED ? resolve(RUNTIME_CONFIG.botsPluginSettingsFile) : null;
 const WORK_ROOT = resolve(RUNTIME_CONFIG.workRoot);
 const STATE_FILE = resolve(RUNTIME_CONFIG.stateFile);
 const FORGES_FILE = resolve(RUNTIME_CONFIG.forgesFile);
@@ -134,6 +136,12 @@ const botsPluginName = (p: string): string | null => {
   const realRoot = realOrResolve(BOTS_PLUGIN_HOST_DIR);
   const name = basename(realChild);
   return dirname(realChild) === realRoot && BOT_NAME_RE.test(name) ? name : null;
+};
+const pluginBotIdFromPath = (p: string): string | null => {
+  if (!BOTS_PLUGIN_ROOT || !BOTS_PLUGIN_HOST_DIR) return null;
+  const resolved = resolve(p), parent = realOrResolve(dirname(resolved)), name = basename(resolved);
+  const realRoot = realOrResolve(BOTS_PLUGIN_HOST_DIR);
+  return (parent === realRoot || parent === BOTS_PLUGIN_ROOT || parent === BOTS_PLUGIN_HOST_DIR) && BOT_NAME_RE.test(name) ? name : null;
 };
 
 // Widen mode 0600 files written by paseo-bots (uploads, logs, skills) for the shared group without following symlinks.
@@ -583,6 +591,108 @@ async function runDeleteProject(project: string): Promise<{ deleted: string; pro
   return { deleted: project, projectId };
 }
 
+// Archive Paseo workspaces, destroy microVMs, and remove host dirs for bots deleted from paseo-bots.
+const BOTS_RECONCILE_GRACE_MS = 30_000;
+let botsReconciling = false;
+let botsReconcileQueued = false;
+
+function readActivePluginBotIds(): Set<string> | null {
+  if (!BOTS_PLUGIN_SETTINGS_FILE) return null;
+  try {
+    const bots = (JSON.parse(readFileSync(BOTS_PLUGIN_SETTINGS_FILE, "utf8")) as { values?: { bots?: Array<{ id?: unknown }> } })?.values?.bots;
+    return Array.isArray(bots) ? new Set(bots.map((b) => b?.id).filter((id): id is string => typeof id === "string" && BOT_NAME_RE.test(id))) : null;
+  } catch { return null; }
+}
+
+async function reconcileDeletedPluginBots(isDisposed: () => boolean): Promise<void> {
+  if (!BOTS_PLUGIN_ENABLED || !BOTS_PLUGIN_ROOT || !BOTS_PLUGIN_HOST_DIR || isDisposed()) return;
+  if (botsReconciling) { botsReconcileQueued = true; return; }
+  botsReconciling = true;
+  try {
+    const activeIds = readActivePluginBotIds();
+    if (!activeIds) return;
+    const now = Date.now();
+    const isPastGrace = (tsMs: number) => tsMs > 0 && now - tsMs > BOTS_RECONCILE_GRACE_MS;
+    const push = (m: Map<string, string[]>, k: string, v: string) => m.set(k, [...(m.get(k) ?? []), v]);
+
+    const liveList = JSON.parse(await runHelper(["ls", "--json"], 10_000)) as Array<{
+      instance: string; mode?: string; projectRoot?: string; created?: string; createdAt?: string;
+    }>;
+    const staleSandboxes = new Map<string, string[]>(), staleWorkspaces = new Map<string, string[]>();
+    const protectedBots = new Set<string>(), staleDirs = new Set<string>();
+
+    for (const rec of liveList) {
+      const botId = rec.mode === "bot" && rec.projectRoot ? pluginBotIdFromPath(rec.projectRoot) : null;
+      if (!botId || activeIds.has(botId)) continue;
+      const createdMs = Date.parse(rec.created ?? rec.createdAt ?? "") || 0;
+      if (!isPastGrace(createdMs)) protectedBots.add(botId);
+      else push(staleSandboxes, botId, rec.instance);
+    }
+
+    try {
+      for (const entry of readdirSync(BOTS_PLUGIN_HOST_DIR, { withFileTypes: true })) {
+        if (!entry.isDirectory() || entry.isSymbolicLink() || !BOT_NAME_RE.test(entry.name) || activeIds.has(entry.name)) continue;
+        const st = lstatSync(resolve(BOTS_PLUGIN_HOST_DIR, entry.name));
+        if (!st.isDirectory() || st.isSymbolicLink()) continue;
+        if (!isPastGrace(st.mtimeMs)) protectedBots.add(entry.name);
+        else staleDirs.add(entry.name);
+      }
+    } catch {}
+
+    try {
+      const { stdout } = await execFileAsync(PASEO_BIN, ["workspace", "ls", "--background", "--json"], { timeout: 10_000 });
+      for (const ws of unwrapList<WorkspaceEntry>(JSON.parse(stdout || "[]"), "workspaces")) {
+        const wsId = ws.workspaceId ?? ws.id, cwd = ws.cwd ?? ws.workspaceDirectory ?? ws.directory ?? ws.path;
+        const botId = cwd ? pluginBotIdFromPath(cwd) : null;
+        if (wsId && botId && !activeIds.has(botId) && !protectedBots.has(botId)) push(staleWorkspaces, botId, wsId);
+      }
+    } catch (err) {
+      console.error("[paseo-msb] deferring deleted bot cleanup (failed to list Paseo workspaces):", errMsg(err));
+      return;
+    }
+
+    const botIds = new Set([...staleSandboxes.keys(), ...staleWorkspaces.keys(), ...staleDirs].filter((id) => !protectedBots.has(id)));
+    if (isDisposed() || botIds.size === 0) return;
+
+    let destroyedAny = false;
+    for (const botId of botIds) {
+      if (isDisposed()) break;
+      let ok = true;
+      for (const wsId of staleWorkspaces.get(botId) ?? []) {
+        if (isDisposed()) break;
+        try { await execFileAsync(PASEO_BIN, ["workspace", "archive", wsId], { timeout: 30_000 }); }
+        catch (err) { ok = false; console.error(`[paseo-msb] failed to archive deleted bot workspace ${wsId} (${botId}):`, errMsg(err)); }
+      }
+      if (!ok || isDisposed()) continue;
+
+      for (const instance of staleSandboxes.get(botId) ?? []) {
+        if (isDisposed()) break;
+        stopPreviewsForInstance(instance);
+        try { await runHelper(["destroy", instance], 25_000); destroyedAny = true; }
+        catch (err) { ok = false; console.error(`[paseo-msb] failed to destroy deleted bot sandbox ${instance} (${botId}):`, errMsg(err)); }
+      }
+      if (!ok || isDisposed()) continue;
+
+      const botDir = resolve(BOTS_PLUGIN_HOST_DIR, botId);
+      if (dirname(botDir) === BOTS_PLUGIN_HOST_DIR) {
+        try {
+          const st = lstatSync(botDir);
+          if (st.isDirectory() && !st.isSymbolicLink()) await rm(botDir, { recursive: true, force: true });
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") { ok = false; console.error(`[paseo-msb] failed to remove deleted bot dir ${botDir}:`, errMsg(err)); }
+        }
+      }
+      if (ok) console.log(`[paseo-msb] cleaned deleted plugin bot ${botId}`);
+    }
+    if (destroyedAny && !isDisposed()) await refreshSandboxState();
+  } catch (err) {
+    console.error("[paseo-msb] deleted bot reconciliation failed:", errMsg(err));
+  } finally {
+    botsReconciling = false;
+    if (botsReconcileQueued && !isDisposed()) { botsReconcileQueued = false; void reconcileDeletedPluginBots(isDisposed); }
+  }
+}
+
 async function createWorkerWorkspace(
   paseo: { workspaces: { create: (opts: Parameters<PluginServerContext["paseo"]["workspaces"]["create"]>[0]) => ReturnType<PluginServerContext["paseo"]["workspaces"]["create"]> } },
   sourcePath: string,
@@ -1009,10 +1119,38 @@ export default function contribute(server: PluginServerContext) {
     }),
   ];
 
+  let disposed = false, botsWatcher: FSWatcher | null = null;
+  let botsDebounce: ReturnType<typeof setTimeout> | null = null, botsInterval: ReturnType<typeof setInterval> | null = null;
+  const isDisposed = () => disposed;
+  const scheduleBotsReconcile = (delayMs = 2_000) => {
+    if (disposed) return;
+    if (botsDebounce) clearTimeout(botsDebounce);
+    botsDebounce = setTimeout(() => { botsDebounce = null; void reconcileDeletedPluginBots(isDisposed); }, delayMs);
+    botsDebounce.unref?.();
+  };
+  const ensureBotsWatcher = () => {
+    if (disposed || botsWatcher || !BOTS_PLUGIN_SETTINGS_FILE || !existsSync(dirname(BOTS_PLUGIN_SETTINGS_FILE))) return;
+    try {
+      botsWatcher = watch(dirname(BOTS_PLUGIN_SETTINGS_FILE), (_ev, f) => { if (!f || f === basename(BOTS_PLUGIN_SETTINGS_FILE)) scheduleBotsReconcile(); });
+      botsWatcher.on("error", () => { botsWatcher?.close(); botsWatcher = null; });
+    } catch {}
+  };
+  if (BOTS_PLUGIN_ENABLED && BOTS_PLUGIN_SETTINGS_FILE) {
+    ensureBotsWatcher();
+    scheduleBotsReconcile(3_000);
+    botsInterval = setInterval(() => { ensureBotsWatcher(); void reconcileDeletedPluginBots(isDisposed); }, 60_000);
+    botsInterval.unref?.();
+  }
+
   return () => {
+    disposed = true;
+    botsReconcileQueued = false;
+    if (botsDebounce) clearTimeout(botsDebounce);
+    if (botsInterval) clearInterval(botsInterval);
+    botsWatcher?.close();
     for (const id of [...activePreviews.keys()]) stopPreviewById(id);
     for (const req of [...pendingLanRequests.values()]) req.resolve({ approved: false, reason: "Plugin reloaded." });
     reservedPreviewPorts.clear();
-    for (const dispose of disposers) dispose();
+    for (const dispose of disposers) if (typeof dispose === "function") dispose();
   };
 }

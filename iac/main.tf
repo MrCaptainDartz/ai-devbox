@@ -53,6 +53,7 @@ resource "proxmox_virtual_environment_vm" "ubuntu_vm" {
 
   machine         = each.value.machine_type
   bios            = each.value.bios
+  scsi_hardware   = "virtio-scsi-single"
   keyboard_layout = each.value.keyboard_layout
 
   # EFI disk required if UEFI (ovmf)
@@ -91,6 +92,22 @@ resource "proxmox_virtual_environment_vm" "ubuntu_vm" {
     iothread     = each.value.disk_iothread
     backup       = each.value.disk_backup
     file_format  = each.value.disk_file_format
+  }
+
+  # Dedicated XFS reflink disk for microsandbox (/home/devbox/.microsandbox).
+  dynamic "disk" {
+    for_each = each.value.msb_disk_size_gb > 0 ? [1] : []
+    content {
+      datastore_id = coalesce(each.value.msb_disk_datastore_id, each.value.disk_datastore_id)
+      interface    = each.value.msb_disk_interface
+      size         = each.value.msb_disk_size_gb
+      discard      = each.value.disk_discard
+      ssd          = each.value.disk_ssd
+      iothread     = each.value.disk_iothread
+      backup       = each.value.msb_disk_backup
+      file_format  = each.value.disk_file_format
+      serial       = "devbox-msb"
+    }
   }
 
   # Dynamic network interfaces

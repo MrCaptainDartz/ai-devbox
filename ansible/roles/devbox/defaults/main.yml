@@ -12,6 +12,9 @@ devbox_msb_link: /usr/local/bin/msb
 devbox_msb_download_dir: "/var/cache/devbox-msb/{{ devbox_msb_version }}"
 devbox_msb_kvm_group: kvm
 devbox_msb_dev_name: "{{ sandbox_user_name }}"
+devbox_msb_home: "/home/{{ devbox_msb_dev_name }}/.microsandbox"
+# Dedicated XFS reflink disk attached by OpenTofu (serial & XFS label) for CoW flat rootfs.
+devbox_msb_disk_label: devbox-msb
 
 devbox_workspace_root: "/home/{{ devbox_msb_dev_name }}/work"
 devbox_workspace_helper: /usr/local/bin/devbox-workspace
@@ -38,6 +41,7 @@ paseo_bots_skills_root: "{{ paseo_server_user_home | default('/home/' ~ dev_name
 devbox_agents:
   - pi
 devbox_agy_auth_dir: /etc/devbox/agy-auth
+devbox_agy_login_cmd_file: "{{ playbook_dir }}/output/devbox-agy-login.txt"
 devbox_git_user_name: "Devbox Agent"
 devbox_git_user_email: "devbox-agent@local"
 

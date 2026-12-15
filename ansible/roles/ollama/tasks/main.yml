@@ -91,16 +91,6 @@
   when:
     - ollama_signin_url | default('') | length > 0
 
-- name: Remove Ollama sign-in URL file once signed in
-  ansible.builtin.file:
-    path: "{{ ollama_signin_url_file }}"
-    state: absent
-  delegate_to: localhost
-  become: false
-  when:
-    - ollama_signin_result is not skipped
-    - (ollama_signin_url | default('') | length) == 0
-
 - name: Report Ollama sign-in URL file when authentication is pending
   ansible.builtin.debug:
     msg: "Ollama cloud sign-in pending — open the URL saved in {{ ollama_signin_url_file }}"

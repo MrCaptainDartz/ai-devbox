@@ -101,10 +101,10 @@ If using Ollama `:cloud` models, open the sign-in URL exported by the play:
 cat ansible/output/ollama-signin-url.txt
 ```
 
-If `antigravity` is enabled in `devbox_agents`, sign in once on the VM so both Paseo and new/resumed microVMs receive the credentials:
+If `antigravity` is enabled in `devbox_agents`, sign in once using the command exported in `ansible/output/devbox-agy-login.txt`:
 
 ```bash
-ssh ubuntu@<vm> sudo devbox-agy-login
+ssh -t ubuntu@<vm> sudo devbox-agy-login
 ```
 
 ### Targeted Updates & Rebuild

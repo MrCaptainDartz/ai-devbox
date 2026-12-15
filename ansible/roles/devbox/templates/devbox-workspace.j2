@@ -5,6 +5,7 @@ set -euo pipefail
 MSB={{ devbox_msb_binary | quote }}
 IMAGE={{ devbox_workspace_image | quote }}
 ROOT={{ devbox_workspace_root | quote }}
+MSB_HOME={{ devbox_msb_home | quote }}
 PROJECTS_ROOT={{ paseo_server_repos_root | default('/home/' ~ dev_name ~ '/projects') | quote }}
 IMPORTS_DIR="$ROOT/_imports"
 LOCK_FILE="$ROOT/.lock"
@@ -531,14 +532,16 @@ CONF
     msb_mounts+=(--mount-file "$PI_MODELS_FILE:/root/.pi/agent/models.json:ro")
   fi
   [ -n "$bot_name_arg" ] && assert_bot_dir_safe "$bot_dir" "$bot_name_arg"
+  local root_disk_spec="${ROOT_DISK_GB}G"
+  [ "$(stat -f -c %T "$MSB_HOME" 2>/dev/null || true)" = "xfs" ] && root_disk_spec="flat:${ROOT_DISK_GB}G"
   local -a msb_cmd=(
-    "$MSB" create "$IMAGE" --name "$instance"
+    "$MSB" create "$IMAGE" --name "$instance" --pull never
     --mount-dir "$clone:$guest_root" --mount-dir "$sessions:$sessions"
     "${docker_args[@]}" "${msb_mounts[@]}"
     --conf "$MSB_NETWORK_CONFIG"
-    --root-disk "${ROOT_DISK_GB}G"
+    --root-disk "$root_disk_spec"
     --net-default-egress deny --net-rule "$rules" "${dns_args[@]}" "${secret_args[@]}"
-    --cpus "$cpus" --memory "${mem_mb}M"
+    --cpus "$cpus" --memory "${mem_mb}M" --thp madvise --nested-virt false
   )
   run_msb_with_forge "$forge" "${msb_cmd[@]}" >&2 || die "msb create failed" 3
   MADE_SANDBOX="$instance"
@@ -639,8 +642,8 @@ assert_not_creating() {
 
 avail_mem_mb() { awk '/^MemAvailable:/ { print int($2 / 1024); exit }' /proc/meminfo; }
 avail_disk_gb() {
-  local target="$ROOT"; [ -d "$target" ] || target="/"
-  df -Pk "$target" | awk 'NR==2 { print int($4 / 1048576) }'
+  local p1="$ROOT" p2="$MSB_HOME"; [ -d "$p1" ] || p1="/"; [ -d "$p2" ] || p2="/"
+  df -Pk "$p1" "$p2" | awk 'NR>1 { g = int($4 / 1048576); if (m == "" || g < m) m = g } END { print m + 0 }'
 }
 
 # Prints archived instances eligible for eviction (oldest first), keeping the $1 newest.

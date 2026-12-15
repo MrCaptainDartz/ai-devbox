@@ -46,6 +46,41 @@
     mode: '0755'
   when: "'antigravity' in (devbox_agents | default(['pi']))"
 
+# Emit exact interactive SSH login command in output/ until Antigravity credentials are synced.
+- name: Check whether Antigravity credentials are already synced
+  ansible.builtin.find:
+    paths: "{{ devbox_agy_auth_dir }}"
+    patterns: "antigravity-oauth-token*"
+    file_type: file
+  register: devbox_agy_creds_found
+  when: "'antigravity' in (devbox_agents | default(['pi']))"
+
+- name: Export Antigravity login command when credentials are missing
+  when:
+    - "'antigravity' in (devbox_agents | default(['pi']))"
+    - (devbox_agy_creds_found.matched | default(0)) == 0
+  block:
+    - name: Ensure local output directory exists for Antigravity login command
+      ansible.builtin.file:
+        path: "{{ devbox_agy_login_cmd_file | dirname }}"
+        state: directory
+        mode: '0700'
+      delegate_to: localhost
+      become: false
+
+    - name: Write Antigravity login command to control node output file
+      ansible.builtin.copy:
+        content: |
+          ssh -t{% if (ansible_port | default(22) | int) != 22 %} -p {{ ansible_port | int }}{% endif %} {{ ((ansible_user | default('ubuntu')) ~ '@' ~ (ansible_host | default(inventory_hostname))) | quote }} sudo devbox-agy-login
+        dest: "{{ devbox_agy_login_cmd_file }}"
+        mode: '0600'
+      delegate_to: localhost
+      become: false
+
+    - name: Report Antigravity login command file when authentication is pending
+      ansible.builtin.debug:
+        msg: "Antigravity sign-in pending — run the command saved in {{ devbox_agy_login_cmd_file }}"
+
 # Return network failures on policy denial instead of synthetic HTTP 403s (which look like origin auth errors).
 - name: Configure msb HTTP denial behavior
   ansible.builtin.copy:
@@ -193,6 +228,72 @@
     groups: "{{ devbox_msb_kvm_group }}"
     append: true
 
+# Mount dedicated XFS reflink disk (matched by QEMU serial) at ~/.microsandbox before msb doctor and image load.
+- name: Locate the dedicated microsandbox disk by serial
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: "lsblk -dnpo NAME,SERIAL | awk -v s={{ devbox_msb_disk_label | quote }} '$2 == s { print $1; exit }'"
+  register: devbox_msb_disk
+  changed_when: false
+  when: devbox_msb_enabled | default(false)
+
+- name: Format, mount, and verify the XFS reflink microsandbox disk
+  when:
+    - devbox_msb_enabled | default(false)
+    - (devbox_msb_disk.stdout | default('') | trim) | length > 0
+  block:
+    - name: Install xfsprogs for microsandbox reflink storage
+      ansible.builtin.apt:
+        name: xfsprogs
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Format the dedicated microsandbox disk as XFS with reflink when unformatted
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -euo pipefail
+          dev={{ (devbox_msb_disk.stdout | trim) | quote }}
+          mp={{ devbox_msb_home | quote }}
+          if ! mountpoint -q "$mp" && [ -d "$mp" ] && [ -n "$(ls -A "$mp")" ]; then
+            echo "Refusing to mount $dev over non-empty $mp (rebuild VM to switch storage)" >&2
+            exit 1
+          fi
+          fstype="$(blkid -o value -s TYPE "$dev" 2>/dev/null || true)"
+          if [ -z "$fstype" ]; then
+            mkfs.xfs -m reflink=1,crc=1 -L {{ devbox_msb_disk_label | quote }} "$dev"
+            echo FORMATTED
+          elif [ "$fstype" != "xfs" ]; then
+            echo "Refusing to overwrite existing $fstype filesystem on $dev" >&2
+            exit 1
+          fi
+      register: devbox_msb_disk_mkfs
+      changed_when: "'FORMATTED' in devbox_msb_disk_mkfs.stdout"
+
+    - name: Mount the XFS reflink disk on ~/.microsandbox
+      ansible.posix.mount:
+        path: "{{ devbox_msb_home }}"
+        src: "LABEL={{ devbox_msb_disk_label }}"
+        fstype: xfs
+        opts: defaults,noatime,discard
+        state: mounted
+
+    - name: Verify XFS reflink is enabled on ~/.microsandbox
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: "xfs_info {{ devbox_msb_home | quote }} | grep -q 'reflink=1'"
+      changed_when: false
+
+- name: Ensure ~/.microsandbox ownership and restricted permissions
+  ansible.builtin.file:
+    path: "{{ devbox_msb_home }}"
+    state: directory
+    owner: "{{ devbox_msb_dev_name }}"
+    group: "{{ devbox_msb_dev_name }}"
+    mode: '0700'
+  when: devbox_msb_enabled | default(false)
+
 - name: Read msb doctor output as the sandbox account
   ansible.builtin.command:
     cmd: "{{ devbox_msb_binary }} doctor"
@@ -226,16 +327,13 @@
     mode: '0755'
   when: devbox_msb_enabled | default(false)
 
-- name: Create workspace root and restricted msb state directories
+- name: Create workspace root directory
   ansible.builtin.file:
-    path: "{{ item.path }}"
+    path: "{{ devbox_workspace_root }}"
     state: directory
     owner: "{{ devbox_msb_dev_name }}"
-    group: "{{ item.group }}"
-    mode: "{{ item.mode }}"
-  loop:
-    - { path: "{{ devbox_workspace_root }}", group: "{{ devbox_shared_group }}", mode: '0750' }
-    - { path: "/home/{{ devbox_msb_dev_name }}/.microsandbox", group: "{{ devbox_msb_dev_name }}", mode: '0700' }
+    group: "{{ devbox_shared_group }}"
+    mode: '0750'
   when: devbox_msb_enabled | default(false)
 
 - name: Create the user unit directory
@@ -309,7 +407,7 @@
 
 - name: Read msb's authorised keys
   ansible.builtin.command:
-    cmd: "cat /home/{{ devbox_msb_dev_name }}/.microsandbox/ssh/authorized_keys"
+    cmd: "cat {{ devbox_msb_home }}/ssh/authorized_keys"
   become: true
   become_user: "{{ devbox_msb_dev_name }}"
   register: devbox_msb_authorized

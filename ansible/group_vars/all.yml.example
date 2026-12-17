@@ -22,7 +22,7 @@ paseo_server_node_sha256: "e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b6
 # - paseo_bots_plugin_enabled: @oliexe/paseo-bots plugin (relay pinned to a fixed loopback port).
 paseo_native_bot_enabled: true
 paseo_bots_plugin_enabled: false
-paseo_bots_version: "0.6.0"
+paseo_bots_version: "0.6.2"
 paseo_bots_relay_port: 6768
 # Optional extra Paseo plugins (unsandboxed on host, installed once when absent; UI self-updates preserved; only sandbox-neutral plugins).
 paseo_extra_plugins: []

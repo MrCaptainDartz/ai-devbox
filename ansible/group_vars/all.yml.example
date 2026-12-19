@@ -13,6 +13,8 @@ dev_egress_loopback_extra_ports: []
 
 paseo_server_enabled: true
 paseo_server_port: 6767
+# Optional CIDRs allowed to reach Paseo directly over VPN/LAN (e.g. mobile over WireGuard); empty = SSH-only loopback.
+paseo_server_direct_cidrs: []
 # Initial install pins (Paseo daemon and paseo-bots can also self-update from the Paseo UI afterwards).
 paseo_server_version: "0.21.5"
 paseo_server_node_version: "24.24.0"

@@ -19,7 +19,8 @@ devbox_agents:
   - pi
 paseo_server_agy_bin: /usr/local/bin/agy
 
-paseo_server_listen_list: "127.0.0.1:{{ paseo_server_port }}"
+paseo_server_direct_cidrs: []
+paseo_server_listen_list: "{{ ('0.0.0.0:' if ((paseo_server_direct_cidrs | default([], true)) | length > 0) else '127.0.0.1:') ~ (paseo_server_port | string) }}"
 paseo_server_hostnames:
   - "devbox.local"
 

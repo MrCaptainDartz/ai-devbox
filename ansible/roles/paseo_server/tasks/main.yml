@@ -683,7 +683,7 @@
 - name: Report the Paseo SSH endpoint and password path
   ansible.builtin.debug:
     msg:
-      - "Paseo Remote SSH endpoint: ssh://{{ paseo_server_user }}@<vm-ip> (daemon bound to 127.0.0.1:{{ paseo_server_port }} only)"
+      - "Paseo endpoint: ssh://{{ paseo_server_user }}@<vm-ip> (daemon listening on {{ paseo_server_listen_list }})"
       - "Paseo password file (control node): {{ paseo_server_password_file }}"
       - "Native bot project: {{ paseo_server_bot_root if (paseo_native_bot_enabled | default(true)) else 'disabled' }}"
       - "paseo-bots plugin: {{ ('enabled (bots dir: ' ~ paseo_bots_host_dir ~ ', relay: 127.0.0.1:' ~ (paseo_bots_relay_port | string) ~ ')') if (paseo_bots_plugin_enabled | default(false)) else 'disabled' }}"

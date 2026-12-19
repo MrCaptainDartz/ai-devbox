@@ -9,8 +9,7 @@ audit_workspace_helper: "{{ devbox_workspace_helper | default('/usr/local/bin/de
 audit_relay_path: "{{ git_broker_relay | default('/opt/git-broker/bin/relay') }}"
 audit_inference_alias: "{{ (inference_gateway_models | default([{'alias': 'author'}], true) | first).alias | default('author') }}"
 
-audit_public_expected_ports:
-  - "22"
+audit_public_expected_ports: "{{ ['22'] + ([paseo_server_port | default(6767) | string] if (paseo_server_enabled | default(false) and ((paseo_server_direct_cidrs | default([], true)) | length > 0)) else []) }}"
 
 audit_expected_ports: >-
   {{ (['53']

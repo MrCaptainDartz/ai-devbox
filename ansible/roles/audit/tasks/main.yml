@@ -371,8 +371,9 @@
       # Difference check allows idle hosts while failing on any undeclared listener.
       - audit_public_ports.stdout_lines | difference(audit_public_expected_ports) | length == 0
       - audit_loopback_ports.stdout_lines | difference(audit_expected_ports) | length == 0
+      - (not (paseo_server_enabled | default(false))) or ((paseo_server_direct_cidrs | default([], true)) | length == 0) or ((paseo_server_port | default(6767) | string) in audit_public_ports.stdout_lines)
     fail_msg: >-
-      Unexpected listener(s): public={{ audit_public_ports.stdout_lines }},
+      Unexpected or missing listener(s): public={{ audit_public_ports.stdout_lines }} (expected {{ audit_public_expected_ports }}),
       loopback={{ audit_loopback_ports.stdout_lines }} vs expected {{ audit_expected_ports }}.
       Every new loopback service must authenticate its callers or join the blocked-port list.
 
@@ -601,11 +602,15 @@
     - paseo_server_enabled | default(false)
     - devbox_msb_enabled | default(false)
 
-- name: Assert Paseo port is not exposed in UFW (SSH-only loopback daemon)
+- name: Assert Paseo UFW exposure matches paseo_server_direct_cidrs exactly
+  vars:
+    _p: "{{ paseo_server_port | default(6767) | string }}"
+    _cidrs: "{{ paseo_server_direct_cidrs | default([], true) | sort | unique }}"
+    _ufw_sources: "{{ audit_ufw.stdout | regex_findall('(?m)^' ~ _p ~ '/tcp(?:\\s+\\(v6\\))?\\s+ALLOW\\s+(\\S+)') | sort | unique }}"
   ansible.builtin.assert:
     that:
-      - audit_ufw.stdout is not search('^' ~ (paseo_server_port | default(6767) | string) ~ '/tcp\\s+ALLOW', multiline=True)
-    fail_msg: "UFW exposes Paseo port {{ paseo_server_port | default(6767) }}/tcp; Paseo must stay loopback-only over SSH."
+      - _ufw_sources == _cidrs
+    fail_msg: "UFW rules for Paseo port {{ _p }}/tcp are {{ _ufw_sources }}, expected exact match {{ _cidrs }}."
   when: paseo_server_enabled | default(false)
 
 - name: Check sandbox home permissions are traverse-only (0710)

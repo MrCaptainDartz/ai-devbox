@@ -53,6 +53,17 @@
     comment: 'SSH (rate limited)'
   notify: Reload UFW
 
+- name: Allow direct Paseo access from declared VPN/LAN CIDRs
+  community.general.ufw:
+    rule: allow
+    port: "{{ paseo_server_port | default(6767) | string }}"
+    proto: tcp
+    from_ip: "{{ item }}"
+    comment: 'Paseo direct (VPN/LAN)'
+  loop: "{{ paseo_server_direct_cidrs | default([], true) }}"
+  when: paseo_server_enabled | default(false)
+  notify: Reload UFW
+
 - name: Enable UFW firewall with logging
   community.general.ufw:
     state: enabled

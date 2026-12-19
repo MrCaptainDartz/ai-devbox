@@ -503,6 +503,8 @@ CONF
 
   if [ "$mode" = "worker-lan" ]; then
     local r suffix
+    # Block Worker (LAN) from reaching Paseo or the bots relay on any host IP/gateway (keeps host SSH usable).
+    rules="deny@host:tcp:$PASEO_PORT,deny@host:tcp:$BOTS_RELAY_PORT,$rules"
     for r in "${lan_allow[@]}"; do
       if [[ "$r" == "private" || "$r" == private:* ]]; then
         # Expand "private" strictly to RFC1918 CIDRs (never 169.254/16 or 100.64/10).

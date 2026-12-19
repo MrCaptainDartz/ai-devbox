@@ -4,7 +4,7 @@
     "relay": {
       "enabled": false
     },
-    "hostnames": {{ (paseo_server_hostnames + ['127.0.0.1', 'localhost', 'host.microsandbox.internal']) | unique | to_json }},
+    "hostnames": {{ (paseo_server_hostnames + ['127.0.0.1', 'localhost', 'host.microsandbox.internal'] + (((ansible_all_ipv4_addresses | default([])) + ([ansible_host] if (ansible_host is defined) else [])) if ((paseo_server_direct_cidrs | default([], true)) | length > 0) else [])) | unique | to_json }},
     "tools": {
       "enabled": true,
       "groups": {

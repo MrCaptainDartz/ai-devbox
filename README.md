@@ -4,7 +4,7 @@ OpenTofu + Ansible to provision a **Proxmox VE** VM as a 24/7 **AI development h
 
 - **No real credentials inside agents.** Forge SSH keys, forge API tokens, and LLM provider keys stay in separate host accounts and are relayed or substituted outside the microVM.
 - **One KVM microVM per workspace.** Every workspace gets its own Linux kernel, standalone Git clone, and Docker daemon.
-- **Always-on VM, thin client laptop.** Everything runs 24/7 on the VM; Paseo Desktop on your laptop is a remote client over SSH (`127.0.0.1:6767` only).
+- **Always-on VM, thin client laptop & mobile.** Everything runs 24/7 on the VM; Paseo Desktop connects over SSH (`127.0.0.1:6767`), with optional CIDR-restricted direct access (`paseo_server_direct_cidrs`) for Paseo Mobile over VPN.
 - **Disposable by design.** No migration roles: `tofu destroy && tofu apply` + `ansible-playbook` rebuilds a clean Devbox from scratch.
 
 ---
@@ -126,9 +126,9 @@ cd ../ansible && ansible-playbook -i inventory/inventory.yml playbook.yml && ans
 
 ## Using Paseo + `paseo-msb`
 
-1. **Connect Paseo Desktop** (**Settings → Add host → Remote SSH**):
-   - Destination: `ssh://paseo@<vm-ip>`
-   - Password: `cat ansible/output/paseo-password.txt` (generated once, `0600`, gitignored).
+1. **Connect Paseo Desktop / Mobile**:
+   - **Desktop** (**Settings → Add host → Remote SSH**): `ssh://paseo@<vm-ip>` + password from `ansible/output/paseo-password.txt` (generated once, `0600`, gitignored).
+   - **Mobile over VPN/LAN** (optional): set `paseo_server_direct_cidrs` in `all.yml` to your VPN/LAN IPv4 CIDRs (apply with `--tags firewall,devbox,paseo`), then use **Add host → Direct connection** (`<vm-ip>`, port `6767`, SSL off) + the same password.
 2. **Manage projects** from the **Projects** screen in the sidebar, via a Bot (`devbox_import_project` / `devbox_sync_projects`), or over SSH:
    ```bash
    ssh paseo@<vm> "devbox-import --forge forgejo --repo Owner/name"

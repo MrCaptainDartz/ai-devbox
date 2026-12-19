@@ -71,6 +71,17 @@
         - paseo_bots_plugin_enabled | default(false)
       tags: [always]
 
+    - name: Pre-flight check that paseo_server_direct_cidrs entries are valid non-wildcard IPv4 CIDRs
+      ansible.builtin.assert:
+        that:
+          - item is string
+          - item is match('^([0-9]{1,3}(\.[0-9]{1,3}){3}/([89]|[12][0-9]|3[0-2]))$')
+          - not (item is match('^0\.'))
+        fail_msg: "Invalid paseo_server_direct_cidrs entry '{{ item }}': must be an IPv4 CIDR (/8../32, never 0.0.0.0/0 or IPv6)."
+      loop: "{{ paseo_server_direct_cidrs | default([], true) }}"
+      when: paseo_server_enabled | default(false)
+      tags: [always]
+
     - name: Pre-flight check that paseo_extra_plugins entries are valid
       ansible.builtin.assert:
         that:

@@ -155,8 +155,8 @@ function useAnchoredEditor(locked = false) {
   return { open, anchor, triggerRef, show, close, dismiss };
 }
 
-// RNModal avoids clipping inside the composer toolbar.
-function AnchoredEditor({ c, anchor, sheet, onClose, children }: { c: Colors; anchor: AnchorRect | null; sheet: boolean; onClose: () => void; children: ReactNode }) {
+// Mobile uses Paseo's native Modal; desktop uses a compact floating card anchored to the icon.
+function AnchoredEditor({ c, title, anchor, sheet, onClose, children }: { c: Colors; title: string; anchor: AnchorRect | null; sheet: boolean; onClose: () => void; children: ReactNode }) {
   const { width: viewportWidth, height: viewportHeight } = useWindowDimensions();
   const [cardHeight, setCardHeight] = useState(0);
   const width = Math.min(320, Math.max(220, viewportWidth - 24));
@@ -169,7 +169,7 @@ function AnchoredEditor({ c, anchor, sheet, onClose, children }: { c: Colors; an
     : Math.max(12, (viewportHeight - (cardHeight || 180)) / 2);
 
   useEffect(() => {
-    if (Platform.OS !== "web") return;
+    if (sheet || Platform.OS !== "web") return;
     const target = globalThis as typeof globalThis & {
       addEventListener?: (type: string, listener: (event: { key?: string }) => void) => void;
       removeEventListener?: (type: string, listener: (event: { key?: string }) => void) => void;
@@ -177,12 +177,17 @@ function AnchoredEditor({ c, anchor, sheet, onClose, children }: { c: Colors; an
     const onKeyDown = (event: { key?: string }) => { if (event.key === "Escape") onClose(); };
     target.addEventListener?.("keydown", onKeyDown);
     return () => target.removeEventListener?.("keydown", onKeyDown);
-  }, [onClose]);
+  }, [sheet, onClose]);
 
-  // Bottom sheet lifts above the mobile keyboard; desktop uses the anchored card.
-  const position = sheet
-    ? { left: 12, right: 12, bottom: 12 }
-    : { top, left, width };
+  if (sheet) {
+    return (
+      <Modal title={title} open onOpenChange={(next) => { if (!next) onClose(); }}>
+        <Modal.Content>
+          <View style={{ gap: 12 }}>{children}</View>
+        </Modal.Content>
+      </Modal>
+    );
+  }
 
   return (
     <RNModal transparent visible animationType="none" onRequestClose={onClose} statusBarTranslucent>
@@ -197,7 +202,9 @@ function AnchoredEditor({ c, anchor, sheet, onClose, children }: { c: Colors; an
             onLayout={(event) => setCardHeight(event.nativeEvent.layout.height)}
             style={{
               position: "absolute",
-              ...position,
+              top,
+              left,
+              width,
               maxHeight,
               backgroundColor: c.surface1,
               borderColor: c.border,
@@ -222,7 +229,44 @@ function AnchoredEditor({ c, anchor, sheet, onClose, children }: { c: Colors; an
   );
 }
 
-function InlineEditorInput({ c, value, onChangeText, placeholder, color, onSubmit, disabled }: {
+function MobileFieldTile({ c, icon, iconTint, label, accentBorder, accessibilityLabel, onPress }: {
+  c: Colors;
+  icon: string;
+  iconTint: string;
+  label: string;
+  accentBorder?: string;
+  accessibilityLabel: string;
+  onPress: () => void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      onPress={onPress}
+      style={({ pressed }) => ({
+        width: "100%",
+        minHeight: 48,
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "center",
+        gap: 7,
+        backgroundColor: pressed ? c.surface2 : c.surface1,
+        borderColor: accentBorder ?? c.border,
+        borderWidth: 1,
+        borderRadius: 12,
+        paddingHorizontal: 10,
+        paddingVertical: 12,
+      })}
+    >
+      <Icon name={icon} size={17} color={iconTint} />
+      <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "500", flexShrink: 1 }} numberOfLines={1}>
+        {label}
+      </Text>
+    </Pressable>
+  );
+}
+
+function InlineEditorInput({ c, value, onChangeText, placeholder, color, onSubmit, disabled, mobile }: {
   c: Colors;
   value: string;
   onChangeText: (value: string) => void;
@@ -230,6 +274,7 @@ function InlineEditorInput({ c, value, onChangeText, placeholder, color, onSubmi
   color: string;
   onSubmit: () => void;
   disabled?: boolean;
+  mobile?: boolean;
 }) {
   return (
     <TextInput
@@ -243,32 +288,38 @@ function InlineEditorInput({ c, value, onChangeText, placeholder, color, onSubmi
       autoFocus
       editable={!disabled}
       returnKeyType="done"
-      style={{
-        color,
-        backgroundColor: "transparent",
-        borderWidth: 0,
-        paddingHorizontal: 0,
-        paddingVertical: 8,
-        fontSize: 12,
-        ...(Platform.OS === "web" ? { outlineWidth: 0, outlineColor: "transparent" } : {}),
-      }}
+      style={
+        mobile
+          ? { ...textInputStyle(c, 14), color }
+          : {
+              color,
+              backgroundColor: "transparent",
+              borderWidth: 0,
+              paddingHorizontal: 0,
+              paddingVertical: 8,
+              fontSize: 12,
+              ...(Platform.OS === "web" ? { outlineWidth: 0, outlineColor: "transparent" } : {}),
+            }
+      }
     />
   );
 }
 
-function EditorActions({ c, saving, left, onCancel, onApply }: {
+function EditorActions({ c, saving, left, onCancel, onApply, mobile }: {
   c: Colors;
   saving: boolean;
   left?: ReactNode;
   onCancel: () => void;
   onApply: () => void;
+  mobile?: boolean;
 }) {
+  const size = mobile ? "sm" : "xs";
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
       {left}
       <View style={{ flex: 1 }} />
-      <PillButton c={c} label="Cancel" variant="secondary" size="xs" disabled={saving} onPress={onCancel} />
-      <PillButton c={c} label="Apply" variant="primary" size="xs" disabled={saving} onPress={onApply} />
+      <PillButton c={c} label="Cancel" variant="secondary" size={size} disabled={saving} onPress={onCancel} />
+      <PillButton c={c} label="Apply" variant="primary" size={size} disabled={saving} onPress={onApply} />
     </View>
   );
 }
@@ -279,6 +330,7 @@ function SandboxProfileField({ theme, layout }: PluginNewWorkspaceItemProps) {
   const toast = useToast();
   const [saving, setSaving] = useState(false);
   const editor = useAnchoredEditor(saving);
+  const isMobile = layout.compact || layout.platform !== "web";
   const explicit = nw.metadata["paseo-msb.profile"];
   const defaultProfile: SandboxProfile = nw.project?.name === "bot" || nw.project?.name === "Bots" ? "bot" : "worker";
   const value: SandboxProfile =
@@ -302,17 +354,29 @@ function SandboxProfileField({ theme, layout }: PluginNewWorkspaceItemProps) {
   };
 
   return (
-    <View ref={editor.triggerRef} collapsable={false}>
-      <PillButton
-        c={c}
-        icon={visual.icon}
-        iconTint={visual.warning ? yellow : c.foregroundMuted}
-        size="xs"
-        accessibilityLabel={`Sandbox profile: ${visual.label}`}
-        onPress={editor.show}
-      />
+    <View ref={editor.triggerRef} collapsable={false} style={isMobile ? { flex: 1, minWidth: 0 } : undefined}>
+      {isMobile ? (
+        <MobileFieldTile
+          c={c}
+          icon={visual.icon}
+          iconTint={visual.warning ? yellow : c.foregroundMuted}
+          label={visual.label}
+          accentBorder={visual.warning ? yellow : undefined}
+          accessibilityLabel={`Sandbox profile: ${visual.label}`}
+          onPress={editor.show}
+        />
+      ) : (
+        <PillButton
+          c={c}
+          icon={visual.icon}
+          iconTint={visual.warning ? yellow : c.foregroundMuted}
+          size="xs"
+          accessibilityLabel={`Sandbox profile: ${visual.label}`}
+          onPress={editor.show}
+        />
+      )}
       {editor.open ? (
-        <AnchoredEditor c={c} anchor={editor.anchor} sheet={layout.compact || layout.platform !== "web"} onClose={editor.dismiss}>
+        <AnchoredEditor c={c} title="Sandbox profile" anchor={editor.anchor} sheet={isMobile} onClose={editor.dismiss}>
           {PROFILE_OPTIONS.map((option) => {
             const selected = option.value === value;
             return (
@@ -325,29 +389,33 @@ function SandboxProfileField({ theme, layout }: PluginNewWorkspaceItemProps) {
                 style={({ pressed }) => ({
                   flexDirection: "row",
                   alignItems: "center",
-                  gap: 8,
-                  paddingHorizontal: 8,
-                  paddingVertical: 7,
-                  borderRadius: 8,
+                  gap: isMobile ? 10 : 8,
+                  paddingHorizontal: isMobile ? 12 : 8,
+                  paddingVertical: isMobile ? 11 : 7,
+                  borderRadius: isMobile ? 10 : 8,
                   backgroundColor: selected || pressed ? c.surface2 : "transparent",
                 })}
               >
                 <Icon
                   name={option.icon}
-                  size={14}
+                  size={isMobile ? 16 : 14}
                   color={option.warning ? yellow : selected ? c.foreground : c.foregroundMuted}
                 />
-                <Text
-                  style={{
-                    flex: 1,
-                    color: selected ? c.foreground : c.foregroundMuted,
-                    fontSize: 12,
-                    fontWeight: selected ? "600" : "500",
-                  }}
-                >
-                  {option.label}
-                </Text>
-                {selected ? <Icon name="Check" size={13} color={c.foregroundMuted} /> : null}
+                <View style={{ flex: 1, gap: 2 }}>
+                  <Text
+                    style={{
+                      color: selected ? c.foreground : c.foregroundMuted,
+                      fontSize: isMobile ? 14 : 12,
+                      fontWeight: selected ? "600" : "500",
+                    }}
+                  >
+                    {option.label}
+                  </Text>
+                  {isMobile ? (
+                    <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{option.description}</Text>
+                  ) : null}
+                </View>
+                {selected ? <Icon name="Check" size={isMobile ? 16 : 13} color={c.foregroundMuted} /> : null}
               </Pressable>
             );
           })}
@@ -364,6 +432,7 @@ function BranchNameField({ theme, layout }: PluginNewWorkspaceItemProps) {
   const [err, setErr] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const editor = useAnchoredEditor(saving);
+  const isMobile = layout.compact || layout.platform !== "web";
 
   useEffect(() => { if (!editor.open) setDraft(nw.branch ?? ""); }, [nw.branch, editor.open]);
   if (nw.isolation !== "worktree" || nw.baseRef?.type === "change-request") return null;
@@ -394,31 +463,44 @@ function BranchNameField({ theme, layout }: PluginNewWorkspaceItemProps) {
   };
 
   return (
-    <View ref={editor.triggerRef} collapsable={false}>
-      <PillButton
-        c={c}
-        icon="Pencil"
-        iconTint={custom ? yellow : c.foregroundMuted}
-        size="xs"
-        accessibilityLabel={custom ? `Branch off name: ${saved}` : "Name the Branch off branch"}
-        onPress={showEditor}
-      />
+    <View ref={editor.triggerRef} collapsable={false} style={isMobile ? { flex: 1, minWidth: 0 } : undefined}>
+      {isMobile ? (
+        <MobileFieldTile
+          c={c}
+          icon="Pencil"
+          iconTint={custom ? yellow : c.foregroundMuted}
+          label={custom ? saved : "Branch"}
+          accentBorder={custom ? yellow : undefined}
+          accessibilityLabel={custom ? `Branch off name: ${saved}` : "Name the Branch off branch"}
+          onPress={showEditor}
+        />
+      ) : (
+        <PillButton
+          c={c}
+          icon="Pencil"
+          iconTint={custom ? yellow : c.foregroundMuted}
+          size="xs"
+          accessibilityLabel={custom ? `Branch off name: ${saved}` : "Name the Branch off branch"}
+          onPress={showEditor}
+        />
+      )}
       {editor.open ? (
-        <AnchoredEditor c={c} anchor={editor.anchor} sheet={layout.compact || layout.platform !== "web"} onClose={editor.dismiss}>
+        <AnchoredEditor c={c} title="Branch name" anchor={editor.anchor} sheet={isMobile} onClose={editor.dismiss}>
           <InlineEditorInput
             c={c}
             value={draft}
             onChangeText={(value) => { setDraft(value); if (err) setErr(null); }}
             onSubmit={() => void apply()}
             placeholder="Branch off name (empty = auto)"
-            color={normalized ? yellow : c.foregroundMuted}
+            color={normalized ? yellow : c.foreground}
             disabled={saving}
+            mobile={isMobile}
           />
           {draft.trim() && normalized !== draft.trim() ? (
-            <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{normalized ? `Branch: ${normalized}` : invalidMsg}</Text>
+            <Text style={{ color: c.foregroundMuted, fontSize: isMobile ? 12 : 11 }}>{normalized ? `Branch: ${normalized}` : invalidMsg}</Text>
           ) : null}
-          {err ? <Text style={{ color: c.statusDanger, fontSize: 11 }}>{err}</Text> : null}
-          <EditorActions c={c} saving={saving} onCancel={editor.dismiss} onApply={() => void apply()} />
+          {err ? <Text style={{ color: c.statusDanger, fontSize: isMobile ? 12 : 11 }}>{err}</Text> : null}
+          <EditorActions c={c} saving={saving} mobile={isMobile} onCancel={editor.dismiss} onApply={() => void apply()} />
         </AnchoredEditor>
       ) : null}
     </View>
@@ -432,6 +514,7 @@ function LanScopeField({ theme, layout }: PluginNewWorkspaceItemProps) {
   const [err, setErr] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const editor = useAnchoredEditor(saving);
+  const isMobile = layout.compact || layout.platform !== "web";
 
   if (!LAN_ENABLED || nw.metadata["paseo-msb.profile"] !== "worker-lan") return null;
 
@@ -466,36 +549,50 @@ function LanScopeField({ theme, layout }: PluginNewWorkspaceItemProps) {
   };
 
   return (
-    <View ref={editor.triggerRef} collapsable={false}>
-      <PillButton
-        c={c}
-        icon="Network"
-        iconTint={custom ? yellow : c.foregroundMuted}
-        size="xs"
-        accessibilityLabel={`LAN scope: ${currentRules.join(", ")}`}
-        onPress={showEditor}
-      />
+    <View ref={editor.triggerRef} collapsable={false} style={isMobile ? { flex: 1, minWidth: 0 } : undefined}>
+      {isMobile ? (
+        <MobileFieldTile
+          c={c}
+          icon="Network"
+          iconTint={custom ? yellow : c.foregroundMuted}
+          label={custom ? currentRules.join(", ") : "LAN: Private"}
+          accentBorder={custom ? yellow : undefined}
+          accessibilityLabel={`LAN scope: ${currentRules.join(", ")}`}
+          onPress={showEditor}
+        />
+      ) : (
+        <PillButton
+          c={c}
+          icon="Network"
+          iconTint={custom ? yellow : c.foregroundMuted}
+          size="xs"
+          accessibilityLabel={`LAN scope: ${currentRules.join(", ")}`}
+          onPress={showEditor}
+        />
+      )}
       {editor.open ? (
-        <AnchoredEditor c={c} anchor={editor.anchor} sheet={layout.compact || layout.platform !== "web"} onClose={editor.dismiss}>
+        <AnchoredEditor c={c} title="LAN scope" anchor={editor.anchor} sheet={isMobile} onClose={editor.dismiss}>
           <InlineEditorInput
             c={c}
             value={draft}
             onChangeText={(value) => { setDraft(value); if (err) setErr(null); }}
             onSubmit={() => void apply()}
             placeholder="private | IP/CIDR[:icmp|tcp|udp[:port]]"
-            color={err ? c.statusDanger : draftCustom ? yellow : c.foregroundMuted}
+            color={err ? c.statusDanger : draftCustom ? yellow : c.foreground}
             disabled={saving}
+            mobile={isMobile}
           />
-          {err ? <Text style={{ color: c.statusDanger, fontSize: 11 }}>{err}</Text> : null}
+          {err ? <Text style={{ color: c.statusDanger, fontSize: isMobile ? 12 : 11 }}>{err}</Text> : null}
           <EditorActions
             c={c}
             saving={saving}
+            mobile={isMobile}
             left={
               <PillButton
                 c={c}
                 label="Private"
                 variant="secondary"
-                size="xs"
+                size={isMobile ? "sm" : "xs"}
                 disabled={saving}
                 onPress={() => { setDraft(""); void apply(""); }}
               />
@@ -505,6 +602,18 @@ function LanScopeField({ theme, layout }: PluginNewWorkspaceItemProps) {
           />
         </AnchoredEditor>
       ) : null}
+    </View>
+  );
+}
+
+// Group sandbox controls in one row so mobile displays labeled tiles side by side instead of stacked thin bars.
+function SandboxControlsField(props: PluginNewWorkspaceItemProps) {
+  const isMobile = props.layout.compact || props.layout.platform !== "web";
+  return (
+    <View style={{ flexDirection: "row", alignItems: isMobile ? "stretch" : "center", gap: isMobile ? 8 : 6 }}>
+      <BranchNameField {...props} />
+      <SandboxProfileField {...props} />
+      {LAN_ENABLED ? <LanScopeField {...props} /> : null}
     </View>
   );
 }
@@ -1039,14 +1148,8 @@ export default function contribute(client: PluginClientContext) {
   };
 
   const disposers = [
-    client.addNewWorkspaceItem({ id: "branch-name", Component: BranchNameField }),
-    client.addNewWorkspaceItem({ id: "sandbox-profile", Component: SandboxProfileField }),
-    ...(LAN_ENABLED
-      ? [
-          client.addNewWorkspaceItem({ id: "lan-scope", Component: LanScopeField }),
-          client.addChatFooterItem({ id: "lan-approval", Component: LanApprovalFooter }),
-        ]
-      : []),
+    client.addNewWorkspaceItem({ id: "sandbox-controls", Component: SandboxControlsField }),
+    ...(LAN_ENABLED ? [client.addChatFooterItem({ id: "lan-approval", Component: LanApprovalFooter })] : []),
     client.addComposerItem({ id: "ask-questions", Component: AskQuestionsToggle }),
     client.addWorkspaceRowBadgeItem({ id: "sandbox-profile-badge", title: "Sandbox profile", icon: "Shield", Component: SandboxProfileBadge }),
     client.addWorkspacePanel({ id: "preview", title: "Preview", icon: "Globe", locations: ["explorer", "workspace"], Component: PreviewPanel }),

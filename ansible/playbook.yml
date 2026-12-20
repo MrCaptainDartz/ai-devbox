@@ -50,25 +50,30 @@
           the gateway upstream URL, or the devbox workspace/preview port ranges.
       when: dev_egress_filter_enabled | default(true)
 
-    - name: Pre-flight check that paseo_bots_relay_port is valid and does not collide
+    - name: Pre-flight check that Paseo auxiliary ports are valid and do not collide
       vars:
-        relay_port: "{{ paseo_bots_relay_port | default(6768) | int }}"
+        pi_bridge_needed: "{{ (devbox_msb_enabled | default(false)) and (paseo_server_enabled | default(false)) and ('pi' in (devbox_agents | default(['pi']))) }}"
+        bots_relay_needed: "{{ (paseo_server_enabled | default(false)) and (paseo_bots_plugin_enabled | default(false)) }}"
+        pi_bridge_port: "{{ paseo_pi_bridge_port | default(6768) | int }}"
+        relay_port: "{{ paseo_bots_relay_port | default(6769) | int }}"
         ssh_base: "{{ devbox_workspace_ssh_port_base | default(2300) | int }}"
         ssh_end: "{{ (devbox_workspace_ssh_port_base | default(2300) | int) + (devbox_workspace_ssh_port_span | default(100) | int) }}"
         preview_base: "{{ devbox_workspace_preview_port_base | default(2400) | int }}"
         preview_end: "{{ (devbox_workspace_preview_port_base | default(2400) | int) + (devbox_workspace_preview_port_span | default(100) | int) }}"
       ansible.builtin.assert:
         that:
-          - 1024 <= (relay_port | int) <= 65535
-          - (relay_port | int) != (paseo_server_port | default(6767) | int)
-          - (not (inference_gateway_enabled | default(true))) or ((relay_port | int) not in [inference_gateway_port | default(4000) | int, inference_gateway_upstream_url | default('http://127.0.0.1:11434') | urlsplit('port') | default(11434, true) | int])
-          - (not (git_broker_enabled | default(false))) or ((relay_port | int) != (git_broker_ssh_port | default(2222) | int))
-          - (not (devbox_msb_enabled | default(false))) or not ((ssh_base | int) <= (relay_port | int) < (ssh_end | int))
-          - (not (devbox_msb_enabled | default(false))) or not ((preview_base | int) <= (relay_port | int) < (preview_end | int))
-        fail_msg: "paseo_bots_relay_port ({{ relay_port }}) must be in 1024..65535 and distinct from active service ports and SSH/preview ranges."
-      when:
-        - paseo_server_enabled | default(false)
-        - paseo_bots_plugin_enabled | default(false)
+          - 1024 <= (item.port | int) <= 65535
+          - (item.port | int) != (paseo_server_port | default(6767) | int)
+          - (not (pi_bridge_needed | bool and bots_relay_needed | bool)) or ((relay_port | int) != (pi_bridge_port | int))
+          - (not (inference_gateway_enabled | default(true))) or ((item.port | int) not in [inference_gateway_port | default(4000) | int, inference_gateway_upstream_url | default('http://127.0.0.1:11434') | urlsplit('port') | default(11434, true) | int])
+          - (not (git_broker_enabled | default(false))) or ((item.port | int) != (git_broker_ssh_port | default(2222) | int))
+          - (not (devbox_msb_enabled | default(false))) or not ((ssh_base | int) <= (item.port | int) < (ssh_end | int))
+          - (not (devbox_msb_enabled | default(false))) or not ((preview_base | int) <= (item.port | int) < (preview_end | int))
+        fail_msg: "{{ item.name }} ({{ item.port }}) must be in 1024..65535 and distinct from active service ports and SSH/preview ranges."
+      loop: >-
+        {{ ([{'name': 'paseo_pi_bridge_port', 'port': pi_bridge_port}] if (pi_bridge_needed | bool) else [])
+           + ([{'name': 'paseo_bots_relay_port', 'port': relay_port}] if (bots_relay_needed | bool) else []) }}
+      when: paseo_server_enabled | default(false)
       tags: [always]
 
     - name: Pre-flight check that paseo_server_direct_cidrs entries are valid non-wildcard IPv4 CIDRs

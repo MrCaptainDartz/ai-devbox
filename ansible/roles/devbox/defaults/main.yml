@@ -21,7 +21,7 @@ devbox_workspace_helper: /usr/local/bin/devbox-workspace
 devbox_workspace_unit_dir: "/home/{{ devbox_msb_dev_name }}/.config/systemd/user"
 devbox_workspace_image: devbox/workspace:1
 devbox_workspace_cpus: "{{ [((ansible_facts['processor_vcpus'] | default(6)) | int) - 2, 2] | max }}"
-devbox_workspace_bot_cpus: 2
+devbox_workspace_bot_cpus: "{{ devbox_workspace_cpus }}"
 devbox_workspace_memory_mb: 8192
 devbox_workspace_bot_memory_mb: 2048
 devbox_workspace_root_disk_gb: 16
@@ -33,7 +33,8 @@ devbox_workspace_min_archived: 4
 devbox_workspace_idle_stop_hours: 4
 devbox_workspace_lan_enabled: true
 paseo_bots_plugin_enabled: false
-paseo_bots_relay_port: 6768
+paseo_bots_relay_port: 6769
+paseo_pi_bridge_port: 6768
 paseo_bots_host_dir: "{{ paseo_server_user_home | default('/home/' ~ dev_name) }}/bots"
 paseo_bots_root: "{{ paseo_server_user_home | default('/home/' ~ dev_name) }}/.paseo/plugin-data/paseo-bots/shared/Bots"
 paseo_bots_skills_host_dir: "{{ paseo_server_user_home | default('/home/' ~ dev_name) }}/bots-skills"

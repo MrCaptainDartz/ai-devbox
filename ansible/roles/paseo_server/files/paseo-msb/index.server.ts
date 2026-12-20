@@ -133,9 +133,8 @@ const botsPluginName = (p: string): string | null => {
   if (!BOTS_PLUGIN_HOST_DIR) return null;
   let realChild: string;
   try { realChild = realpathSync(p); } catch { return null; }
-  const realRoot = realOrResolve(BOTS_PLUGIN_HOST_DIR);
   const name = basename(realChild);
-  return dirname(realChild) === realRoot && BOT_NAME_RE.test(name) ? name : null;
+  return dirname(realChild) === realOrResolve(BOTS_PLUGIN_HOST_DIR) && BOT_NAME_RE.test(name) ? name : null;
 };
 const pluginBotIdFromPath = (p: string): string | null => {
   if (!BOTS_PLUGIN_ROOT || !BOTS_PLUGIN_HOST_DIR) return null;
@@ -319,6 +318,17 @@ async function resolveSandbox(cwd: string | null | undefined): Promise<SandboxRe
     return findSandboxForPath(cwd);
   }
   return null;
+}
+
+function parseValidatedLanAllow(rawRules: unknown): string[] {
+  if (!LAN_ENABLED) throw new Error("[paseo-msb] LAN workspaces are disabled by host policy.");
+  if (!Array.isArray(rawRules) || !rawRules.every((r) => typeof r === "string") || rawRules.length === 0) {
+    throw new Error("[paseo-msb] Worker (LAN) requires explicit 'paseo-msb.lanAllow' rules.");
+  }
+  const lanAllow = normalizeLanRules(rawRules as string[]);
+  const lanErr = validateLanRules(lanAllow);
+  if (lanErr) throw new Error(`[paseo-msb] Invalid LAN allow rules: ${lanErr}`);
+  return lanAllow;
 }
 
 function requireSandboxOrThrow(record: SandboxRecord | null, cwd: string | null | undefined, action: string): SandboxRecord {
@@ -901,6 +911,42 @@ export default function contribute(server: PluginServerContext) {
       let requestedBranch: string | undefined;
       let requestedRef: string | undefined;
 
+      if (request.source.kind === "managed_directory") {
+        const rawProfile = request.metadata?.["paseo-msb.profile"];
+        if (rawProfile !== undefined && rawProfile !== null && rawProfile !== "worker" && rawProfile !== "worker-lan") {
+          throw new Error("[paseo-msb] Refused non-Worker profile for a projectless workspace.");
+        }
+        const mode: "worker" | "worker-lan" = rawProfile === "worker-lan" ? "worker-lan" : "worker";
+        const lanAllow = mode === "worker-lan" ? parseValidatedLanAllow(request.metadata?.["paseo-msb.lanAllow"]) : [];
+        const instance = makeInstanceSlug(mode);
+        const created = JSON.parse(
+          await runHelper(
+            ["create", "--mode", mode, "--scratch", "--instance", instance, ...(mode === "worker-lan" ? lanAllow.flatMap((r) => ["--lan-allow", r]) : [])],
+            28_000,
+          ),
+        ) as { instance: string; mode?: SandboxMode; lanAllow?: string[]; projectRoot: string; sessionsDir?: string; connection: { port: number } };
+        const record: SandboxRecord = {
+          instance: created.instance ?? instance,
+          mode: created.mode ?? mode,
+          port: created.connection.port,
+          projectRoot: resolve(created.projectRoot),
+          sessionsDir: created.sessionsDir ?? `${dirname(resolve(created.projectRoot))}/.devbox/sessions`,
+          forge: "none",
+          repo: "_scratch/ws",
+          branch: "scratch",
+          ...(created.lanAllow?.length ? { lanAllow: created.lanAllow } : lanAllow.length ? { lanAllow } : {}),
+          createdAt: new Date().toISOString(),
+        };
+        const state = readState();
+        state[record.projectRoot] = record;
+        writeState(state);
+        // Path lies under ~/.paseo/workspaces -> _scratch so Paseo keeps projectId=null without managing host rm.
+        return {
+          ...request,
+          source: { kind: "directory" as const, path: record.projectRoot },
+          metadata: { ...(request.metadata ?? {}), "paseo-msb": sandboxMeta(record) },
+        };
+      }
       if (request.source.kind === "directory") {
         sourcePath = resolve(request.source.path);
         projectId = request.source.projectId;
@@ -954,17 +1000,7 @@ export default function contribute(server: PluginServerContext) {
         throw new Error(`[paseo-msb] Refused Bot microVM for '${sourcePath}': must be under an enabled bot root or ${PROJECTS_ROOT}.`);
       }
 
-      let lanAllow: string[] = [];
-      if (effectiveMode === "worker-lan") {
-        if (!LAN_ENABLED) throw new Error("[paseo-msb] LAN workspaces are disabled by host policy.");
-        const rawRules = request.metadata?.["paseo-msb.lanAllow"];
-        if (!Array.isArray(rawRules) || !rawRules.every((r) => typeof r === "string") || rawRules.length === 0) {
-          throw new Error("[paseo-msb] Worker (LAN) requires explicit 'paseo-msb.lanAllow' rules.");
-        }
-        lanAllow = normalizeLanRules(rawRules as string[]);
-        const lanErr = validateLanRules(lanAllow);
-        if (lanErr) throw new Error(`[paseo-msb] Invalid LAN allow rules: ${lanErr}`);
-      }
+      const lanAllow = effectiveMode === "worker-lan" ? parseValidatedLanAllow(request.metadata?.["paseo-msb.lanAllow"]) : [];
 
       if (!parentSandbox) projectId = await ensureProjectId(paseo, sourcePath, projectId);
       const instance = makeInstanceSlug(effectiveMode);

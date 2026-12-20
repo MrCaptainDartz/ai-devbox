@@ -300,6 +300,30 @@
     - paseo_server_enabled | default(false)
     - paseo_bots_plugin_enabled | default(false)
 
+# Point ~/.paseo/workspaces at devbox's _scratch root so Paseo keeps projectless sandboxes under "No project".
+- name: Symlink Paseo managed workspaces root to devbox scratch root
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      link={{ (paseo_server_user_home ~ '/.paseo/workspaces') | quote }}
+      target={{ (devbox_workspace_root | default('/home/' ~ sandbox_user_name ~ '/work') ~ '/_scratch') | quote }}
+      [ -d "$target" ] || { echo "missing scratch target $target (run devbox role first)" >&2; exit 1; }
+      [ -L "$link" ] && [ "$(readlink "$link")" = "$target" ] && exit 0
+      if [ -e "$link" ] && [ ! -L "$link" ]; then
+        [ -d "$link" ] && rmdir "$link" 2>/dev/null || { echo "$link exists and is not an empty directory; clean it before symlinking" >&2; exit 1; }
+      fi
+      ln -sfn "$target" "$link"
+      echo CHANGED
+  become: true
+  become_user: "{{ paseo_server_user }}"
+  register: paseo_scratch_symlink
+  changed_when: "'CHANGED' in paseo_scratch_symlink.stdout"
+  when:
+    - paseo_server_enabled | default(false)
+    - devbox_msb_enabled | default(false)
+  notify: Restart Paseo server
+
 # Shared dirs live outside ~/.paseo (which Paseo resets to 0700) so devbox mounts them without traversing ~/.paseo.
 - name: Create shared host directories for paseo-bots
   ansible.builtin.file:

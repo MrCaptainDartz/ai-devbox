@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 # Paseo Launch-wrap bridge into a msb microVM over loopback SSH.
+import fcntl
 import io
 import json
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -16,7 +18,8 @@ ENDPOINT_KEY = {{ paseo_server_endpoint_key | to_json }}
 HOST_NODE_BIN = {{ (paseo_server_node_root ~ "/bin") | to_json }}
 SSH_HOST = {{ devbox_workspace_ssh_host | default("127.0.0.1") | to_json }}
 PASEO_PORT = {{ paseo_server_port | default(6767) }}
-BOTS_RELAY_PORT = {{ paseo_bots_relay_port | default(6768) if (paseo_bots_plugin_enabled | default(false)) else 0 }}
+BOTS_RELAY_PORT = {{ paseo_bots_relay_port | default(6769) if (paseo_bots_plugin_enabled | default(false)) else 0 }}
+PI_BRIDGE_PORT = {{ paseo_pi_bridge_port | default(6768) | int if ('pi' in (devbox_agents | default(['pi']))) else 0 }}
 HOST_MCP_PORTS = tuple(p for p in (PASEO_PORT, BOTS_RELAY_PORT) if p > 0)
 GUEST_PI_BIN = "/usr/local/bin/pi"
 GUEST_AGY_BIN = "/usr/local/bin/agy"
@@ -78,7 +81,7 @@ def is_paseo_mcp_url(url: str) -> bool:
     if parsed.hostname not in PASEO_MCP_HOSTS or port not in HOST_MCP_PORTS:
         return False
     if port == PASEO_PORT:
-        return parsed.path == "/mcp" or parsed.path.startswith("/mcp/")
+        return parsed.path in ("/mcp", "/_internal/mcp") or parsed.path.startswith(("/mcp/", "/_internal/mcp/"))
     return parsed.path == "/mcp" or parsed.path.startswith(("/mcp/", "/bots/", "/mcp-oauth/"))
 
 
@@ -122,26 +125,78 @@ def strip_paseo_entries_from_js(text: str) -> str:
         pos = start
 
 
+def patch_paseo_tools_config_js(text: str, sandbox_mode: str) -> str:
+    marker, decoder, out, pos = "const paseoToolsConfig = ", json.JSONDecoder(), [], 0
+    while True:
+        idx = text.find(marker, pos)
+        if idx == -1:
+            out.append(text[pos:])
+            return "".join(out)
+        start = idx + len(marker)
+        out.append(text[pos:start])
+        if start < len(text) and text[start] == "{":
+            try:
+                obj, end = decoder.raw_decode(text, start)
+                if isinstance(obj, dict):
+                    if sandbox_mode != "bot":
+                        obj = {"baseUrl": "", "token": "", "namespace": {"name": "", "description": ""}, "tools": []}
+                    elif isinstance(obj.get("baseUrl"), str) and PI_BRIDGE_PORT > 0:
+                        parsed = urllib.parse.urlsplit(obj["baseUrl"])
+                        if parsed.hostname in ("127.0.0.1", "::1", "localhost") and parsed.port:
+                            obj = {**obj, "baseUrl": f"http://host.microsandbox.internal:{PI_BRIDGE_PORT}/b/{parsed.port}"}
+                    out.append(json.dumps(obj))
+                    pos = end
+                    continue
+            except ValueError:
+                pass
+        pos = start
+
+
+def has_unstripped_paseo_tools_config(text: str) -> bool:
+    if "paseoToolsConfig" not in text:
+        return False
+    marker, decoder, pos, found = "const paseoToolsConfig = ", json.JSONDecoder(), 0, False
+    while True:
+        idx = text.find(marker, pos)
+        if idx == -1:
+            return not found
+        found = True
+        try:
+            obj, end = decoder.raw_decode(text, idx + len(marker))
+        except ValueError:
+            return True
+        if not isinstance(obj, dict) or obj.get("baseUrl") or obj.get("token") or obj.get("tools"):
+            return True
+        pos = end
+
+
 def has_paseo_mcp_bytes(data: bytes) -> bool:
     return any(
         f":{port}/mcp".encode("ascii") in data
+        or f":{port}/_internal/mcp".encode("ascii") in data
         or f"host.microsandbox.internal:{port}".encode("ascii") in data
         or (port == BOTS_RELAY_PORT and f":{port}/bots/".encode("ascii") in data)
         for port in HOST_MCP_PORTS
-    )
+    ) or (PI_BRIDGE_PORT > 0 and f"host.microsandbox.internal:{PI_BRIDGE_PORT}".encode("ascii") in data)
 
 
 def patch_temp_file_bytes(path: str, data: bytes, sandbox_mode: str) -> bytes:
+    base = os.path.basename(path)
     if sandbox_mode == "bot":
+        if base == "paseo-integration.mjs":
+            data = patch_paseo_tools_config_js(
+                data.decode("utf-8", errors="surrogateescape"), sandbox_mode
+            ).encode("utf-8", errors="surrogateescape")
         for port in HOST_MCP_PORTS:
             target = f"http://host.microsandbox.internal:{port}".encode("ascii")
             for host in ("127.0.0.1", "[::1]", "localhost"):
                 data = data.replace(f"http://{host}:{port}".encode("ascii"), target)
         return data
 
-    text, base, patched = data.decode("utf-8", errors="surrogateescape"), os.path.basename(path), data
+    text, patched = data.decode("utf-8", errors="surrogateescape"), data
     if base == "paseo-integration.mjs":
-        patched = strip_paseo_entries_from_js(text).encode("utf-8", errors="surrogateescape")
+        patched_text = patch_paseo_tools_config_js(strip_paseo_entries_from_js(text), sandbox_mode)
+        patched = patched_text.encode("utf-8", errors="surrogateescape")
     elif base == "mcp.json":
         try:
             parsed = json.loads(text)
@@ -151,8 +206,17 @@ def patch_temp_file_bytes(path: str, data: bytes, sandbox_mode: str) -> bytes:
         except ValueError:
             pass
 
-    # Fail closed if any Paseo MCP endpoint survived stripping in worker mode.
-    if base in ("paseo-integration.mjs", "mcp.json") and has_paseo_mcp_bytes(patched):
+    # Fail closed if any Paseo MCP endpoint or unstripped Pi tool bridge baseUrl/token survived in worker mode.
+    if base in ("paseo-integration.mjs", "mcp.json") and (
+        has_paseo_mcp_bytes(patched)
+        or (
+            base == "paseo-integration.mjs"
+            and (
+                has_unstripped_paseo_tools_config(patched.decode("utf-8", errors="surrogateescape"))
+                or bool(re.search(rb'"baseUrl"\s*:\s*"http://(?:127\.0\.0\.1|localhost|\[::1\]):\d+', patched))
+            )
+        )
+    ):
         die(f"refused to mirror unstripped Paseo MCP config ({path}) into worker sandbox", 1)
     return patched
 
@@ -252,12 +316,59 @@ def patch_acp_jsonrpc_line(raw: bytes, sandbox_mode: str) -> bytes:
     return out
 
 
-def run_acp_ssh_bridge(ssh_argv: list[str], sandbox_mode: str) -> None:
-    proc = subprocess.Popen(ssh_argv, stdin=subprocess.PIPE)
-    if proc.stdin is None:
-        die("failed to open stdin pipe for ACP SSH bridge", 1)
-    ssh_stdin = proc.stdin
+def _acquire_acp_init_lock(instance: str) -> int | None:
+    # Serialize `agy acp` startup (through session/new) per microVM to avoid KVM/ELF thrashing.
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    lock_dir = runtime_dir if os.path.isdir(runtime_dir) and os.access(runtime_dir, os.W_OK) else tempfile.gettempdir()
+    safe_inst = re.sub(r"[^A-Za-z0-9_.-]", "_", instance) or "default"
+    path = os.path.join(lock_dir, f"devbox-acp-init-{os.getuid()}-{safe_inst}.lock")
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fd
+    except OSError:
+        return None
+
+
+def run_acp_ssh_bridge(ssh_argv: list[str], sandbox_mode: str, instance: str) -> None:
+    lock_fd = _acquire_acp_init_lock(instance)
+    lock_mu = threading.Lock()
+    timers: list[threading.Timer] = []
+
+    def _release_lock() -> None:
+        nonlocal lock_fd
+        with lock_mu:
+            fd, lock_fd = lock_fd, None
+            pending, timers[:] = list(timers), []
+        for t in pending:
+            t.cancel()
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def _schedule_release(delay: float, cond) -> None:
+        t = threading.Timer(delay, lambda: _release_lock() if cond() else None)
+        t.daemon = True
+        with lock_mu:
+            if lock_fd is None:
+                return
+            timers.append(t)
+        t.start()
+
+    try:
+        proc = subprocess.Popen(ssh_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    except Exception:
+        _release_lock()
+        raise
+    if proc.stdin is None or proc.stdout is None:
+        _release_lock()
+        die("failed to open stdio pipes for ACP SSH bridge", 1)
+    ssh_stdin, ssh_stdout = proc.stdin, proc.stdout
     abort_rc: list[int] = []
+    saw_session_req = False
+    _schedule_release(20.0, lambda: True)
 
     def _forward_signal(signum: int, _frame: object) -> None:
         if proc.poll() is None:
@@ -268,8 +379,11 @@ def run_acp_ssh_bridge(ssh_argv: list[str], sandbox_mode: str) -> None:
 
     # Pump stdin in a daemon thread so the main thread exits immediately if ssh terminates.
     def _pump_stdin() -> None:
+        nonlocal saw_session_req
         try:
             for line in sys.stdin.buffer:
+                if b'"session/new"' in line or b'"session/load"' in line:
+                    saw_session_req = True
                 out = patch_acp_jsonrpc_line(line, sandbox_mode)
                 try:
                     ssh_stdin.write(out)
@@ -288,6 +402,26 @@ def run_acp_ssh_bridge(ssh_argv: list[str], sandbox_mode: str) -> None:
                 pass
 
     threading.Thread(target=_pump_stdin, daemon=True).start()
+    first_line = True
+    try:
+        for line in ssh_stdout:
+            if first_line:
+                first_line = False
+                # Release shortly after `initialize` if the client does not follow up with session/new|load.
+                _schedule_release(1.0, lambda: not saw_session_req)
+            if b'"sessionId"' in line:
+                _release_lock()
+            try:
+                sys.stdout.buffer.write(line)
+                sys.stdout.buffer.flush()
+            except BrokenPipeError:
+                break
+    finally:
+        _release_lock()
+        try:
+            ssh_stdout.close()
+        except OSError:
+            pass
     rc = proc.wait()
     if abort_rc:
         sys.exit(abort_rc[0])
@@ -298,7 +432,7 @@ def main() -> None:
     if len(sys.argv) < 8:
         die("usage: devbox-wrap <agent|terminal|command> <worker|bot>[+noask] <instance> <port> <cwd> <sessions_dir> <cmd> [args...]", 2)
 
-    mode, raw_sandbox_mode, _instance, port, cwd, sessions_dir, cmd = sys.argv[1:8]
+    mode, raw_sandbox_mode, instance, port, cwd, sessions_dir, cmd = sys.argv[1:8]
     args = sys.argv[8:]
     no_ask = raw_sandbox_mode.endswith("+noask")
     sandbox_mode = raw_sandbox_mode[:-6] if no_ask else raw_sandbox_mode
@@ -330,7 +464,7 @@ def main() -> None:
     # Quote script once so OpenSSH concatenating argv does not split `sh -lc <script>`.
     ssh_argv = base_ssh_cmd(port, tty=(mode == "terminal")) + ["--", f"sh -lc {shlex.quote(remote_shell)}"]
     if mode == "agent" and guest_cmd == GUEST_AGY_BIN and any(a in ("acp", "--acp") for a in guest_args):
-        run_acp_ssh_bridge(ssh_argv, sandbox_mode)
+        run_acp_ssh_bridge(ssh_argv, sandbox_mode, instance)
     os.execvp("ssh", ssh_argv)
 
 

@@ -331,12 +331,23 @@ function SandboxProfileField({ theme, layout }: PluginNewWorkspaceItemProps) {
   const [saving, setSaving] = useState(false);
   const editor = useAnchoredEditor(saving);
   const isMobile = layout.compact || layout.platform !== "web";
+  const options = nw.project ? PROFILE_OPTIONS : PROFILE_OPTIONS.filter((o) => o.value !== "bot");
   const explicit = nw.metadata["paseo-msb.profile"];
   const defaultProfile: SandboxProfile = nw.project?.name === "bot" || nw.project?.name === "Bots" ? "bot" : "worker";
   const value: SandboxProfile =
-    explicit === "bot" || explicit === "worker" || (LAN_ENABLED && explicit === "worker-lan") ? explicit : defaultProfile;
+    (explicit === "bot" && Boolean(nw.project)) || explicit === "worker" || (LAN_ENABLED && explicit === "worker-lan") ? explicit : defaultProfile;
   const yellow = c.statusWarning ?? c.accent;
-  const visual = PROFILE_OPTIONS.find((option) => option.value === value) ?? PROFILE_OPTIONS[0];
+  const visual = options.find((option) => option.value === value) ?? options[0];
+
+  const staleProfile = explicit !== undefined && explicit !== null && explicit !== value;
+  const staleLan = value !== "worker-lan" && nw.metadata["paseo-msb.lanAllow"] !== undefined && nw.metadata["paseo-msb.lanAllow"] !== null;
+  useEffect(() => {
+    if (!staleProfile && !staleLan) return;
+    void nw.setMetadata({
+      ...(staleProfile ? { "paseo-msb.profile": null } : {}),
+      ...(staleLan ? { "paseo-msb.lanAllow": null } : {}),
+    }).catch(() => {});
+  }, [nw.setMetadata, staleProfile, staleLan]);
 
   const selectProfile = async (next: SandboxProfile) => {
     if (saving) return;
@@ -377,7 +388,7 @@ function SandboxProfileField({ theme, layout }: PluginNewWorkspaceItemProps) {
       )}
       {editor.open ? (
         <AnchoredEditor c={c} title="Sandbox profile" anchor={editor.anchor} sheet={isMobile} onClose={editor.dismiss}>
-          {PROFILE_OPTIONS.map((option) => {
+          {options.map((option) => {
             const selected = option.value === value;
             return (
               <Pressable
@@ -635,8 +646,14 @@ function AskQuestionsToggle() {
 
 function SandboxProfileBadge({ workspaceId }: PluginWorkspaceRowBadgeItemProps) {
   const directory = useWorkspace(workspaceId, (workspace) => workspace.directory);
+  const metaMode = useWorkspace(workspaceId, (workspace) => {
+    const msb = workspace.metadata?.["paseo-msb"];
+    return msb && typeof msb === "object" && !Array.isArray(msb) ? (msb as { mode?: unknown }).mode : null;
+  });
   if (!directory) return null;
-  if (isBotPath(directory)) return <WorkspaceRowBadge icon="Bot" label="BOT" tone="info" accessibilityLabel="Bot microVM" />;
+  if (metaMode === "bot" || isBotPath(directory)) return <WorkspaceRowBadge icon="Bot" label="BOT" tone="info" accessibilityLabel="Bot microVM" />;
+  if (metaMode === "worker-lan") return <WorkspaceRowBadge icon="Network" label="LAN" tone="warning" accessibilityLabel="Worker microVM with LAN access" />;
+  if (metaMode === "worker") return <WorkspaceRowBadge icon="Shield" label="WORKER" tone="muted" accessibilityLabel="Worker microVM" />;
   if (directory.startsWith(WORK_PREFIX)) {
     const slug = directory.slice(WORK_PREFIX.length).split("/")[2] ?? "";
     return slug.startsWith("wlan")

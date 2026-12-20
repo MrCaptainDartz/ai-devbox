@@ -613,6 +613,26 @@
     fail_msg: "UFW rules for Paseo port {{ _p }}/tcp are {{ _ufw_sources }}, expected exact match {{ _cidrs }}."
   when: paseo_server_enabled | default(false)
 
+- name: Verify devbox-pi-bridge listens on loopback when Pi and Paseo are enabled
+  ansible.builtin.command:
+    cmd: "ss -H -ltn 'src = 127.0.0.1 and sport = :{{ paseo_pi_bridge_port | default(6768) | int }}'"
+  register: audit_pi_bridge_listen
+  changed_when: false
+  when:
+    - devbox_msb_enabled | default(false)
+    - paseo_server_enabled | default(false)
+    - "'pi' in (devbox_agents | default(['pi']))"
+
+- name: Assert devbox-pi-bridge is listening on loopback
+  ansible.builtin.assert:
+    that:
+      - audit_pi_bridge_listen.stdout | trim | length > 0
+    fail_msg: "devbox-pi-bridge is not listening on 127.0.0.1:{{ paseo_pi_bridge_port | default(6768) }}."
+  when:
+    - devbox_msb_enabled | default(false)
+    - paseo_server_enabled | default(false)
+    - "'pi' in (devbox_agents | default(['pi']))"
+
 - name: Check sandbox home permissions are traverse-only (0710)
   ansible.builtin.command:
     cmd: "stat -c %a /home/{{ audit_sandbox_user }}"

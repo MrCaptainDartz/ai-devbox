@@ -1,0 +1,15 @@
+[Unit]
+Description=Devbox Bot Pi native Paseo tool bridge
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/devbox-pi-bridge
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+MemoryMax=128M
+TasksMax=64
+
+[Install]
+WantedBy=default.target

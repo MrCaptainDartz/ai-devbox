@@ -15,6 +15,7 @@ Type=simple
 User={{ paseo_server_user }}
 Group={{ paseo_server_user }}
 Environment=HOME={{ paseo_server_user_home }}
+Environment=XDG_RUNTIME_DIR=/run/user/{{ paseo_server_uid.stdout }}
 Environment=NPM_CONFIG_PREFIX={{ paseo_server_npm_prefix }}
 Environment=PATH=/opt/paseo-bin:{{ paseo_server_npm_prefix }}/bin:{{ paseo_server_node_root }}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=PASEO_HOME={{ paseo_server_user_home }}/.paseo

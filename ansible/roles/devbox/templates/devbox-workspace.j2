@@ -26,6 +26,7 @@ LAN_ENABLED={{ '1' if (devbox_workspace_lan_enabled | default(true)) else '0' }}
 PASEO_PORT={{ paseo_server_port | default(6767) }}
 PASEO_BOTS_ENABLED={{ '1' if (paseo_server_enabled | default(false) and paseo_bots_plugin_enabled | default(false)) else '0' }}
 BOTS_RELAY_PORT={{ paseo_bots_relay_port | int }}
+PI_BRIDGE_PORT={{ paseo_pi_bridge_port | default(6768) | int if (paseo_server_enabled | default(false) and ('pi' in (devbox_agents | default(['pi'])))) else 0 }}
 PASEO_BOTS_HOST_DIR={{ paseo_bots_host_dir | quote }}
 PASEO_BOTS_ROOT={{ paseo_bots_root | quote }}
 PASEO_BOTS_SKILLS_HOST_DIR={{ paseo_bots_skills_host_dir | quote }}
@@ -85,7 +86,7 @@ rollback() {
     chmod -R u+rwx -- "$MADE_DIR" 2>/dev/null || true
     rm -rf "$MADE_DIR"
   fi
-  for parent in $MADE_PARENTS; do rmdir "$parent" 2>/dev/null || true; done
+  for parent in $MADE_PARENTS; do [ "$parent" = "$ROOT/_scratch" ] || rmdir "$parent" 2>/dev/null || true; done
   exit "$rc"
 }
 trap 'exit 143' TERM
@@ -94,7 +95,7 @@ trap rollback EXIT
 
 usage() {
   cat >&2 <<'USAGE'
-usage: devbox-workspace create [--mode <worker|worker-lan|bot>] [--lan-allow <rule>]... [--bot-name <slug>] --forge <name|public|none> (--repo <owner/name> | --url <https-url>) [--branch <name>] [--sha <commit>] --instance <slug>
+usage: devbox-workspace create [--mode <worker|worker-lan|bot>] [--lan-allow <rule>]... (--scratch | [--bot-name <slug>] --forge <name|public|none> (--repo <owner/name> | --url <https-url>) [--branch <name>] [--sha <commit>]) --instance <slug>
        devbox-workspace archive|destroy|suspend|resume <instance>
        devbox-workspace import --forge <name> --repo <owner/name> | cleanup-import <slug>
        devbox-workspace ls [--json] | prune [--apply] | doctor | exec <instance> -- <cmd...>
@@ -321,13 +322,14 @@ checkout_branch() {
 }
 
 cmd_create() {
-  local mode="worker" forge="" repo="" url="" branch="" sha="" instance="" bot_name_arg="" bot_dir=""
+  local mode="worker" forge="" repo="" url="" branch="" sha="" instance="" bot_name_arg="" bot_dir="" scratch=0
   local -a lan_allow=()
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --mode) mode="${2:-}"; shift 2 ;;
       --lan-allow) lan_allow+=("${2:-}"); shift 2 ;;
       --bot-name) bot_name_arg="${2:-}"; shift 2 ;;
+      --scratch) scratch=1; shift ;;
       --forge) forge="${2:-}"; shift 2 ;;
       --repo) repo="${2:-}"; shift 2 ;;
       --url) url="${2:-}"; shift 2 ;;
@@ -339,6 +341,7 @@ cmd_create() {
   done
   [[ "$mode" =~ ^(worker|worker-lan|bot)$ ]] || die "mode must be 'worker', 'worker-lan', or 'bot' (got '$mode')" 2
   [ -n "$instance" ] || usage
+  [ -z "$bot_name_arg" ] || [ "$scratch" = 0 ] || die "--bot-name and --scratch are mutually exclusive" 2
   instance_ok "$instance" || die "instance must match [a-z0-9][a-z0-9-]*" 2
   [ -z "$sha" ] || sha_ok "$sha" || die "sha must be 7 to 40 lowercase hex characters" 2
   [ -r "$MSB_NETWORK_CONFIG" ] || die "missing msb network config $MSB_NETWORK_CONFIG" 3
@@ -355,6 +358,7 @@ cmd_create() {
 
   local owner="" name=""
   if [ "$mode" = "bot" ]; then
+    [ "$scratch" = 0 ] || die "--scratch is only valid with worker or worker-lan" 2
     forge="none"
     if [ -n "$bot_name_arg" ]; then
       [ "$PASEO_BOTS_ENABLED" = "1" ] || die "--bot-name is disabled by host policy" 2
@@ -366,6 +370,10 @@ cmd_create() {
     bot_name="${bot_name:-bot}"
     bot_name_ok "$bot_name" || die "invalid bot workspace name: $bot_name" 2
     owner="_bot"; name="$bot_name"; repo="_bot/$bot_name"; branch="${branch:-bot}"
+  elif [ "$scratch" = 1 ]; then
+    [ -z "$forge" ] && [ -z "$repo" ] && [ -z "$branch" ] && [ -z "$url" ] && [ -z "$sha" ] \
+      || die "--scratch does not accept --forge, --repo, --branch, --url, or --sha" 2
+    forge="none"; owner="_scratch"; name="ws"; repo="_scratch/ws"; branch="scratch"
   else
     [ -z "$bot_name_arg" ] || die "--bot-name is only valid with --mode bot" 2
     [ -n "$forge" ] || usage
@@ -408,6 +416,7 @@ cmd_create() {
 
   local port; port="$(pick_port)"
   local sb="$dir/.devbox" sessions="$dir/.devbox/sessions" clone="${bot_dir:-$dir/repo}"
+  [ "$scratch" = 1 ] && clone="$dir/scratch"
   local guest_root="$clone"
   [ -n "$bot_name_arg" ] && guest_root="$PASEO_BOTS_ROOT/$bot_name_arg"
   ROLLBACK=1; MADE_DIR="$dir"; MADE_PARENTS="$ROOT/$owner/$name $ROOT/$owner"
@@ -440,12 +449,18 @@ cmd_create() {
     fi
     [ -d "$PROJECTS_ROOT" ] && msb_mounts+=(--mount-dir "$PROJECTS_ROOT:/projects:ro,uid=0,gid=0")
     rules="$rules,allow@host:tcp:$PASEO_PORT"
+    [ "$PI_BRIDGE_PORT" -gt 0 ] && rules="$rules,allow@host:tcp:$PI_BRIDGE_PORT"
     if [ -n "$bot_name_arg" ]; then
       [ -d "$PASEO_BOTS_SKILLS_HOST_DIR" ] && msb_mounts+=(--mount-dir "$PASEO_BOTS_SKILLS_HOST_DIR:$PASEO_BOTS_SKILLS_ROOT:ro,uid=0,gid=0")
       rules="$rules,allow@host:tcp:$BOTS_RELAY_PORT"
     fi
     cpus="$BOT_CPUS"
     mem_mb="$BOT_MEMORY_MB"
+  elif [ "$scratch" = 1 ]; then
+    mkdir -p "$clone"
+    chgrp "$SHARED_GROUP" "$clone"
+    chmod 2750 "$clone"
+    docker_args=(--mount-owned "/var/lib/docker:kind=disk,size=${DOCKER_GB}G")
   elif [ "$forge" = "public" ]; then
     GIT_LFS_SKIP_SMUDGE=1 GIT_TERMINAL_PROMPT=0 \
       git -c core.hooksPath=/dev/null -c http.followRedirects=false clone --quiet "$url" "$clone" >&2 \
@@ -503,8 +518,9 @@ CONF
 
   if [ "$mode" = "worker-lan" ]; then
     local r suffix
-    # Block Worker (LAN) from reaching Paseo or the bots relay on any host IP/gateway (keeps host SSH usable).
+    # Block Worker (LAN) from reaching Paseo, bots relay, or Pi tool bridge on any host IP/gateway (keeps host SSH usable).
     rules="deny@host:tcp:$PASEO_PORT,deny@host:tcp:$BOTS_RELAY_PORT,$rules"
+    [ "$PI_BRIDGE_PORT" -gt 0 ] && rules="deny@host:tcp:$PI_BRIDGE_PORT,$rules"
     for r in "${lan_allow[@]}"; do
       if [[ "$r" == "private" || "$r" == private:* ]]; then
         # Expand "private" strictly to RFC1918 CIDRs (never 169.254/16 or 100.64/10).
@@ -519,7 +535,7 @@ CONF
   fi
   [ "$no_rebind" = 1 ] && dns_args+=(--no-dns-rebind-protection)
 
-  if [ "$mode" = "worker" ] || [ "$mode" = "worker-lan" ]; then
+  if { [ "$mode" = "worker" ] || [ "$mode" = "worker-lan" ]; } && [ "$scratch" = 0 ]; then
     # Write .git/config before chgrp/chmod so git's atomic rewrite keeps group readability.
     safe_git -C "$clone" config core.hooksPath /nonexistent-hooks
     safe_git -C "$clone" config user.name {{ devbox_git_user_name | quote }}
@@ -751,7 +767,9 @@ _destroy_unlocked() {
   chmod -R u+rwx -- "$dir" 2>/dev/null || true
   rm -rf "$dir" || { say "error: failed to remove $dir"; return 3; }
   [ ! -e "$dir" ] || { say "error: $dir still exists after rm"; return 3; }
-  rmdir "$(dirname "$dir")" "$(dirname "$(dirname "$dir")")" 2>/dev/null || true
+  local p1 p2; p1="$(dirname "$dir")"; p2="$(dirname "$p1")"
+  rmdir "$p1" 2>/dev/null || true
+  [ "$p2" = "$ROOT/_scratch" ] || rmdir "$p2" 2>/dev/null || true
   say "$instance destroyed"
 }
 

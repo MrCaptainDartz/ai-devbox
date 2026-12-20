@@ -327,13 +327,16 @@
     mode: '0755'
   when: devbox_msb_enabled | default(false)
 
-- name: Create workspace root directory
+- name: Create workspace root and projectless scratch directories
   ansible.builtin.file:
-    path: "{{ devbox_workspace_root }}"
+    path: "{{ item }}"
     state: directory
     owner: "{{ devbox_msb_dev_name }}"
     group: "{{ devbox_shared_group }}"
     mode: '0750'
+  loop:
+    - "{{ devbox_workspace_root }}"
+    - "{{ devbox_workspace_root }}/_scratch"
   when: devbox_msb_enabled | default(false)
 
 - name: Create the user unit directory
@@ -345,16 +348,20 @@
     mode: '0755'
   when: devbox_msb_enabled | default(false)
 
-- name: Deploy the idle worker auto-stop script
+- name: Deploy the idle worker auto-stop and Pi tool bridge scripts
   ansible.builtin.template:
-    src: devbox-idle-stop.j2
-    dest: /usr/local/bin/devbox-idle-stop
+    src: "{{ item }}.j2"
+    dest: "/usr/local/bin/{{ item }}"
     owner: root
     group: root
     mode: '0755'
+  loop:
+    - devbox-idle-stop
+    - devbox-pi-bridge
+  register: devbox_helper_scripts
   when: devbox_msb_enabled | default(false)
 
-- name: Deploy the workspace endpoint and idle-stop user units
+- name: Deploy the workspace endpoint, idle-stop, and Pi bridge user units
   ansible.builtin.template:
     src: "{{ item }}.j2"
     dest: "{{ devbox_workspace_unit_dir }}/{{ item }}"
@@ -365,6 +372,7 @@
     - devbox-workspace@.service
     - devbox-idle-stop.service
     - devbox-idle-stop.timer
+    - devbox-pi-bridge.service
   register: devbox_workspace_unit
   when: devbox_msb_enabled | default(false)
 
@@ -393,6 +401,20 @@
     scope: user
     enabled: "{{ (devbox_workspace_idle_stop_hours | default(4) | int) > 0 }}"
     state: "{{ 'started' if (devbox_workspace_idle_stop_hours | default(4) | int) > 0 else 'stopped' }}"
+  become: true
+  become_user: "{{ devbox_msb_dev_name }}"
+  environment:
+    XDG_RUNTIME_DIR: "/run/user/{{ devbox_dev_uid.stdout }}"
+  when: devbox_msb_enabled | default(false)
+
+- name: Enable or disable the Bot Pi native tool bridge service
+  vars:
+    pi_bridge_needed: "{{ (paseo_server_enabled | default(false)) and ('pi' in (devbox_agents | default(['pi']))) }}"
+  ansible.builtin.systemd_service:
+    name: devbox-pi-bridge.service
+    scope: user
+    enabled: "{{ pi_bridge_needed | bool }}"
+    state: "{{ 'restarted' if ((pi_bridge_needed | bool) and ((devbox_helper_scripts.changed | default(false)) or (devbox_workspace_unit.changed | default(false)))) else ('started' if (pi_bridge_needed | bool) else 'stopped') }}"
   become: true
   become_user: "{{ devbox_msb_dev_name }}"
   environment:

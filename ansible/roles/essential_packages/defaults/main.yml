@@ -1,2 +1,4 @@
 ---
 essential_packages_extra: []
+# Extra root CA certificate files (on control node) installed into the VM system trust store.
+system_ca_certs: []

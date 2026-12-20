@@ -127,42 +127,6 @@
   when: item.stat.exists | default(false)
   no_log: true
 
-# msb TLS interception verifies forge certs against the host trust store.
-- name: Look for the internal CA
-  ansible.builtin.stat:
-    path: "{{ devbox_internal_ca_src }}"
-  register: devbox_internal_ca_stat
-  delegate_to: localhost
-  become: false
-  run_once: true
-  when: devbox_internal_ca_src | default('') | length > 0
-
-- name: Fail when the internal CA is missing
-  ansible.builtin.assert:
-    that:
-      - devbox_internal_ca_stat.stat.exists | default(false)
-    fail_msg: "{{ devbox_internal_ca_src }} is missing; place the root CA there or unset devbox_internal_ca_src."
-  run_once: true
-  when: devbox_internal_ca_src | default('') | length > 0
-
-- name: Install the internal CA in the host trust store
-  ansible.builtin.copy:
-    src: "{{ devbox_internal_ca_src }}"
-    dest: "/usr/local/share/ca-certificates/{{ devbox_internal_ca_name }}.crt"
-    owner: root
-    group: root
-    mode: '0644'
-  register: devbox_internal_ca_installed
-  when: devbox_internal_ca_src | default('') | length > 0
-
-- name: Refresh the CA bundle
-  ansible.builtin.command:
-    cmd: update-ca-certificates
-  when:
-    - devbox_internal_ca_src | default('') | length > 0
-    - devbox_internal_ca_installed.changed | default(false)
-  changed_when: true
-
 - name: Create the download directory
   ansible.builtin.file:
     path: "{{ devbox_msb_download_dir }}"

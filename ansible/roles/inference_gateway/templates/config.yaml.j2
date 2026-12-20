@@ -5,7 +5,7 @@ model_list:
 {% set parts = model.model.split('/', 1) %}
 {% set provider_prefix = parts[0] %}
 {% set is_ollama_chat = (provider_prefix == 'ollama_chat' and parts | length > 1) %}
-{% set forward_reasoning = is_ollama_chat or (provider_prefix == 'openai' and (model.reasoning | default(true))) %}
+{% set forward_reasoning = is_ollama_chat or (provider_prefix in ['openai', 'litellm_proxy'] and (model.reasoning | default(true))) %}
   - model_name: {{ model.alias }}
     litellm_params:
 {% if is_ollama_chat %}

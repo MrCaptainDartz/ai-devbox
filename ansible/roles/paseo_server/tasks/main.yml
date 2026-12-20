@@ -471,6 +471,7 @@
   when:
     - paseo_server_enabled | default(false)
     - "'pi' in (devbox_agents | default(['pi']))"
+  notify: Restart Paseo server
 
 - name: Deploy host-side Pi gateway settings for catalog discovery
   ansible.builtin.template:
@@ -482,6 +483,7 @@
   when:
     - paseo_server_enabled | default(false)
     - "'pi' in (devbox_agents | default(['pi']))"
+  notify: Restart Paseo server
 
 # Deep-merge Ansible-managed keys into config.json (Ansible wins; UI settings preserved).
 - name: Merge managed Paseo daemon configuration without clobbering UI settings

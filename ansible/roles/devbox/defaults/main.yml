@@ -57,7 +57,3 @@ devbox_relay_key_helper: /usr/local/sbin/devbox-relay-key
 
 devbox_shared_group: "{{ sandbox_user_shared_group | default('devbox-paseo') }}"
 devbox_orchestrator_endpoint_key: "{{ dev_user_endpoint_key | default('/home/' ~ dev_name ~ '/.ssh/endpoint_ed25519') }}"
-
-# Optional internal root CA for self-hosted forges.
-devbox_internal_ca_src: ""
-devbox_internal_ca_name: devbox-internal-ca

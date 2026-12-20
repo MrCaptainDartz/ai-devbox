@@ -58,8 +58,8 @@ devbox_workspace_idle_stop_hours: 4
 # devbox_workspace_min_archived: 4
 devbox_git_user_name: "Devbox Agent"
 devbox_git_user_email: "devbox-agent@local"
-# Optional internal root CA (PEM on control node) for self-hosted forges:
-# devbox_internal_ca_src: ""
+# Extra root CA files on the control node added to the VM system trust store (forges, HTTPS proxies).
+system_ca_certs: []
 # Nightly rebuild of devbox/workspace:1 to pull latest Pi & extensions:
 # workspace_image_refresh_enabled: true
 # workspace_image_refresh_calendar: "*-*-* 04:00:00"

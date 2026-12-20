@@ -69,3 +69,87 @@
     state: present
     update_cache: true
   when: essential_packages_extra is defined and (essential_packages_extra | length > 0)
+
+# Extra internal root CAs (forges, self-signed HTTPS proxies) installed with managed prefix so removals are purged.
+- name: Validate system_ca_certs entries exist on the control node
+  vars:
+    _certs: "{{ system_ca_certs | default([], true) }}"
+  ansible.builtin.assert:
+    that:
+      - _certs is sequence and _certs is not string and _certs is not mapping
+      - (_certs | reject('string') | list | length) == 0
+      - (_certs | reject('file') | list | length) == 0
+    fail_msg: "system_ca_certs must be a list of existing regular file paths on the control node."
+  run_once: true
+
+- name: Build normalized extra root CA destination paths
+  vars:
+    _certs: "{{ system_ca_certs | default([], true) }}"
+    _dests: >-
+      {{ _certs
+         | map('basename')
+         | map('regex_replace', '(?i)[.](pem|crt|cer)$', '')
+         | map('regex_replace', '[^A-Za-z0-9._-]', '_')
+         | map('regex_replace', '^', '/usr/local/share/ca-certificates/devbox-ca-')
+         | map('regex_replace', '$', '.crt')
+         | list }}
+  ansible.builtin.set_fact:
+    _system_ca_dests: "{{ _dests }}"
+    _system_ca_pairs: "{{ _certs | zip(_dests) | list }}"
+
+- name: Validate extra root CA destination paths are unique
+  ansible.builtin.assert:
+    that:
+      - (_system_ca_dests | unique | length) == (_system_ca_dests | length)
+    fail_msg: "system_ca_certs contains entries that map to the same destination filename."
+  run_once: true
+
+- name: Install extra root CAs into the host trust store
+  ansible.builtin.copy:
+    src: "{{ item.0 }}"
+    dest: "{{ item.1 }}"
+    owner: root
+    group: root
+    mode: '0644'
+  loop: "{{ _system_ca_pairs }}"
+  loop_control:
+    label: "{{ item.1 | basename }}"
+  register: system_ca_certs_installed
+
+- name: Find managed extra root CAs currently installed on the host
+  ansible.builtin.find:
+    paths: /usr/local/share/ca-certificates
+    patterns: "devbox-ca-*.crt"
+  register: system_ca_certs_existing
+
+- name: Remove managed extra root CAs no longer declared in system_ca_certs
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ system_ca_certs_existing.files | default([]) }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
+  register: system_ca_certs_removed
+  when: item.path not in _system_ca_dests
+
+- name: Refresh host CA bundle and reload inference gateway
+  when: (system_ca_certs_installed.changed | default(false)) or (system_ca_certs_removed.changed | default(false))
+  block:
+    - name: Refresh the host CA bundle
+      ansible.builtin.command:
+        cmd: update-ca-certificates --fresh
+      changed_when: true
+
+    - name: Check if inference gateway is active
+      ansible.builtin.command:
+        cmd: "systemctl is-active {{ inference_gateway_service_name | default('inference-gateway') }}"
+      register: _gateway_active
+      changed_when: false
+      failed_when: false
+      when: inference_gateway_enabled | default(true)
+
+    - name: Restart inference gateway
+      ansible.builtin.systemd_service:
+        name: "{{ inference_gateway_service_name | default('inference-gateway') }}"
+        state: restarted
+      when: (_gateway_active.rc | default(1)) == 0

@@ -35,9 +35,9 @@ devbox_workspace_lan_enabled: true
 paseo_bots_plugin_enabled: false
 paseo_bots_relay_port: 6769
 paseo_pi_bridge_port: 6768
-paseo_bots_host_dir: "{{ paseo_server_user_home | default('/home/' ~ dev_name) }}/bots"
+paseo_bots_mount_dir: "/home/{{ sandbox_user_name | default('devbox') }}/bots"
 paseo_bots_root: "{{ paseo_server_user_home | default('/home/' ~ dev_name) }}/.paseo/plugin-data/paseo-bots/shared/Bots"
-paseo_bots_skills_host_dir: "{{ paseo_server_user_home | default('/home/' ~ dev_name) }}/bots-skills"
+paseo_bots_skills_mount_dir: "/home/{{ sandbox_user_name | default('devbox') }}/bots_skills"
 paseo_bots_skills_root: "{{ paseo_server_user_home | default('/home/' ~ dev_name) }}/.paseo/plugin-data/paseo-bots/library/skills"
 devbox_agents:
   - pi

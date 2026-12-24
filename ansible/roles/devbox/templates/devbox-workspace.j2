@@ -27,9 +27,9 @@ PASEO_PORT={{ paseo_server_port | default(6767) }}
 PASEO_BOTS_ENABLED={{ '1' if (paseo_server_enabled | default(false) and paseo_bots_plugin_enabled | default(false)) else '0' }}
 BOTS_RELAY_PORT={{ paseo_bots_relay_port | int }}
 PI_BRIDGE_PORT={{ paseo_pi_bridge_port | default(6768) | int if (paseo_server_enabled | default(false) and ('pi' in (devbox_agents | default(['pi'])))) else 0 }}
-PASEO_BOTS_HOST_DIR={{ paseo_bots_host_dir | quote }}
+PASEO_BOTS_MOUNT_DIR={{ paseo_bots_mount_dir | quote }}
 PASEO_BOTS_ROOT={{ paseo_bots_root | quote }}
-PASEO_BOTS_SKILLS_HOST_DIR={{ paseo_bots_skills_host_dir | quote }}
+PASEO_BOTS_SKILLS_MOUNT_DIR={{ paseo_bots_skills_mount_dir | quote }}
 PASEO_BOTS_SKILLS_ROOT={{ paseo_bots_skills_root | quote }}
 RELAY_HOST=127.0.0.1
 RELAY_PORT={{ git_broker_ssh_port | default(2222) }}
@@ -111,8 +111,10 @@ repo_ok() {
 }
 bot_name_ok() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] && [ "$1" != "." ] && [ "$1" != ".." ]; }
 assert_bot_dir_safe() {
-  [ ! -L "$1" ] && [ -d "$1" ] && [ "$(realpath "$1")" = "$(realpath "$PASEO_BOTS_HOST_DIR")/$2" ] \
-    || die "bot directory '$1' must be a non-symlink directory under $PASEO_BOTS_HOST_DIR" 2
+  mountpoint -q "$PASEO_BOTS_MOUNT_DIR" \
+    || die "idmapped bots mount '$PASEO_BOTS_MOUNT_DIR' is not mounted" 3
+  [ ! -L "$1" ] && [ -d "$1" ] && [ "$(realpath "$1")" = "$(realpath "$PASEO_BOTS_MOUNT_DIR")/$2" ] \
+    || die "bot directory '$1' must be a non-symlink directory under $PASEO_BOTS_MOUNT_DIR" 2
 }
 instance_ok() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; }
 sha_ok() { [[ "$1" =~ ^[0-9a-f]{7,40}$ ]]; }
@@ -363,7 +365,7 @@ cmd_create() {
     if [ -n "$bot_name_arg" ]; then
       [ "$PASEO_BOTS_ENABLED" = "1" ] || die "--bot-name is disabled by host policy" 2
       bot_name_ok "$bot_name_arg" || die "invalid --bot-name '$bot_name_arg'" 2
-      bot_dir="$PASEO_BOTS_HOST_DIR/$bot_name_arg"
+      bot_dir="$PASEO_BOTS_MOUNT_DIR/$bot_name_arg"
       assert_bot_dir_safe "$bot_dir" "$bot_name_arg"
     fi
     local bot_name="${bot_name_arg:-$(printf '%s' "${repo##*/}" | tr -c 'A-Za-z0-9._-' '-' | sed 's/^-*//;s/-*$//')}"
@@ -451,7 +453,9 @@ cmd_create() {
     rules="$rules,allow@host:tcp:$PASEO_PORT"
     [ "$PI_BRIDGE_PORT" -gt 0 ] && rules="$rules,allow@host:tcp:$PI_BRIDGE_PORT"
     if [ -n "$bot_name_arg" ]; then
-      [ -d "$PASEO_BOTS_SKILLS_HOST_DIR" ] && msb_mounts+=(--mount-dir "$PASEO_BOTS_SKILLS_HOST_DIR:$PASEO_BOTS_SKILLS_ROOT:ro,uid=0,gid=0")
+      mountpoint -q "$PASEO_BOTS_SKILLS_MOUNT_DIR" \
+        || die "idmapped bots skills mount '$PASEO_BOTS_SKILLS_MOUNT_DIR' is not mounted" 3
+      msb_mounts+=(--mount-dir "$PASEO_BOTS_SKILLS_MOUNT_DIR:$PASEO_BOTS_SKILLS_ROOT:ro,uid=0,gid=0")
       rules="$rules,allow@host:tcp:$BOTS_RELAY_PORT"
     fi
     cpus="$BOT_CPUS"

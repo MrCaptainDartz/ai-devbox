@@ -324,22 +324,22 @@
     - devbox_msb_enabled | default(false)
   notify: Restart Paseo server
 
-# Shared dirs live outside ~/.paseo (which Paseo resets to 0700) so devbox mounts them without traversing ~/.paseo.
-- name: Create shared host directories for paseo-bots
+# Real dirs live outside ~/.paseo (which Paseo resets to 0700) and are idmap-mounted to devbox so 0600 files work both ways.
+- name: Create host directories for paseo-bots
   ansible.builtin.file:
-    path: "{{ item.path }}"
+    path: "{{ item }}"
     state: directory
     owner: "{{ paseo_server_user }}"
-    group: "{{ sandbox_user_shared_group | default(paseo_server_user) }}"
-    mode: "{{ item.mode }}"
+    group: "{{ paseo_server_user }}"
+    mode: '0700'
   loop:
-    - { path: "{{ paseo_bots_host_dir }}", mode: '2770' }
-    - { path: "{{ paseo_bots_skills_host_dir }}", mode: '2750' }
+    - "{{ paseo_bots_host_dir }}"
+    - "{{ paseo_bots_skills_host_dir }}"
   when:
     - paseo_server_enabled | default(false)
     - paseo_bots_plugin_enabled | default(false)
 
-- name: Symlink paseo-bots data directories to shared host directories
+- name: Symlink paseo-bots data directories to host directories
   ansible.builtin.shell:
     executable: /bin/bash
     cmd: |
@@ -369,34 +369,110 @@
     - paseo_server_enabled | default(false)
     - paseo_bots_plugin_enabled | default(false)
 
-- name: Apply group ownership and default ACLs on paseo-bots shared directories
+- name: Ensure paseo-bots files are owned by Paseo without legacy ACLs for idmap mounting
   ansible.builtin.shell:
     executable: /bin/bash
     cmd: |
       set -euo pipefail
-      dir={{ item.path | quote }}
-      grp={{ (sandbox_user_shared_group | default(paseo_server_user)) | quote }}
-      perm={{ item.acl | quote }}
-      gmode={{ item.gmode | quote }}
+      dir={{ item | quote }}
+      usr={{ paseo_server_user | quote }}
       need_fix=0
-      getfacl -p "$dir" 2>/dev/null | grep -qx "default:group:${grp}:${perm}" || need_fix=1
-      [ -n "$(find "$dir" ! -type l ! -group "$grp" -print -quit 2>/dev/null || true)" ] && need_fix=1
-      [ {{ '1' if (paseo_bots_symlink.changed | default(false)) else '0' }} = 1 ] && need_fix=1
+      [ -n "$(find "$dir" ! -type l \( ! -user "$usr" -o ! -group "$usr" \) -print -quit 2>/dev/null || true)" ] && need_fix=1
+      getfacl -p "$dir" 2>/dev/null | grep -q '^default:' && need_fix=1
       if [ "$need_fix" = 1 ]; then
-        chgrp -Rh "$grp" "$dir"
-        chmod -R "$gmode" "$dir"
-        setfacl -R -m "g:${grp}:${perm}" "$dir"
-        find "$dir" -type d -exec setfacl -d -m "g:${grp}:${perm}" {} +
+        chown -Rh "${usr}:${usr}" "$dir"
+        setfacl -Rb "$dir" 2>/dev/null || true
         echo CHANGED
       fi
   loop:
-    - { path: "{{ paseo_bots_host_dir }}", acl: "rwx", gmode: "g+rwX" }
-    - { path: "{{ paseo_bots_skills_host_dir }}", acl: "r-x", gmode: "g+rX" }
-  register: paseo_bots_acl
-  changed_when: "'CHANGED' in paseo_bots_acl.stdout"
+    - "{{ paseo_bots_host_dir }}"
+    - "{{ paseo_bots_skills_host_dir }}"
+  register: paseo_bots_owner_fix
+  changed_when: "'CHANGED' in paseo_bots_owner_fix.stdout"
   when:
     - paseo_server_enabled | default(false)
     - paseo_bots_plugin_enabled | default(false)
+
+- name: Create idmap mountpoints for paseo-bots under the sandbox user
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ sandbox_user_name | default('devbox') }}"
+    group: "{{ sandbox_user_name | default('devbox') }}"
+    mode: '0700'
+  loop:
+    - "{{ paseo_bots_mount_dir }}"
+    - "{{ paseo_bots_skills_mount_dir }}"
+  when:
+    - paseo_server_enabled | default(false)
+    - paseo_bots_plugin_enabled | default(false)
+
+- name: Look up Paseo and sandbox user IDs for paseo-bots idmap mounts
+  ansible.builtin.getent:
+    database: passwd
+  when:
+    - paseo_server_enabled | default(false)
+    - paseo_bots_plugin_enabled | default(false)
+
+- name: Deploy systemd idmap mount units for paseo-bots directories
+  vars:
+    _sandbox: "{{ sandbox_user_name | default('devbox') }}"
+    _p_uid: "{{ ansible_facts.getent_passwd[paseo_server_user][1] }}"
+    _p_gid: "{{ ansible_facts.getent_passwd[paseo_server_user][2] }}"
+    _d_uid: "{{ ansible_facts.getent_passwd[_sandbox][1] }}"
+    _d_gid: "{{ ansible_facts.getent_passwd[_sandbox][2] }}"
+  ansible.builtin.template:
+    src: bots-idmap.mount.j2
+    dest: "/etc/systemd/system/{{ item.path | regex_replace('^/', '') | regex_replace('/', '-') }}.mount"
+    owner: root
+    group: root
+    mode: '0644'
+  loop:
+    - { src: "{{ paseo_bots_host_dir }}", path: "{{ paseo_bots_mount_dir }}", opts: "bind,nosuid,nodev", desc: "Idmapped bind mount for paseo-bots workspaces" }
+    - { src: "{{ paseo_bots_skills_host_dir }}", path: "{{ paseo_bots_skills_mount_dir }}", opts: "bind,ro,nosuid,nodev", desc: "Read-only idmapped bind mount for paseo-bots skills" }
+  loop_control:
+    label: "{{ item.path }}"
+  register: paseo_bots_mount_units
+  when:
+    - paseo_server_enabled | default(false)
+    - paseo_bots_plugin_enabled | default(false)
+
+- name: Start and enable systemd idmap mount units for paseo-bots
+  ansible.builtin.systemd_service:
+    name: "{{ item.item.path | regex_replace('^/', '') | regex_replace('/', '-') }}.mount"
+    state: "{{ 'restarted' if (item.changed | default(false)) else 'started' }}"
+    enabled: true
+    daemon_reload: true
+  loop: "{{ paseo_bots_mount_units.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item.path }}"
+  when:
+    - paseo_server_enabled | default(false)
+    - paseo_bots_plugin_enabled | default(false)
+
+- name: Remove paseo-bots idmap mounts when the plugin is disabled
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      path={{ item | quote }}
+      unit={{ (item | regex_replace('^/', '') | regex_replace('/', '-') ~ '.mount') | quote }}
+      if [ -f "/etc/systemd/system/$unit" ] || mountpoint -q "$path"; then
+        systemctl disable --now "$unit" 2>/dev/null || umount "$path" 2>/dev/null || true
+        if mountpoint -q "$path"; then
+          echo "Failed to unmount $path (stop running bot microVMs first)." >&2
+          exit 1
+        fi
+        rm -f "/etc/systemd/system/$unit"
+        systemctl daemon-reload
+        echo CHANGED
+      fi
+  loop:
+    - "{{ paseo_bots_mount_dir }}"
+    - "{{ paseo_bots_skills_mount_dir }}"
+  register: paseo_bots_mount_removed
+  changed_when: "'CHANGED' in paseo_bots_mount_removed.stdout"
+  when: not ((paseo_server_enabled | default(false)) and (paseo_bots_plugin_enabled | default(false)))
 
 - name: Pin paseo-bots HTTP relay port in composio.json without overwriting existing secrets
   ansible.builtin.shell:

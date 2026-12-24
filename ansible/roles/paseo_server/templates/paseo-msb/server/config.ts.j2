@@ -11,7 +11,6 @@ export const RUNTIME_CONFIG = {
   botsPluginEnabled: {{ (paseo_bots_plugin_enabled | default(false)) | bool | to_json }},
   botsPluginRoot: {{ paseo_bots_root | to_json }},
   botsPluginHostDir: {{ paseo_bots_host_dir | to_json }},
-  botsPluginSkillsHostDir: {{ paseo_bots_skills_host_dir | to_json }},
   botsPluginSettingsFile: {{ (paseo_server_user_home ~ '/.paseo/plugin-settings/paseo-bots/bots.json') | to_json }},
   workRoot: {{ devbox_workspace_root | default('/home/' ~ sandbox_user_name ~ '/work') | to_json }},
   stateFile: {{ (paseo_server_user_home ~ '/.paseo/msb-workspaces.json') | to_json }},

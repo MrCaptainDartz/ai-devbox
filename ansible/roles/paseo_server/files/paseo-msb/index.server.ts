@@ -1,6 +1,6 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { closeSync, constants as fsConstants, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, watch, writeFileSync, type FSWatcher } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { rm } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { basename, dirname, resolve } from "node:path";
@@ -55,7 +55,6 @@ const BOT_ROOT = NATIVE_BOT_ENABLED ? resolve(RUNTIME_CONFIG.botRoot) : null;
 const BOTS_PLUGIN_ENABLED = Boolean(RUNTIME_CONFIG.botsPluginEnabled);
 const BOTS_PLUGIN_ROOT = BOTS_PLUGIN_ENABLED ? resolve(RUNTIME_CONFIG.botsPluginRoot) : null;
 const BOTS_PLUGIN_HOST_DIR = BOTS_PLUGIN_ENABLED ? resolve(RUNTIME_CONFIG.botsPluginHostDir) : null;
-const BOTS_PLUGIN_SKILLS_HOST_DIR = BOTS_PLUGIN_ENABLED ? resolve(RUNTIME_CONFIG.botsPluginSkillsHostDir) : null;
 const BOTS_PLUGIN_SETTINGS_FILE = BOTS_PLUGIN_ENABLED ? resolve(RUNTIME_CONFIG.botsPluginSettingsFile) : null;
 const WORK_ROOT = resolve(RUNTIME_CONFIG.workRoot);
 const STATE_FILE = resolve(RUNTIME_CONFIG.stateFile);
@@ -142,49 +141,6 @@ const pluginBotIdFromPath = (p: string): string | null => {
   const realRoot = realOrResolve(BOTS_PLUGIN_HOST_DIR);
   return (parent === realRoot || parent === BOTS_PLUGIN_ROOT || parent === BOTS_PLUGIN_HOST_DIR) && BOT_NAME_RE.test(name) ? name : null;
 };
-
-// Widen mode 0600 files written by paseo-bots (uploads, logs, skills) for the shared group without following symlinks.
-function ensureGroupAccess(root: string, writable: boolean, depth = 0, budget = { left: 2000, warned: false }): void {
-  if (depth > 8) return;
-  const myUid = process.getuid?.() ?? -1;
-  const widenFd = (path: string): boolean => {
-    let fd = -1;
-    try {
-      fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
-      const st = fstatSync(fd);
-      if (st.uid === myUid) {
-        const add = st.isDirectory() ? (writable ? 0o070 : 0o050) : st.isFile() ? (writable ? 0o060 : 0o040) : 0;
-        const next = (st.mode & 0o7777) | add;
-        if (add && next !== (st.mode & 0o7777)) fchmodSync(fd, next);
-      }
-      return st.isDirectory();
-    } catch { return false; } finally {
-      if (fd >= 0) closeSync(fd);
-    }
-  };
-  if (depth === 0 && !widenFd(root)) return;
-  let entries;
-  try { entries = readdirSync(root, { withFileTypes: true }); } catch { return; }
-  for (const entry of entries) {
-    if (budget.left <= 0) {
-      if (!budget.warned) {
-        budget.warned = true;
-        console.warn(`[paseo-msb] ensureGroupAccess hit entry cap while scanning ${root}`);
-      }
-      return;
-    }
-    if (entry.isSymbolicLink()) continue;
-    budget.left -= 1;
-    const full = resolve(root, entry.name);
-    if (widenFd(full)) ensureGroupAccess(full, writable, depth + 1, budget);
-  }
-}
-
-function syncPluginBotPerms(botName: string | null): void {
-  if (!botName) return;
-  if (BOTS_PLUGIN_HOST_DIR) ensureGroupAccess(resolve(BOTS_PLUGIN_HOST_DIR, botName), true);
-  if (BOTS_PLUGIN_SKILLS_HOST_DIR) ensureGroupAccess(BOTS_PLUGIN_SKILLS_HOST_DIR, false);
-}
 
 function findSandboxForPath(targetPath: string | null | undefined): SandboxRecord | null {
   if (!targetPath) return null;
@@ -1012,7 +968,6 @@ export default function contribute(server: PluginServerContext) {
         recordForge = "none";
         recordRepo = `_bot/${sanitizeSlug(pluginBotName ?? basename(sourcePath), "bot")}`;
         recordBranch = sanitizeBranch(requestedBranch ?? request.title, `bot-${instance}`);
-        syncPluginBotPerms(pluginBotName);
         helperArgs = [
           "create", "--mode", "bot", "--repo", recordRepo, "--branch", recordBranch, "--instance", instance,
           ...(pluginBotName ? ["--bot-name", pluginBotName] : []),
@@ -1106,7 +1061,6 @@ export default function contribute(server: PluginServerContext) {
         throw new Error("[paseo-msb] Bots cannot spawn agents inside a Bot microVM (Bot workspaces are UI-only). Call devbox_create_workspace first, then create_agent with that workspaceId.");
       }
       const disableAskQuestions = isChildAgent || request.metadata?.["paseo-msb.askQuestions"] === false;
-      if (live.mode === "bot" && BOTS_PLUGIN_ENABLED) syncPluginBotPerms(botsPluginName(live.projectRoot));
       const wrap = buildWrap("agent", live, request.cwd, disableAskQuestions);
       if (live.mode !== "bot") return { ...request, wrap };
       const altProviders: string[] = [

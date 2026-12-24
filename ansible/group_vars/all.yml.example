@@ -16,7 +16,7 @@ paseo_server_port: 6767
 # Optional CIDRs allowed to reach Paseo directly over VPN/LAN (e.g. mobile over WireGuard); empty = SSH-only loopback.
 paseo_server_direct_cidrs: []
 # Initial install pins (Paseo daemon and paseo-bots can also self-update from the Paseo UI afterwards).
-paseo_server_version: "0.22.1"
+paseo_server_version: "0.22.4"
 paseo_server_node_version: "24.24.0"
 paseo_server_node_sha256: "e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17"
 # Bot systems (each independently toggleable; all bots run in isolated Bot microVMs):
@@ -25,7 +25,7 @@ paseo_server_node_sha256: "e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b6
 paseo_native_bot_enabled: true
 paseo_pi_bridge_port: 6768
 paseo_bots_plugin_enabled: false
-paseo_bots_version: "0.6.2"
+paseo_bots_version: "0.12.0"
 paseo_bots_relay_port: 6769
 # Optional extra Paseo plugins (unsandboxed on host, installed once when absent; UI self-updates preserved; only sandbox-neutral plugins).
 paseo_extra_plugins: []
@@ -33,7 +33,7 @@ paseo_extra_plugins: []
 #    source: "npm:paseo-plugin-mermaid@0.6.0"
 #  - id: paseo-doc-viewer
 #    source: "git:nkwib/paseo-doc-viewer"
-#    ref: "v0.8.0"
+#    ref: "v0.8.1"
 paseo_server_hostnames:
   - "devbox.local"
 

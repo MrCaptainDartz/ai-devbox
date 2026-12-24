@@ -1080,9 +1080,6 @@ export default function contribute(server: PluginServerContext) {
             LAN_ENABLED
               ? `To delegate work, create a Worker microVM with devbox_create_workspace (no LAN) or devbox_create_lan_workspace (narrowest RFC1918 rules; call directly without asking in text first), then launch an agent in that new Worker workspace with create_agent({ workspaceId, provider: '${DEFAULT_WORKER_PROVIDER}', initialPrompt })${otherModelsHint}. Never pass your own Bot workspaceId to create_agent.`
               : `To delegate work, create a Worker microVM with devbox_create_workspace, then launch an agent in that new Worker workspace with create_agent({ workspaceId, provider: '${DEFAULT_WORKER_PROVIDER}', initialPrompt })${otherModelsHint}. Never pass your own Bot workspaceId to create_agent.`,
-            ...(request.provider === "antigravity"
-              ? ["Do not use web search or web browsing tools unless the user explicitly asks for them."]
-              : []),
           ].join(" "),
         ],
       };

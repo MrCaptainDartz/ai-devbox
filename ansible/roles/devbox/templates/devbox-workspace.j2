@@ -247,7 +247,7 @@ pick_port() {
 # Copy Antigravity OAuth tokens, onboarding marker, and workspace settings into the microVM.
 sync_agy_auth() {
   [ "$AGY_ENABLED" = "1" ] || return 0
-  local instance="$1" mode="$2" workdir="$3"
+  local instance="$1" workdir="$2"
   local -a files=()
   local f
   for f in "$AGY_AUTH_DIR"/antigravity-oauth-token*; do
@@ -264,12 +264,9 @@ sync_agy_auth() {
   local base_settings='{}'
   [ -r "$AGY_AUTH_DIR/settings.json" ] && base_settings="$(jq -c 'if type=="object" then del(.trustedWorkspaces) else {} end' "$AGY_AUTH_DIR/settings.json" 2>/dev/null || echo '{}')"
   local settings_json
-  settings_json="$(jq -cn --argjson base "$base_settings" --arg dir "$workdir" --arg mode "$mode" '
+  settings_json="$(jq -cn --argjson base "$base_settings" --arg dir "$workdir" '
     $base
     | .trustedWorkspaces = ((.trustedWorkspaces // []) + ["/workspace", $dir] | map(select(length > 0)) | unique)
-    | if $mode == "bot" then
-        .permissions = ((.permissions // {}) | .deny = (((.deny // []) + ["read_url(*)", "execute_url(*)", "download_url(*)"]) | unique))
-      else . end
   ')"
   printf '%s\n' "$settings_json" \
     | "$MSB" exec "$instance" -- sh -c \
@@ -574,7 +571,7 @@ CONF
     post_cmd="$post_cmd; nohup /usr/local/bin/devbox-warmup >/var/log/devbox-warmup.log 2>&1 </dev/null &"
   fi
   "$MSB" exec "$instance" -- sh -c "$post_cmd" _ "$guest_root" </dev/null >&2 || say "warning: post-boot setup failed in $instance"
-  sync_agy_auth "$instance" "$mode" "$guest_root"
+  sync_agy_auth "$instance" "$guest_root"
 
   local image_digest
   image_digest="$("$MSB" image inspect "$IMAGE" 2>/dev/null | awk '$1 == "Digest:" { d = $2 } END { print d }' || true)"
@@ -870,7 +867,7 @@ cmd_resume() {
   if [ "$rmode" = "worker" ] || [ "$rmode" = "worker-lan" ]; then
     run_msb_with_forge "$forge" "$MSB" exec "$instance" -- sh -c 'nohup /usr/local/bin/devbox-warmup >/var/log/devbox-warmup.log 2>&1 </dev/null &' </dev/null >&2 8>&- || true
   fi
-  sync_agy_auth "$instance" "$rmode" "$rroot" 8>&-
+  sync_agy_auth "$instance" "$rroot" 8>&-
   systemctl --user start "devbox-workspace@$instance" >&2 8>&- || die "SSH endpoint failed to start for $instance" 3
   wait_ssh_ready "$instance" "$(meta_get .port "$dir")" 8>&- || die "SSH endpoint did not become ready for $instance" 3
   touch "$dir/.devbox/last_active" 2>/dev/null || true

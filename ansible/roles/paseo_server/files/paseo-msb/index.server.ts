@@ -945,7 +945,7 @@ export default function contribute(server: PluginServerContext) {
         throw new Error(`[paseo-msb] Refused Bot microVM for '${sourcePath}': must be under an enabled bot root or ${PROJECTS_ROOT}.`);
       }
 
-      const lanAllow = effectiveMode === "bot" ? [] : parseOptionalLanAllow(request.metadata?.["paseo-msb.lanAllow"]);
+      const lanAllow = parseOptionalLanAllow(request.metadata?.["paseo-msb.lanAllow"]);
 
       if (!parentSandbox) projectId = await ensureProjectId(paseo, sourcePath, projectId);
       const instance = makeInstanceSlug(effectiveMode, lanAllow.length > 0);
@@ -960,6 +960,7 @@ export default function contribute(server: PluginServerContext) {
         helperArgs = [
           "create", "--mode", "bot", "--repo", recordRepo, "--branch", recordBranch, "--instance", instance,
           ...(pluginBotName ? ["--bot-name", pluginBotName] : []),
+          ...lanAllow.flatMap((r) => ["--lan-allow", r]),
         ];
       } else {
         let parsedOrigin: { forge: string; repo?: string; url?: string; label: string };
@@ -1043,11 +1044,15 @@ export default function contribute(server: PluginServerContext) {
       throw new Error("[paseo-msb] Host Git worktrees are disabled. Bots must use devbox_create_workspace({ project: 'forge/owner/name', branch, title }) to create an isolated microVM workspace.");
     }),
 
-    server.addHook("agent.open.before", async ({ request }) => {
+    server.addHook("agent.open.before", async ({ request }, { paseo }) => {
       const live = await ensureSandboxRunning(requireSandboxOrThrow(await resolveSandbox(request.cwd), request.cwd, "agent.open"));
       const isChildAgent = Boolean(request.labels["paseo.parent-server-id"] || request.labels["paseo.parent-agent-id"]);
       if (live.mode === "bot" && isChildAgent) {
         throw new Error("[paseo-msb] Bots cannot spawn child agents inside a Bot microVM (manual UI-only). Call devbox_create_workspace first, then create_agent with that workspaceId.");
+      }
+      // Keep Paseo workspace metadata (and sidebar badge) in sync after CLI microVM recreation.
+      if (request.workspaceId) {
+        await paseo.workspaces.ref(request.workspaceId).setMetadata({ "paseo-msb": sandboxMeta(live) }).catch(() => {});
       }
       const disableAskQuestions = isChildAgent || request.metadata?.["paseo-msb.askQuestions"] === false;
       const wrap = buildWrap("agent", live, request.cwd, disableAskQuestions);

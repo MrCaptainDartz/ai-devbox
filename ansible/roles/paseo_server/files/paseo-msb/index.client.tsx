@@ -345,7 +345,7 @@ function SandboxProfileField({ theme, layout }: PluginNewWorkspaceItemProps) {
   const visual = options.find((option) => option.value === value) ?? options[0];
 
   const staleProfile = explicit !== undefined && explicit !== null && explicit !== value;
-  const staleLan = (!LAN_ENABLED || value === "bot") && nw.metadata["paseo-msb.lanAllow"] !== undefined && nw.metadata["paseo-msb.lanAllow"] !== null;
+  const staleLan = !LAN_ENABLED && nw.metadata["paseo-msb.lanAllow"] !== undefined && nw.metadata["paseo-msb.lanAllow"] !== null;
   useEffect(() => {
     if (!staleProfile && !staleLan) return;
     void nw.setMetadata({
@@ -360,7 +360,7 @@ function SandboxProfileField({ theme, layout }: PluginNewWorkspaceItemProps) {
     try {
       await nw.setMetadata({
         "paseo-msb.profile": next,
-        ...(!LAN_ENABLED || next === "bot" ? { "paseo-msb.lanAllow": null } : {}),
+        ...(!LAN_ENABLED ? { "paseo-msb.lanAllow": null } : {}),
       });
       editor.close();
     } catch (err) {
@@ -532,9 +532,8 @@ function LanScopeField({ theme, layout }: PluginNewWorkspaceItemProps) {
   const [saving, setSaving] = useState(false);
   const editor = useAnchoredEditor(saving);
   const isMobile = layout.compact || layout.platform !== "web";
-  const profile = resolveSelectedProfile(nw.project?.name, Boolean(nw.project), nw.metadata["paseo-msb.profile"]);
 
-  if (!LAN_ENABLED || profile === "bot") return null;
+  if (!LAN_ENABLED) return null;
 
   const rawRules = nw.metadata["paseo-msb.lanAllow"];
   const currentRules =
@@ -680,21 +679,25 @@ function SandboxProfileBadge({ workspaceId }: PluginWorkspaceRowBadgeItemProps) 
     return Array.isArray(lan) && lan.length > 0;
   });
   if (!directory) return null;
-  if (metaMode === "bot" || isBotPath(directory)) return <WorkspaceRowBadge icon="Bot" label="BOT" tone="info" accessibilityLabel="Bot microVM" />;
+  if (metaMode === "bot" || isBotPath(directory)) {
+    return hasLan
+      ? <WorkspaceRowBadge icon="Bot" label="BOT · LAN" tone="warning" accessibilityLabel="Bot microVM with LAN access" />
+      : <WorkspaceRowBadge icon="Bot" label="BOT" tone="info" accessibilityLabel="Bot microVM" />;
+  }
   if (metaMode === "full") {
     return hasLan
       ? <WorkspaceRowBadge icon="ShieldAlert" label="FULL · LAN" tone="warning" accessibilityLabel="Full Access microVM with LAN access" />
       : <WorkspaceRowBadge icon="ShieldAlert" label="FULL" tone="warning" accessibilityLabel="Full Access microVM" />;
   }
   if (metaMode === "worker" && hasLan) {
-    return <WorkspaceRowBadge icon="Network" label="LAN" tone="warning" accessibilityLabel="Worker microVM with LAN access" />;
+    return <WorkspaceRowBadge icon="Network" label="WORKER · LAN" tone="warning" accessibilityLabel="Worker microVM with LAN access" />;
   }
   if (metaMode === "worker") return <WorkspaceRowBadge icon="Shield" label="WORKER" tone="muted" accessibilityLabel="Worker microVM" />;
   if (directory.startsWith(WORK_PREFIX)) {
     const slug = workSlug(directory);
     if (slug.startsWith("wfull")) return <WorkspaceRowBadge icon="ShieldAlert" label="FULL" tone="warning" accessibilityLabel="Full Access microVM" />;
     return slug.startsWith("wlan")
-      ? <WorkspaceRowBadge icon="Network" label="LAN" tone="warning" accessibilityLabel="Worker microVM with LAN access" />
+      ? <WorkspaceRowBadge icon="Network" label="WORKER · LAN" tone="warning" accessibilityLabel="Worker microVM with LAN access" />
       : <WorkspaceRowBadge icon="Shield" label="WORKER" tone="muted" accessibilityLabel="Worker microVM" />;
   }
   return <WorkspaceRowBadge icon="AlertTriangle" label="HOST" tone="danger" accessibilityLabel="Unisolated host workspace (blocked)" />;

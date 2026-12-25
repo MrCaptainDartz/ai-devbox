@@ -18,9 +18,9 @@ OpenTofu + Ansible to provision a **Proxmox VE** VM as a 24/7 **AI development h
 | **`devbox`** *(host)* | Owns KVM microVMs (`msb`) & workspaces | `/dev/kvm`, `/etc/devbox/<forge>.token` (`0640`), optional `/etc/devbox/agy-auth` (`0640`), workspace clones | Forge SSH keys, LLM keys, Paseo DB/password |
 | **`git-broker`** *(host)* | Loopback SSH Git relay (`127.0.0.1:2222`) | Forge machine-account SSH keys (`0700`) | Forge API tokens, microVMs, LLM keys |
 | **`infer-gateway`** *(host)* | Loopback LiteLLM proxy (`127.0.0.1:4000`) | LLM / Ollama `:cloud` credentials (`0700`) | Forge keys, microVMs, Paseo |
-| **`Worker` microVM** | Coding + Docker (`devbox/workspace:1`), optional LAN rules (`WORKER` / `LAN` badge) | Ephemeral 1-repo relay SSH key + optional placeholder `FORGE_TOKEN` (+ optional RFC1918 egress rules) | Real forge keys/tokens, LLM keys, Paseo `6767`, Pi bridge `6768`, bots relay `6769`, unapproved LAN targets, other repos over SSH |
-| **`Full Access` microVM** | Manual project/scratch work + parallel delegation (`FULL` / `FULL · LAN` badge, UI-only) | Same as `Worker` + Paseo MCP `6767` & Pi tool bridge `6768` (single microVM trust boundary: all agents inside share Full Access; can spawn isolated Workers) | Real forge keys/tokens, LLM keys, `/projects:ro`, bots relay `6769`, creating `Full Access`/`Bot` workspaces |
-| **`Bot` microVM** | 24/7 orchestrator / planner | Persistent `/workspace`, `/projects:ro` mirrors, Paseo MCP token | Git push keys, forge tokens, LLM keys, LAN, `PASEO_PASSWORD`, creating `Bot`/`Full Access` workspaces |
+| **`Worker` microVM** | Coding + Docker (`WORKER` / `WORKER · LAN`) | Ephemeral 1-repo relay SSH key, optional `$FORGE_TOKEN`, optional LAN rules | Real forge/LLM keys, Paseo (`6767`/`6768`/`6769`), unapproved LAN, other repos |
+| **`Full Access` microVM** | Manual project/scratch work + delegation (`FULL` / `FULL · LAN`, UI-only) | Same as `Worker` + Paseo MCP (`6767`) & Pi bridge (`6768`) | Real forge/LLM keys, `/projects:ro`, bots relay (`6769`), creating `Full Access`/`Bot` |
+| **`Bot` microVM** | 24/7 orchestrator (`BOT` / `BOT · LAN`, UI-only) | Persistent `/workspace`, `/projects:ro`, Paseo MCP, optional LAN rules | Git push keys, forge/LLM keys, Docker, unapproved LAN, creating `Bot`/`Full Access` |
 
 ```text
 Laptop (Paseo Desktop)
@@ -33,7 +33,7 @@ Proxmox VE VM (Ubuntu, cpu_type = host → /dev/kvm)
 ├── devbox         msb microVMs (loopback SSH 127.0.0.1:2300-2399, previews 2400-2499)
 │                  ├── worker: public Internet, host:4000, host:2222, forge/API:443 (+ optional LAN rules)
 │                  ├── full: same as worker + host:6767 (MCP) & host:6768 (Pi bridge), manual UI-only
-│                  └── bot: public Internet, host:4000, host:6767 (MCP), host:6768, /projects:ro
+│                  └── bot: public Internet, host:4000, host:6767 (MCP), host:6768, /projects:ro (+ optional LAN rules)
 ├── git-broker     127.0.0.1:2222 SSH relay (upload-pack, receive-pack, lfs-authenticate; 1 key per repo)
 └── infer-gateway  127.0.0.1:4000 LiteLLM proxy (model aliases + rate limits)
 ```
@@ -136,19 +136,30 @@ cd ../ansible && ansible-playbook -i inventory/inventory.yml playbook.yml && ans
    ssh paseo@<vm> "devbox-import --url https://github.com/owner/repo.git"
    ssh paseo@<vm> "devbox-import --sync [forge/Owner/name]"
    ```
-3. **Create workspaces** (bounded by available SSH ports, host free disk `>= 15 GiB`, and free RAM `>= 2 GiB`; idle workers auto-stop after `devbox_workspace_idle_stop_hours`, default `4`h):
-   - **Profiles** (toolbar icon picker; sidebar badges `WORKER`, `LAN`, `FULL`, `FULL · LAN`, `BOT`, `HOST`):
-     - **`Worker`**: standalone Git clone + Docker microVM, no Paseo control. Optional RFC1918 LAN access via the always-available **LAN** control (empty = no LAN by default; `Off` / `Private` presets or custom IP/CIDR rules).
-     - **`Full Access`** (UI-only): same project RW / scratch + Docker + optional LAN microVM as a Worker, plus Paseo orchestration tools (`devbox_create_workspace`, `devbox_sync_projects`, `devbox_import_project`) to work directly, spawn subagents in the same workspace (guided by prompt; all agents inside a `Full Access` microVM share that trust boundary), or parallelize across strictly isolated Worker microVMs (no `/projects:ro`, no `paseo-bots` relay, cannot be created by agents).
-     - **`Bot`** (UI-only): persistent `/workspace`, read-only `/projects:ro`, and Paseo MCP tools (`devbox_import_project`, `devbox_sync_projects`, `devbox_create_workspace`) to orchestrate worker microVMs 24/7 (cannot create Bot/Full Access workspaces; attached child spawns into Bot workspaces are blocked, with the same Paseo `detached: true` parent-label caveat). When a Bot or Full Access agent calls `devbox_create_workspace` without `lanAllow`, it auto-approves; passing `lanAllow` + `reason` triggers an in-chat approval card where you can edit, approve, or deny the rules. The dedicated `/home/paseo/bot` project (`paseo_native_bot_enabled`) and the optional `@oliexe/paseo-bots` plugin (`paseo_bots_plugin_enabled`, relay on `127.0.0.1:6769`) are independently toggleable in `all.yml`.
-   - **Branches**: use the pencil button to name a **Branch off** branch, **Check out** to keep an existing branch name, or **Project directory** to inherit the mirror's branch on the latest forge commit.
-   - **HTTP previews**: open the **Preview** panel (globe icon) on a Worker or Full Access workspace to forward a microVM port to `127.0.0.1:2400-2499` and view it in Paseo Desktop's Browser tab. Stop previews when finished (active tunnels keep the workspace out of idle auto-stop).
-   - **Coding agents & plugins**: `devbox_agents` selects the agents installed on host + microVMs (`pi`, `antigravity`). Optional UI-only Paseo plugins can be listed in `paseo_extra_plugins` (unsandboxed on host; only add sandbox-neutral plugins).
-   - **Interactive Pi**: `rpiv-ask-user-question` is enabled by default for human sessions (toggleable in the composer) and always disabled on agent-spawned agents.
-   - **Archiving**: archiving stops the microVM, revokes its relay key, and keeps up to `devbox_workspace_max_archived` (default `40`) restorable archives. If host free disk drops below `devbox_workspace_min_free_disk_gb` at creation time, the oldest archives are evicted automatically down to `devbox_workspace_min_archived` (default `4`).
-4. **Manual inspection / maintenance**:
+3. **Create workspaces** (auto-stopped after `devbox_workspace_idle_stop_hours`, default `4`h, except Bots):
+   - **Profiles** (sidebar badges: `WORKER`, `WORKER · LAN`, `FULL`, `FULL · LAN`, `BOT`, `BOT · LAN`):
+     - **`Worker`** *(default)*: isolated Git clone (or projectless scratch) + Docker, no Paseo control.
+     - **`Full Access`** *(UI-only)*: same project/scratch + Docker microVM as a Worker, plus Paseo tools (`devbox_create_workspace`, `devbox_sync_projects`, `devbox_import_project`) to work directly, spawn subagents in the same workspace, or delegate to isolated Workers. No `/projects:ro` and no `paseo-bots` relay.
+     - **`Bot`** *(UI-only)*: 24/7 orchestrator with persistent `/workspace`, read-only `/projects:ro`, and Paseo tools (no Git push keys, no Docker, no agent terminals). Toggle native `/home/paseo/bot` (`paseo_native_bot_enabled`) and `@oliexe/paseo-bots` (`paseo_bots_plugin_enabled`, relay `127.0.0.1:6769`) in `all.yml`.
+   - **LAN access** *(optional, empty = Off by default on all 3 profiles)*:
+     - In **New workspace**, use the **LAN** button (`Off`, `Private`, or custom RFC1918 `IP/CIDR[:proto[:port]]`).
+     - From a **Bot** or **Full Access** agent, `devbox_create_workspace` creates a `Worker`: without `lanAllow` it auto-approves; with `lanAllow` + `reason` it opens an in-chat approval card where you can edit, approve, or deny the rules.
+   - **Branches & previews**: name a branch with the pencil icon, and use **Preview** (globe icon) on `Worker` / `Full Access` workspaces to forward a guest port to `127.0.0.1:2400-2499`.
+   - **Agents & plugins**: configure `devbox_agents` (`pi`, `antigravity`) and optional host-side UI plugins in `paseo_extra_plugins`. `rpiv-ask-user-question` is on by default for human sessions and off for agent-spawned subagents.
+   - **Archiving & quotas**: creation checks free disk (`>= 15 GiB`) and RAM (`>= 2 GiB`). Archiving stops the microVM, revokes its relay key, and keeps up to `devbox_workspace_max_archived` (`40`) restorable archives (auto-evicted down to `4` if disk runs low).
+4. **Maintenance**:
    ```bash
    ssh paseo@<vm> "sudo -n -u devbox devbox-workspace ls"
    ssh paseo@<vm> "sudo -n -u devbox devbox-workspace doctor"
    ssh paseo@<vm> "sudo -n -u devbox devbox-workspace prune --apply"
    ```
+5. **LAN rules on a `@oliexe/paseo-bots` bot** (e.g. a monitoring/SRE bot):
+   `@oliexe/paseo-bots` creates its bot without LAN rules and `msb` fixes `--net-rule` at microVM creation. Recreating only the microVM keeps `SOUL`, `MEMORY.md`, routines, and bot files intact (prefer narrow `IP/CIDR:proto:port` over `private` on a 24/7 bot; omit `--lan-allow` to revoke LAN):
+   ```bash
+   ssh paseo@<vm> "sudo -n -u devbox devbox-workspace ls"   # get <instance>, <bot-id> from _bot/<bot-id>, and <BotName>
+   ssh paseo@<vm> '
+     sudo -n -u devbox devbox-workspace destroy <instance>
+     sudo -n -u devbox devbox-workspace create --mode bot --bot-name <bot-id> --repo _bot/<bot-id> --branch "<BotName>" --instance <instance> --lan-allow 10.20.53.10:tcp:9100
+   '
+   ```
+   `paseo-msb` picks up the recreated microVM and updates the workspace badge (`BOT` / `BOT · LAN`) automatically on the next agent open (existing Pi `.jsonl` continuations in `.devbox/sessions/` are cleared by `destroy`, so start a new chat if needed).

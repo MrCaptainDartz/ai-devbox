@@ -363,7 +363,6 @@ cmd_create() {
 
   local lan_allow_json="[]"
   if [ -n "${lan_allow[0]:-}" ]; then
-    [ "$mode" != "bot" ] || die "--lan-allow is not valid with --mode bot" 2
     [ "$LAN_ENABLED" = "1" ] || die "LAN access is disabled by host policy" 2
     lan_allow_json="$(normalize_and_validate_lan_rules "${lan_allow[@]}")" || exit 2
     mapfile -t lan_allow < <(printf '%s\n' "$lan_allow_json" | jq -r '.[]')
@@ -553,8 +552,8 @@ CONF
       # Block Worker (LAN) from reaching Paseo, bots relay, or Pi tool bridge on gateway or host LAN IPs.
       rules="deny@host:tcp:$PASEO_PORT,deny@private:tcp:$PASEO_PORT,deny@host:tcp:$BOTS_RELAY_PORT,deny@private:tcp:$BOTS_RELAY_PORT,$rules"
       [ "$PI_BRIDGE_PORT" -gt 0 ] && rules="deny@host:tcp:$PI_BRIDGE_PORT,deny@private:tcp:$PI_BRIDGE_PORT,$rules"
-    else
-      # Full Access keeps Paseo + Pi bridge, but must still never reach the paseo-bots relay.
+    elif [ -z "$bot_name_arg" ]; then
+      # Only paseo-bots (--bot-name) may reach the bots relay; block it for Full Access and native Bots.
       rules="deny@host:tcp:$BOTS_RELAY_PORT,deny@private:tcp:$BOTS_RELAY_PORT,$rules"
     fi
     for r in "${lan_allow[@]}"; do

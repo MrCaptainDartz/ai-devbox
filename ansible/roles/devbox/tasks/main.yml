@@ -303,6 +303,21 @@
     - "{{ devbox_workspace_root }}/_scratch"
   when: devbox_msb_enabled | default(false)
 
+# Working trees live separately from .devbox/id_ecdsa so they can be idmap-mounted to Paseo safely.
+- name: Create workspace working trees root and scratch parent directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ devbox_msb_dev_name }}"
+    group: "{{ devbox_msb_dev_name }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ devbox_workspace_trees_root }}", mode: '0700' }
+    - { path: "{{ devbox_workspace_trees_root }}/_scratch/ws", mode: '0700' }
+    # 0500 blocks direct mkdir in ~/.paseo/workspaces/ while _scratch/ws stays 0700 for devbox-workspace.
+    - { path: "{{ devbox_workspace_trees_root }}/_scratch", mode: '0500' }
+  when: devbox_msb_enabled | default(false)
+
 - name: Create the user unit directory
   ansible.builtin.file:
     path: "{{ devbox_workspace_unit_dir }}"

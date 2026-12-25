@@ -29,6 +29,8 @@ paseo_server_password: ""
 paseo_server_password_file: "{{ playbook_dir }}/output/paseo-password.txt"
 
 paseo_server_repos_root: "{{ paseo_server_user_home }}/projects"
+devbox_workspace_trees_root: "/home/{{ sandbox_user_name | default('devbox') }}/work_trees"
+paseo_workspace_mount_dir: "{{ paseo_server_user_home }}/work"
 paseo_native_bot_enabled: true
 paseo_server_bot_root: "{{ paseo_server_user_home }}/bot"
 paseo_bots_plugin_enabled: false

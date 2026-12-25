@@ -1,0 +1,13 @@
+# Idmapped bind mount so 0600 files stay accessible across paseo and devbox microVMs.
+[Unit]
+Description={{ item.desc }}
+Before={{ paseo_server_service_name }}.service
+
+[Mount]
+What={{ item.src }}
+Where={{ item.path }}
+Type=none
+Options={{ item.opts }},X-mount.idmap=u:{{ item.src_uid }}:{{ item.dst_uid }}:1 g:{{ item.src_gid }}:{{ item.dst_gid }}:1
+
+[Install]
+WantedBy=local-fs.target

@@ -673,3 +673,30 @@
   when:
     - paseo_server_enabled | default(false)
     - devbox_msb_enabled | default(false)
+
+- name: Check idmapped workspace trees mount and scratch layout
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      mount_dir={{ (paseo_workspace_mount_dir | default('/home/' ~ audit_dev_name ~ '/work')) | quote }}
+      trees_dir={{ (devbox_workspace_trees_root | default('/home/' ~ audit_sandbox_user ~ '/work_trees')) | quote }}
+      findmnt -no OPTIONS "$mount_dir" | grep -qw idmapped
+      [ "$(stat -c %a "$trees_dir")" = "700" ]
+      [ "$(stat -c %a "$trees_dir/_scratch")" = "500" ]
+      [ "$(readlink "/home/{{ audit_dev_name }}/.paseo/workspaces")" = "$mount_dir/_scratch" ]
+  register: audit_work_mount
+  changed_when: false
+  failed_when: false
+  when:
+    - paseo_server_enabled | default(false)
+    - devbox_msb_enabled | default(false)
+
+- name: Assert workspace trees idmap mount and scratch permissions match policy
+  ansible.builtin.assert:
+    that:
+      - audit_work_mount.rc == 0
+    fail_msg: "Workspace trees idmap mount or _scratch layout check failed (rc={{ audit_work_mount.rc }})."
+  when:
+    - paseo_server_enabled | default(false)
+    - devbox_msb_enabled | default(false)

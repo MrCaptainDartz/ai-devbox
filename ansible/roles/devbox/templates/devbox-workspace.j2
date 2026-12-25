@@ -5,6 +5,8 @@ set -euo pipefail
 MSB={{ devbox_msb_binary | quote }}
 IMAGE={{ devbox_workspace_image | quote }}
 ROOT={{ devbox_workspace_root | quote }}
+TREES_ROOT={{ devbox_workspace_trees_root | quote }}
+WORK_MOUNT={{ paseo_workspace_mount_dir | quote }}
 MSB_HOME={{ devbox_msb_home | quote }}
 PROJECTS_ROOT={{ paseo_server_repos_root | default('/home/' ~ dev_name ~ '/projects') | quote }}
 IMPORTS_DIR="$ROOT/_imports"
@@ -62,7 +64,7 @@ safe_git() {
       -c log.showSignature=false "$@"
 }
 
-ROLLBACK=0 MADE_DIR="" MADE_PARENTS="" MADE_SESSION="" MADE_SANDBOX=""
+ROLLBACK=0 MADE_DIR="" MADE_PARENTS="" MADE_TREE_DIR="" MADE_TREE_PARENTS="" MADE_SESSION="" MADE_SANDBOX=""
 RESTORE_INST="" RESTORE_DIR="" RESTORE_ARCHIVED_AT=""
 rollback() {
   local rc=$?
@@ -82,6 +84,13 @@ rollback() {
   if [ -n "$MADE_SESSION" ]; then
     sudo -n "$RELAY_KEY_HELPER" rm "$MADE_SESSION" >/dev/null 2>&1 || say "warning: relay line for $MADE_SESSION may remain"
   fi
+  if [ -n "$MADE_TREE_DIR" ] && [[ "$MADE_TREE_DIR" == "$TREES_ROOT/"* ]]; then
+    chmod -R u+rwx -- "$MADE_TREE_DIR" 2>/dev/null || true
+    rm -rf "$MADE_TREE_DIR"
+  fi
+  for parent in $MADE_TREE_PARENTS; do
+    [ "$parent" = "$TREES_ROOT/_scratch" ] || [ "$parent" = "$TREES_ROOT/_scratch/ws" ] || rmdir "$parent" 2>/dev/null || true
+  done
   if [ -n "$MADE_DIR" ]; then
     chmod -R u+rwx -- "$MADE_DIR" 2>/dev/null || true
     rm -rf "$MADE_DIR"
@@ -414,11 +423,23 @@ cmd_create() {
   ensure_host_disk
 
   local port; port="$(pick_port)"
-  local sb="$dir/.devbox" sessions="$dir/.devbox/sessions" clone="${bot_dir:-$dir/repo}"
-  [ "$scratch" = 1 ] && clone="$dir/scratch"
-  local guest_root="$clone"
-  [ -n "$bot_name_arg" ] && guest_root="$PASEO_BOTS_ROOT/$bot_name_arg"
+  local sb="$dir/.devbox" sessions="$dir/.devbox/sessions" clone="" guest_root="" tree_dir=""
+  if [ -n "$bot_name_arg" ]; then
+    clone="$bot_dir"
+    guest_root="$PASEO_BOTS_ROOT/$bot_name_arg"
+  else
+    mountpoint -q "$WORK_MOUNT" || die "idmapped workspace mount '$WORK_MOUNT' is not mounted" 3
+    local leaf="repo"
+    [ "$scratch" = 1 ] && leaf="scratch"
+    tree_dir="$TREES_ROOT/$owner/$name/$instance"
+    clone="$tree_dir/$leaf"
+    guest_root="$WORK_MOUNT/$owner/$name/$instance/$leaf"
+  fi
   ROLLBACK=1; MADE_DIR="$dir"; MADE_PARENTS="$ROOT/$owner/$name $ROOT/$owner"
+  if [ -n "$tree_dir" ]; then
+    MADE_TREE_DIR="$tree_dir"; MADE_TREE_PARENTS="$TREES_ROOT/$owner/$name $TREES_ROOT/$owner"
+    mkdir -p "$tree_dir"
+  fi
   mkdir -p "$sessions" "$ROOT/$owner/$name"
   chgrp "$SHARED_GROUP" "$ROOT/$owner" "$ROOT/$owner/$name" "$dir" "$sb" "$sessions"
   chmod 0750 "$ROOT/$owner" "$ROOT/$owner/$name" "$dir" "$sb"
@@ -427,11 +448,12 @@ cmd_create() {
   jq -n --arg repo "$repo" --arg mode "$mode" --arg forge "$forge" --arg url "$url" \
         --arg branch "$branch" --arg instance "$instance" --arg port "$port" \
         --arg root "$guest_root" --arg sessions "$sessions" --arg key "$ENDPOINT_KEY" --arg dir "$dir" \
-        --arg image "$IMAGE" --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg pid "$$" \
+        --arg tree_dir "$tree_dir" --arg image "$IMAGE" --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg pid "$$" \
         --argjson lan "$lan_allow_json" \
         '{repo: $repo, mode: $mode, forge: $forge, url: $url, branch: $branch, sha: "", instance: $instance,
           port: ($port | tonumber), projectRoot: $root, sessionsDir: $sessions, keyFile: $key, dir: $dir,
           created: $created, image: $image, imageDigest: "pending", creating: true, creatorPid: ($pid | tonumber)}
+         + (if ($tree_dir | length) > 0 then {treeDir: $tree_dir} else {} end)
          + (if ($lan | length) > 0 then {lanAllow: $lan} else {} end)' \
     > "$dir/meta.json.tmp" && mv -f "$dir/meta.json.tmp" "$dir/meta.json"
   exec 8>&-
@@ -443,8 +465,7 @@ cmd_create() {
   if [ "$mode" = "bot" ]; then
     if [ -z "$bot_dir" ]; then
       mkdir -p "$clone"
-      chgrp "$SHARED_GROUP" "$clone"
-      chmod 2750 "$clone"
+      chmod 0700 "$clone"
     fi
     [ -d "$PROJECTS_ROOT" ] && msb_mounts+=(--mount-dir "$PROJECTS_ROOT:/projects:ro,uid=0,gid=0")
     rules="$rules,allow@host:tcp:$PASEO_PORT"
@@ -459,8 +480,7 @@ cmd_create() {
     mem_mb="$BOT_MEMORY_MB"
   elif [ "$scratch" = 1 ]; then
     mkdir -p "$clone"
-    chgrp "$SHARED_GROUP" "$clone"
-    chmod 2750 "$clone"
+    chmod 0700 "$clone"
     docker_args=(--mount-owned "/var/lib/docker:kind=disk,size=${DOCKER_GB}G")
   elif [ "$forge" = "public" ]; then
     GIT_LFS_SKIP_SMUDGE=1 GIT_TERMINAL_PROMPT=0 \
@@ -537,13 +557,9 @@ CONF
   [ "$no_rebind" = 1 ] && dns_args+=(--no-dns-rebind-protection)
 
   if { [ "$mode" = "worker" ] || [ "$mode" = "worker-lan" ]; } && [ "$scratch" = 0 ]; then
-    # Write .git/config before chgrp/chmod so git's atomic rewrite keeps group readability.
     safe_git -C "$clone" config core.hooksPath /nonexistent-hooks
     safe_git -C "$clone" config user.name {{ devbox_git_user_name | quote }}
     safe_git -C "$clone" config user.email {{ devbox_git_user_email | quote }}
-    chgrp -R "$SHARED_GROUP" "$clone"
-    chmod -R g+rX "$clone"
-    chmod 2750 "$clone"
   fi
 
   if [ "$PI_ENABLED" = "1" ]; then
@@ -578,12 +594,13 @@ CONF
   jq -n --arg repo "$repo" --arg mode "$mode" --arg forge "$forge" --arg url "$url" --arg branch "$branch" \
         --arg sha "$sha" --arg instance "$instance" --arg port "$port" \
         --arg root "$guest_root" --arg sessions "$sessions" --arg key "$ENDPOINT_KEY" --arg dir "$dir" \
-        --arg image "$IMAGE" --arg image_digest "${image_digest:-unknown}" \
+        --arg tree_dir "$tree_dir" --arg image "$IMAGE" --arg image_digest "${image_digest:-unknown}" \
         --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
         --argjson lan "$lan_allow_json" \
         '{repo: $repo, mode: $mode, forge: $forge, url: $url, branch: $branch, sha: $sha, instance: $instance,
           port: ($port | tonumber), projectRoot: $root, sessionsDir: $sessions, keyFile: $key, dir: $dir,
           created: $created, image: $image, imageDigest: $image_digest}
+         + (if ($tree_dir | length) > 0 then {treeDir: $tree_dir} else {} end)
          + (if ($lan | length) > 0 then {lanAllow: $lan} else {} end)' \
     > "$dir/meta.json.tmp" && mv -f "$dir/meta.json.tmp" "$dir/meta.json"
 
@@ -764,6 +781,18 @@ _destroy_unlocked() {
   if printf '%s\n' "$list_out" | awk -v n="$instance" '$1 == n { found=1 } END { exit !found }'; then
     say "error: microVM $instance still exists in msb after rm"
     return 3
+  fi
+  local tree_dir; tree_dir="$(meta_get '.treeDir // ""' "$dir" 2>/dev/null || true)"
+  if [ -n "$tree_dir" ]; then
+    tree_dir="$(realpath -m -- "$tree_dir")"
+    if [[ "$tree_dir" == "$TREES_ROOT/"* ]]; then
+      chmod -R u+rwx -- "$tree_dir" 2>/dev/null || true
+      rm -rf "$tree_dir" || { say "error: failed to remove $tree_dir"; return 3; }
+      [ ! -e "$tree_dir" ] || { say "error: $tree_dir still exists after rm"; return 3; }
+      local tp1 tp2; tp1="$(dirname "$tree_dir")"; tp2="$(dirname "$tp1")"
+      [ "$tp1" = "$TREES_ROOT/_scratch/ws" ] || rmdir "$tp1" 2>/dev/null || true
+      [ "$tp2" = "$TREES_ROOT/_scratch" ] || rmdir "$tp2" 2>/dev/null || true
+    fi
   fi
   chmod -R u+rwx -- "$dir" 2>/dev/null || true
   rm -rf "$dir" || { say "error: failed to remove $dir"; return 3; }

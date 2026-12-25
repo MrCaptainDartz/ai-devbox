@@ -17,6 +17,8 @@ devbox_msb_home: "/home/{{ devbox_msb_dev_name }}/.microsandbox"
 devbox_msb_disk_label: devbox-msb
 
 devbox_workspace_root: "/home/{{ devbox_msb_dev_name }}/work"
+devbox_workspace_trees_root: "/home/{{ devbox_msb_dev_name }}/work_trees"
+paseo_workspace_mount_dir: "{{ paseo_server_user_home | default('/home/' ~ dev_name) }}/work"
 devbox_workspace_helper: /usr/local/bin/devbox-workspace
 devbox_workspace_unit_dir: "/home/{{ devbox_msb_dev_name }}/.config/systemd/user"
 devbox_workspace_image: devbox/workspace:1

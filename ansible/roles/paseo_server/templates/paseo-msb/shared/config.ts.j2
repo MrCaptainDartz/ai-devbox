@@ -1,3 +1,3 @@
-export const WORK_ROOT = {{ devbox_workspace_root | default('/home/' ~ sandbox_user_name ~ '/work') | to_json }};
+export const WORK_ROOT = {{ paseo_workspace_mount_dir | default(paseo_server_user_home ~ '/work') | to_json }};
 export const LAN_ENABLED = {{ (devbox_workspace_lan_enabled | default(true)) | bool | to_json }};
 export const BOTS_PLUGIN_ROOTS: readonly string[] = {{ ([paseo_bots_root, paseo_bots_host_dir] if (paseo_bots_plugin_enabled | default(false)) else []) | to_json }};

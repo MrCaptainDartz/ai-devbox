@@ -27,7 +27,7 @@ for meta in "$ROOT"/*/*/*/meta.json; do
   [ -e "$meta" ] && [[ "$meta" != "$IMPORTS_DIR/"* ]] || continue
   row="$(jq -r '[.mode // "worker", (.creating // false | tostring), (.archived // false | tostring), .instance // "-", (.port // "-" | tostring)] | @tsv' "$meta" 2>/dev/null)" || continue
   IFS=$'\t' read -r mode creating archived inst port <<< "$row" || continue
-  { [ "$mode" = "worker" ] || [ "$mode" = "worker-lan" ]; } && [ "$creating" != "true" ] && [ "$archived" != "true" ] || continue
+  { [ "$mode" = "worker" ] || [ "$mode" = "full" ]; } && [ "$creating" != "true" ] && [ "$archived" != "true" ] || continue
   [ "$inst" != "-" ] && [[ "$port" =~ ^[0-9]+$ ]] || continue
   [ "$(printf '%s\n' "$msb_table" | awk -v n="$inst" '$1 == n { print $3 }')" = "running" ] || continue
 

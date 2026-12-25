@@ -33,23 +33,30 @@ import { listPreviewsRpc, startPreviewRpc, stopPreviewRpc } from "./shared/previ
 import { deleteProjectRpc, importProjectRpc, listProjectsRpc, syncProjectsRpc } from "./shared/projects";
 
 type Colors = PluginScreenProps["theme"]["colors"];
-type SandboxProfile = "worker" | "worker-lan" | "bot";
+type SandboxProfile = "worker" | "full" | "bot";
 
 const NORMALIZED_WORK_ROOT = WORK_ROOT.replace(/\/+$/, "");
 const BOT_PREFIX = `${NORMALIZED_WORK_ROOT}/_bot/`;
 const WORK_PREFIX = `${NORMALIZED_WORK_ROOT}/`;
 const BOTS_PLUGIN_PREFIXES = BOTS_PLUGIN_ROOTS.map((r) => `${r.replace(/\/+$/, "")}/`);
+const workSlug = (path: string | null | undefined): string =>
+  path && path.startsWith(WORK_PREFIX) ? (path.slice(WORK_PREFIX.length).split("/")[2] ?? "") : "";
 const isBotPath = (path: string | null | undefined): boolean =>
   Boolean(path && (path.startsWith(BOT_PREFIX) || BOTS_PLUGIN_PREFIXES.some((prefix) => path.startsWith(prefix))));
+const isFullPath = (path: string | null | undefined): boolean => workSlug(path).startsWith("wfull");
 const COMMON_PREVIEW_PORTS = [3000, 5173, 8000, 8080] as const;
 
 const PROFILE_OPTIONS: readonly { value: SandboxProfile; label: string; description: string; icon: string; warning?: boolean }[] = [
-  { value: "worker", label: "Worker", description: "Git + Docker microVM, no Paseo control or LAN access", icon: "Shield" },
-  ...(LAN_ENABLED
-    ? [{ value: "worker-lan" as const, label: "Worker (LAN)", description: "Worker microVM with controlled RFC1918 LAN access", icon: "ShieldAlert", warning: true }]
-    : []),
+  { value: "worker", label: "Worker", description: "Git + Docker microVM, no Paseo control", icon: "Shield" },
+  { value: "full", label: "Full Access", description: "Worker microVM + Paseo orchestration (manual only)", icon: "ShieldAlert", warning: true },
   { value: "bot", label: "Bot", description: "MicroVM with Paseo MCP control & /projects:ro, no git keys", icon: "Bot" },
 ];
+
+function resolveSelectedProfile(projectName: string | null | undefined, hasProject: boolean, explicit: unknown): SandboxProfile {
+  const defaultProfile: SandboxProfile = projectName === "bot" || projectName === "Bots" ? "bot" : "worker";
+  if ((explicit === "bot" && hasProject) || explicit === "worker" || explicit === "full") return explicit;
+  return defaultProfile;
+}
 
 const errMsg = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
@@ -333,14 +340,12 @@ function SandboxProfileField({ theme, layout }: PluginNewWorkspaceItemProps) {
   const isMobile = layout.compact || layout.platform !== "web";
   const options = nw.project ? PROFILE_OPTIONS : PROFILE_OPTIONS.filter((o) => o.value !== "bot");
   const explicit = nw.metadata["paseo-msb.profile"];
-  const defaultProfile: SandboxProfile = nw.project?.name === "bot" || nw.project?.name === "Bots" ? "bot" : "worker";
-  const value: SandboxProfile =
-    (explicit === "bot" && Boolean(nw.project)) || explicit === "worker" || (LAN_ENABLED && explicit === "worker-lan") ? explicit : defaultProfile;
+  const value = resolveSelectedProfile(nw.project?.name, Boolean(nw.project), explicit);
   const yellow = c.statusWarning ?? c.accent;
   const visual = options.find((option) => option.value === value) ?? options[0];
 
   const staleProfile = explicit !== undefined && explicit !== null && explicit !== value;
-  const staleLan = value !== "worker-lan" && nw.metadata["paseo-msb.lanAllow"] !== undefined && nw.metadata["paseo-msb.lanAllow"] !== null;
+  const staleLan = (!LAN_ENABLED || value === "bot") && nw.metadata["paseo-msb.lanAllow"] !== undefined && nw.metadata["paseo-msb.lanAllow"] !== null;
   useEffect(() => {
     if (!staleProfile && !staleLan) return;
     void nw.setMetadata({
@@ -353,9 +358,10 @@ function SandboxProfileField({ theme, layout }: PluginNewWorkspaceItemProps) {
     if (saving) return;
     setSaving(true);
     try {
-      const existing = nw.metadata["paseo-msb.lanAllow"];
-      const lanAllow = next === "worker-lan" ? (Array.isArray(existing) && existing.length > 0 ? existing : ["private"]) : null;
-      await nw.setMetadata({ "paseo-msb.profile": next, "paseo-msb.lanAllow": lanAllow });
+      await nw.setMetadata({
+        "paseo-msb.profile": next,
+        ...(!LAN_ENABLED || next === "bot" ? { "paseo-msb.lanAllow": null } : {}),
+      });
       editor.close();
     } catch (err) {
       toast.error(errMsg(err));
@@ -526,31 +532,34 @@ function LanScopeField({ theme, layout }: PluginNewWorkspaceItemProps) {
   const [saving, setSaving] = useState(false);
   const editor = useAnchoredEditor(saving);
   const isMobile = layout.compact || layout.platform !== "web";
+  const profile = resolveSelectedProfile(nw.project?.name, Boolean(nw.project), nw.metadata["paseo-msb.profile"]);
 
-  if (!LAN_ENABLED || nw.metadata["paseo-msb.profile"] !== "worker-lan") return null;
+  if (!LAN_ENABLED || profile === "bot") return null;
 
   const rawRules = nw.metadata["paseo-msb.lanAllow"];
   const currentRules =
     Array.isArray(rawRules) && rawRules.every((r) => typeof r === "string") && rawRules.length > 0
       ? (rawRules as string[])
-      : ["private"];
-  const custom = currentRules.length !== 1 || currentRules[0] !== "private";
+      : [];
+  const enabled = currentRules.length > 0;
   const yellow = c.statusWarning ?? c.accent;
-  const draftCustom = draft.trim().length > 0 && draft.trim() !== "private";
   const showEditor = () => {
-    setDraft(custom ? currentRules.join(", ") : "");
+    setDraft(currentRules.join(", "));
     setErr(null);
     editor.show();
   };
   const apply = async (value: string = draft) => {
     if (saving) return;
-    const parsed = value.trim() ? parseLanRules(value) : ["private"];
-    const problem = validateLanRules(parsed);
-    if (problem) { setErr(problem); return; }
+    const trimmed = value.trim();
+    const parsed = trimmed ? parseLanRules(trimmed) : [];
+    if (parsed.length > 0) {
+      const problem = validateLanRules(parsed);
+      if (problem) { setErr(problem); return; }
+    }
     setSaving(true);
     setErr(null);
     try {
-      await nw.setMetadata({ "paseo-msb.lanAllow": parsed });
+      await nw.setMetadata({ "paseo-msb.lanAllow": parsed.length > 0 ? parsed : null });
       editor.close();
     } catch (error) {
       setErr(errMsg(error));
@@ -559,37 +568,39 @@ function LanScopeField({ theme, layout }: PluginNewWorkspaceItemProps) {
     }
   };
 
+  const label = !enabled ? "LAN: Off" : currentRules.length === 1 && currentRules[0] === "private" ? "LAN: Private" : currentRules.join(", ");
+
   return (
     <View ref={editor.triggerRef} collapsable={false} style={isMobile ? { flex: 1, minWidth: 0 } : undefined}>
       {isMobile ? (
         <MobileFieldTile
           c={c}
           icon="Network"
-          iconTint={custom ? yellow : c.foregroundMuted}
-          label={custom ? currentRules.join(", ") : "LAN: Private"}
-          accentBorder={custom ? yellow : undefined}
-          accessibilityLabel={`LAN scope: ${currentRules.join(", ")}`}
+          iconTint={enabled ? yellow : c.foregroundMuted}
+          label={label}
+          accentBorder={enabled ? yellow : undefined}
+          accessibilityLabel={enabled ? `LAN access: ${currentRules.join(", ")}` : "LAN access: Off"}
           onPress={showEditor}
         />
       ) : (
         <PillButton
           c={c}
           icon="Network"
-          iconTint={custom ? yellow : c.foregroundMuted}
+          iconTint={enabled ? yellow : c.foregroundMuted}
           size="xs"
-          accessibilityLabel={`LAN scope: ${currentRules.join(", ")}`}
+          accessibilityLabel={enabled ? `LAN access: ${currentRules.join(", ")}` : "LAN access: Off (empty = no LAN)"}
           onPress={showEditor}
         />
       )}
       {editor.open ? (
-        <AnchoredEditor c={c} title="LAN scope" anchor={editor.anchor} sheet={isMobile} onClose={editor.dismiss}>
+        <AnchoredEditor c={c} title="LAN access (optional)" anchor={editor.anchor} sheet={isMobile} onClose={editor.dismiss}>
           <InlineEditorInput
             c={c}
             value={draft}
             onChangeText={(value) => { setDraft(value); if (err) setErr(null); }}
             onSubmit={() => void apply()}
-            placeholder="private | IP/CIDR[:icmp|tcp|udp[:port]]"
-            color={err ? c.statusDanger : draftCustom ? yellow : c.foreground}
+            placeholder="Empty = no LAN | private | IP/CIDR[:proto[:port]]"
+            color={err ? c.statusDanger : draft.trim() ? yellow : c.foreground}
             disabled={saving}
             mobile={isMobile}
           />
@@ -599,14 +610,24 @@ function LanScopeField({ theme, layout }: PluginNewWorkspaceItemProps) {
             saving={saving}
             mobile={isMobile}
             left={
-              <PillButton
-                c={c}
-                label="Private"
-                variant="secondary"
-                size={isMobile ? "sm" : "xs"}
-                disabled={saving}
-                onPress={() => { setDraft(""); void apply(""); }}
-              />
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                <PillButton
+                  c={c}
+                  label="Off"
+                  variant="secondary"
+                  size={isMobile ? "sm" : "xs"}
+                  disabled={saving}
+                  onPress={() => { setDraft(""); void apply(""); }}
+                />
+                <PillButton
+                  c={c}
+                  label="Private"
+                  variant="secondary"
+                  size={isMobile ? "sm" : "xs"}
+                  disabled={saving}
+                  onPress={() => { setDraft("private"); void apply("private"); }}
+                />
+              </View>
             }
             onCancel={editor.dismiss}
             onApply={() => void apply()}
@@ -648,14 +669,30 @@ function SandboxProfileBadge({ workspaceId }: PluginWorkspaceRowBadgeItemProps) 
   const directory = useWorkspace(workspaceId, (workspace) => workspace.directory);
   const metaMode = useWorkspace(workspaceId, (workspace) => {
     const msb = workspace.metadata?.["paseo-msb"];
-    return msb && typeof msb === "object" && !Array.isArray(msb) ? (msb as { mode?: unknown }).mode : null;
+    return msb && typeof msb === "object" && !Array.isArray(msb) && typeof (msb as { mode?: unknown }).mode === "string"
+      ? (msb as { mode: string }).mode
+      : null;
+  });
+  const hasLan = useWorkspace(workspaceId, (workspace) => {
+    const msb = workspace.metadata?.["paseo-msb"];
+    if (!msb || typeof msb !== "object" || Array.isArray(msb)) return false;
+    const lan = (msb as { lanAllow?: unknown }).lanAllow;
+    return Array.isArray(lan) && lan.length > 0;
   });
   if (!directory) return null;
   if (metaMode === "bot" || isBotPath(directory)) return <WorkspaceRowBadge icon="Bot" label="BOT" tone="info" accessibilityLabel="Bot microVM" />;
-  if (metaMode === "worker-lan") return <WorkspaceRowBadge icon="Network" label="LAN" tone="warning" accessibilityLabel="Worker microVM with LAN access" />;
+  if (metaMode === "full") {
+    return hasLan
+      ? <WorkspaceRowBadge icon="ShieldAlert" label="FULL · LAN" tone="warning" accessibilityLabel="Full Access microVM with LAN access" />
+      : <WorkspaceRowBadge icon="ShieldAlert" label="FULL" tone="warning" accessibilityLabel="Full Access microVM" />;
+  }
+  if (metaMode === "worker" && hasLan) {
+    return <WorkspaceRowBadge icon="Network" label="LAN" tone="warning" accessibilityLabel="Worker microVM with LAN access" />;
+  }
   if (metaMode === "worker") return <WorkspaceRowBadge icon="Shield" label="WORKER" tone="muted" accessibilityLabel="Worker microVM" />;
   if (directory.startsWith(WORK_PREFIX)) {
-    const slug = directory.slice(WORK_PREFIX.length).split("/")[2] ?? "";
+    const slug = workSlug(directory);
+    if (slug.startsWith("wfull")) return <WorkspaceRowBadge icon="ShieldAlert" label="FULL" tone="warning" accessibilityLabel="Full Access microVM" />;
     return slug.startsWith("wlan")
       ? <WorkspaceRowBadge icon="Network" label="LAN" tone="warning" accessibilityLabel="Worker microVM with LAN access" />
       : <WorkspaceRowBadge icon="Shield" label="WORKER" tone="muted" accessibilityLabel="Worker microVM" />;
@@ -669,14 +706,14 @@ function LanApprovalFooter({ agentId, host, theme }: PluginChatFooterItemProps) 
   const queryClient = useQueryClient();
   const listRequests = useRpc(listLanRequestsRpc);
   const resolveRequest = useRpc(resolveLanRequestRpc);
-  const isBotAgent = Boolean(useAgent(agentId, (a) => isBotPath(a?.cwd)));
+  const canRequestLan = Boolean(useAgent(agentId, (a) => isBotPath(a?.cwd) || isFullPath(a?.cwd)));
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
 
   const query = useQuery({
     queryKey: ["devbox-lan-requests", host.id, agentId],
     queryFn: () => listRequests({ agentId }),
-    enabled: LAN_ENABLED && isBotAgent,
+    enabled: LAN_ENABLED && canRequestLan,
     refetchInterval: 2_000,
   });
 
@@ -791,7 +828,7 @@ function PreviewPanel({ workspaceId, host, theme, navigation }: PluginWorkspaceP
   if (isBot) {
     return (
       <View style={{ flex: 1, backgroundColor: c.surface0, padding: 16 }}>
-        <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>HTTP previews are available on Worker workspaces.</Text>
+        <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>HTTP previews are available on Worker and Full Access workspaces.</Text>
       </View>
     );
   }

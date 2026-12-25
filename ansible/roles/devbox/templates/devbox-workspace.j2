@@ -104,7 +104,7 @@ trap rollback EXIT
 
 usage() {
   cat >&2 <<'USAGE'
-usage: devbox-workspace create [--mode <worker|worker-lan|bot>] [--lan-allow <rule>]... (--scratch | [--bot-name <slug>] --forge <name|public|none> (--repo <owner/name> | --url <https-url>) [--branch <name>] [--sha <commit>]) --instance <slug>
+usage: devbox-workspace create [--mode <worker|full|bot>] [--lan-allow <rule>]... (--scratch | [--bot-name <slug>] --forge <name|public|none> (--repo <owner/name> | --url <https-url>) [--branch <name>] [--sha <commit>]) --instance <slug>
        devbox-workspace archive|destroy|suspend|resume <instance>
        devbox-workspace import --forge <name> --repo <owner/name> | cleanup-import <slug>
        devbox-workspace ls [--json] | prune [--apply] | doctor | exec <instance> -- <cmd...>
@@ -181,7 +181,7 @@ for raw in sys.argv[1:]:
         out.append(r)
 
 if not out:
-    sys.stderr.write("--mode worker-lan requires at least one --lan-allow rule\n")
+    sys.stderr.write("at least one --lan-allow rule is required\n")
     sys.exit(2)
 if len(out) > 16:
     sys.stderr.write("too many --lan-allow rules (max 16)\n")
@@ -354,7 +354,7 @@ cmd_create() {
       *) die "unknown or disallowed create option: $1" 2 ;;
     esac
   done
-  [[ "$mode" =~ ^(worker|worker-lan|bot)$ ]] || die "mode must be 'worker', 'worker-lan', or 'bot' (got '$mode')" 2
+  [[ "$mode" =~ ^(worker|full|bot)$ ]] || die "mode must be 'worker', 'full', or 'bot' (got '$mode')" 2
   [ -n "$instance" ] || usage
   [ -z "$bot_name_arg" ] || [ "$scratch" = 0 ] || die "--bot-name and --scratch are mutually exclusive" 2
   instance_ok "$instance" || die "instance must match [a-z0-9][a-z0-9-]*" 2
@@ -362,18 +362,16 @@ cmd_create() {
   [ -r "$MSB_NETWORK_CONFIG" ] || die "missing msb network config $MSB_NETWORK_CONFIG" 3
 
   local lan_allow_json="[]"
-  if [ "$mode" = "worker-lan" ]; then
-    [ "$LAN_ENABLED" = "1" ] || die "worker-lan mode is disabled by host policy" 2
-    [ -n "${lan_allow[0]:-}" ] || die "--mode worker-lan requires at least one --lan-allow rule" 2
+  if [ -n "${lan_allow[0]:-}" ]; then
+    [ "$mode" != "bot" ] || die "--lan-allow is not valid with --mode bot" 2
+    [ "$LAN_ENABLED" = "1" ] || die "LAN access is disabled by host policy" 2
     lan_allow_json="$(normalize_and_validate_lan_rules "${lan_allow[@]}")" || exit 2
     mapfile -t lan_allow < <(printf '%s\n' "$lan_allow_json" | jq -r '.[]')
-  elif [ -n "${lan_allow[0]:-}" ]; then
-    die "--lan-allow is only valid with --mode worker-lan" 2
   fi
 
   local owner="" name=""
   if [ "$mode" = "bot" ]; then
-    [ "$scratch" = 0 ] || die "--scratch is only valid with worker or worker-lan" 2
+    [ "$scratch" = 0 ] || die "--scratch is only valid with worker or full" 2
     forge="none"
     if [ -n "$bot_name_arg" ]; then
       [ "$PASEO_BOTS_ENABLED" = "1" ] || die "--bot-name is disabled by host policy" 2
@@ -544,11 +542,21 @@ CONF
     docker_args=(--mount-owned "/var/lib/docker:kind=disk,size=${DOCKER_GB}G")
   fi
 
-  if [ "$mode" = "worker-lan" ]; then
+  if [ "$mode" = "full" ]; then
+    rules="$rules,allow@host:tcp:$PASEO_PORT"
+    [ "$PI_BRIDGE_PORT" -gt 0 ] && rules="$rules,allow@host:tcp:$PI_BRIDGE_PORT"
+  fi
+
+  if [ -n "${lan_allow[0]:-}" ]; then
     local r suffix
-    # Block Worker (LAN) from reaching Paseo, bots relay, or Pi tool bridge on any host IP/gateway (keeps host SSH usable).
-    rules="deny@host:tcp:$PASEO_PORT,deny@host:tcp:$BOTS_RELAY_PORT,$rules"
-    [ "$PI_BRIDGE_PORT" -gt 0 ] && rules="deny@host:tcp:$PI_BRIDGE_PORT,$rules"
+    if [ "$mode" = "worker" ]; then
+      # Block Worker (LAN) from reaching Paseo, bots relay, or Pi tool bridge on gateway or host LAN IPs.
+      rules="deny@host:tcp:$PASEO_PORT,deny@private:tcp:$PASEO_PORT,deny@host:tcp:$BOTS_RELAY_PORT,deny@private:tcp:$BOTS_RELAY_PORT,$rules"
+      [ "$PI_BRIDGE_PORT" -gt 0 ] && rules="deny@host:tcp:$PI_BRIDGE_PORT,deny@private:tcp:$PI_BRIDGE_PORT,$rules"
+    else
+      # Full Access keeps Paseo + Pi bridge, but must still never reach the paseo-bots relay.
+      rules="deny@host:tcp:$BOTS_RELAY_PORT,deny@private:tcp:$BOTS_RELAY_PORT,$rules"
+    fi
     for r in "${lan_allow[@]}"; do
       if [[ "$r" == "private" || "$r" == private:* ]]; then
         # Expand "private" strictly to RFC1918 CIDRs (never 169.254/16 or 100.64/10).
@@ -563,7 +571,7 @@ CONF
   fi
   [ "$no_rebind" = 1 ] && dns_args+=(--no-dns-rebind-protection)
 
-  if { [ "$mode" = "worker" ] || [ "$mode" = "worker-lan" ]; } && [ "$scratch" = 0 ]; then
+  if { [ "$mode" = "worker" ] || [ "$mode" = "full" ]; } && [ "$scratch" = 0 ]; then
     safe_git -C "$clone" config core.hooksPath /nonexistent-hooks
     safe_git -C "$clone" config user.name {{ devbox_git_user_name | quote }}
     safe_git -C "$clone" config user.email {{ devbox_git_user_email | quote }}
@@ -590,7 +598,7 @@ CONF
 
   # Background dockerd warmup keeps create well under Paseo's 30 s hook timeout.
   local post_cmd='rmdir /workspace 2>/dev/null || true; ln -sfn "$1" /workspace'
-  if [ "$mode" = "worker" ] || [ "$mode" = "worker-lan" ]; then
+  if [ "$mode" = "worker" ] || [ "$mode" = "full" ]; then
     post_cmd="$post_cmd; nohup /usr/local/bin/devbox-warmup >/var/log/devbox-warmup.log 2>&1 </dev/null &"
   fi
   "$MSB" exec "$instance" -- sh -c "$post_cmd" _ "$guest_root" </dev/null >&2 || say "warning: post-boot setup failed in $instance"
@@ -906,7 +914,7 @@ cmd_resume() {
   [ "$(printf '%s\n' "$list_out" | awk -v n="$instance" '$1 == n { print $3 }')" = "running" ] \
     || die "microVM $instance is not running" 3
   local rmode rroot; rmode="$(meta_get '.mode // "worker"' "$dir")"; rroot="$(meta_get '.projectRoot // ""' "$dir")"
-  if [ "$rmode" = "worker" ] || [ "$rmode" = "worker-lan" ]; then
+  if [ "$rmode" = "worker" ] || [ "$rmode" = "full" ]; then
     run_msb_with_forge "$forge" "$MSB" exec "$instance" -- sh -c 'nohup /usr/local/bin/devbox-warmup >/var/log/devbox-warmup.log 2>&1 </dev/null &' </dev/null >&2 8>&- || true
   fi
   sync_agy_auth "$instance" "$rroot" 8>&-

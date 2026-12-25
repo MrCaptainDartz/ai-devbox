@@ -61,7 +61,7 @@ const STATE_FILE = resolve(RUNTIME_CONFIG.stateFile);
 const FORGES_FILE = resolve(RUNTIME_CONFIG.forgesFile);
 const LAN_APPROVAL_TIMEOUT_MS = 30 * 60 * 1000;
 
-type SandboxMode = "worker" | "worker-lan" | "bot";
+type SandboxMode = "worker" | "full" | "bot";
 interface DeclaredForge { name: string; host: string; port: number; }
 interface SandboxRecord {
   instance: string;
@@ -210,10 +210,10 @@ function sanitizeSlug(raw: string | undefined, fallback: string): string {
   return !cleaned || cleaned === "." || cleaned === ".." ? fallback : cleaned;
 }
 
-const makeInstanceSlug = (mode: SandboxMode): string =>
-  `${mode === "worker-lan" ? "wlan" : "w"}${Math.floor(Date.now() / 1000).toString(36)}${randomBytes(3).toString("hex")}`.slice(0, 24);
+const makeInstanceSlug = (mode: SandboxMode, hasLan = false): string =>
+  `${mode === "full" ? "wfull" : hasLan ? "wlan" : "w"}${Math.floor(Date.now() / 1000).toString(36)}${randomBytes(3).toString("hex")}`.slice(0, 24);
 
-const isWorkerMode = (mode: SandboxMode | undefined): boolean => mode === "worker" || mode === "worker-lan";
+const isProjectSandboxMode = (mode: SandboxMode | undefined): boolean => mode === "worker" || mode === "full";
 
 function isTcpReachable(port: number, timeoutMs = 400): Promise<boolean> {
   return new Promise((done) => {
@@ -236,7 +236,7 @@ async function refreshSandboxState(): Promise<StateMap> {
       if (!item.projectRoot) continue;
       const resolvedMode: SandboxMode =
         item.mode === "bot" || item.projectRoot.includes("/_bot/") ? "bot"
-          : item.mode === "worker-lan" || item.instance.startsWith("wlan") ? "worker-lan"
+          : item.mode === "full" || item.instance.startsWith("wfull") ? "full"
             : "worker";
       next[item.projectRoot] = {
         instance: item.instance,
@@ -276,10 +276,12 @@ async function resolveSandbox(cwd: string | null | undefined): Promise<SandboxRe
   return null;
 }
 
-function parseValidatedLanAllow(rawRules: unknown): string[] {
-  if (!LAN_ENABLED) throw new Error("[paseo-msb] LAN workspaces are disabled by host policy.");
-  if (!Array.isArray(rawRules) || !rawRules.every((r) => typeof r === "string") || rawRules.length === 0) {
-    throw new Error("[paseo-msb] Worker (LAN) requires explicit 'paseo-msb.lanAllow' rules.");
+function parseOptionalLanAllow(rawRules: unknown): string[] {
+  if (rawRules === undefined || rawRules === null) return [];
+  if (Array.isArray(rawRules) && rawRules.length === 0) return [];
+  if (!LAN_ENABLED) throw new Error("[paseo-msb] LAN access is disabled by host policy.");
+  if (!Array.isArray(rawRules) || !rawRules.every((r) => typeof r === "string")) {
+    throw new Error("[paseo-msb] 'paseo-msb.lanAllow' must be an array of rule strings.");
   }
   const lanAllow = normalizeLanRules(rawRules as string[]);
   const lanErr = validateLanRules(lanAllow);
@@ -312,7 +314,7 @@ const guestCwdFor = (record: SandboxRecord, cwd: string): string => {
 };
 
 const buildWrap = (kind: "agent" | "terminal" | "command", record: SandboxRecord, cwd: string, disableAskQuestions = false): PluginLaunchWrap => {
-  const wrapMode = record.mode === "bot" ? "bot" : "worker";
+  const wrapMode = record.mode;
   return [WRAP_BIN, kind, disableAskQuestions ? `${wrapMode}+noask` : wrapMode, record.instance, String(record.port), guestCwdFor(record, cwd), record.sessionsDir || "-"];
 };
 
@@ -391,7 +393,7 @@ async function startPreview(
   }
   const sandbox = await resolveSandbox(await findWorkspaceDir(paseo, workspaceId));
   if (!sandbox) throw new Error("Workspace is not backed by an active microVM sandbox.");
-  if (!isWorkerMode(sandbox.mode)) throw new Error("HTTP previews are only supported on Worker workspaces.");
+  if (!isProjectSandboxMode(sandbox.mode)) throw new Error("HTTP previews are only supported on Worker and Full Access workspaces.");
 
   const live = await ensureSandboxRunning(sandbox);
   const hostPort = await pickFreePreviewPort();
@@ -663,8 +665,7 @@ async function createWorkerWorkspace(
   paseo: { workspaces: { create: (opts: Parameters<PluginServerContext["paseo"]["workspaces"]["create"]>[0]) => ReturnType<PluginServerContext["paseo"]["workspaces"]["create"]> } },
   sourcePath: string,
   input: { branch?: string; baseBranch?: string; title?: string },
-  mode: "worker" | "worker-lan",
-  extraMeta: Record<string, unknown> = {},
+  lanAllow: string[] = [],
 ) {
   const ws = await paseo.workspaces.create({
     source: {
@@ -674,7 +675,7 @@ async function createWorkerWorkspace(
       ...(input.baseBranch ? { baseBranch: input.baseBranch } : {}),
     },
     ...(input.title ? { title: input.title } : {}),
-    metadata: { "paseo-msb.profile": mode, ...extraMeta },
+    metadata: { "paseo-msb.profile": "worker", ...(lanAllow.length ? { "paseo-msb.lanAllow": lanAllow } : {}) },
   });
   const meta = (ws.metadata?.["paseo-msb"] as { instance?: string; branch?: string; repo?: string; lanAllow?: string[] } | undefined) ?? {};
   return {
@@ -682,11 +683,11 @@ async function createWorkerWorkspace(
     projectId: ws.projectId,
     directory: ws.directory,
     title: ws.name,
-    mode,
+    mode: "worker" as const,
     instance: meta.instance ?? null,
     branch: meta.branch ?? input.branch ?? null,
     repo: meta.repo ?? null,
-    ...(meta.lanAllow ? { lanAllow: meta.lanAllow } : {}),
+    ...(meta.lanAllow?.length ? { lanAllow: meta.lanAllow } : {}),
   };
 }
 
@@ -730,51 +731,41 @@ const syncProjectsTool = defineAgentTool({
 const createWorkspaceTool = defineAgentTool({
   name: "devbox_create_workspace",
   title: "Create Devbox MicroVM Workspace",
-  description:
-    "Create an isolated Worker microVM workspace without LAN access (standalone git clone + Docker, no Paseo control) for an imported project ('forge/owner/name'). For tasks requiring RFC1918 LAN access, use devbox_create_lan_workspace instead.",
+  description: LAN_ENABLED
+    ? "Create an isolated Worker microVM workspace (standalone git clone + Docker, no Paseo control) for an imported project ('forge/owner/name'). Omit lanAllow for standard no-LAN workspaces (auto-approved). Pass lanAllow + reason whenever a task needs RFC1918 LAN egress (do not ask in chat first; the UI prompts the operator to confirm or adjust the rules)."
+    : "Create an isolated Worker microVM workspace without LAN access (standalone git clone + Docker, no Paseo control) for an imported project ('forge/owner/name').",
   input: z.object({
     project: z.string().regex(PROJECT_ID_RE).describe("Imported project id matching /projects/<forge>/<owner>/<name> (e.g. 'forgejo/Owner/repo')."),
     branch: z.string().trim().min(1).max(120).optional().describe("New Git branch name for this workspace."),
     baseBranch: z.string().trim().min(1).max(120).optional().describe("Base branch, tag, or commit ref from the mirrored repo."),
     title: z.string().trim().min(1).max(120).optional().describe("Optional workspace title in Paseo."),
-  }),
-  async execute(input, { paseo }) {
-    try {
-      const resolved = await resolveImportedProject(input.project);
-      if ("error" in resolved) return { isError: true, text: resolved.error };
-      const result = await createWorkerWorkspace(paseo, resolved.sourcePath, input, "worker");
-      return {
-        text: `Created isolated worker microVM workspace ${result.workspaceId} (branch=${result.branch ?? "auto"}, directory=${result.directory ?? "?"}). Launch an agent inside it with create_agent({ workspaceId: "${result.workspaceId}", provider: "${DEFAULT_WORKER_PROVIDER}", initialPrompt: "..." }).`,
-        structuredContent: result,
-      };
-    } catch (err) {
-      return { isError: true, text: `devbox_create_workspace failed: ${errMsg(err)}` };
-    }
-  },
-});
-
-const createLanWorkspaceTool = defineAgentTool({
-  name: "devbox_create_lan_workspace",
-  title: "Create LAN MicroVM Workspace",
-  description:
-    "Create an isolated Worker microVM workspace with controlled RFC1918 LAN egress. Call this directly whenever a task needs LAN access (do not ask in chat first; the UI prompts the operator to confirm or adjust the rules). Supports 'private' or RFC1918 IP/CIDR with optional ':icmp' / ':icmpv4' / ':tcp' / ':udp' or ':(tcp|udp):<port[-port]>'.",
-  input: z.object({
-    project: z.string().regex(PROJECT_ID_RE).describe("Imported project id matching /projects/<forge>/<owner>/<name>."),
     lanAllow: z
-      .array(z.string().trim().min(1)).min(1).max(16)
-      .describe("Narrowest RFC1918 allow rules needed: 'private' or IP/CIDR, optionally with ':icmp' / ':icmpv4' / ':tcp' / ':udp' or ':(tcp|udp):<port[-port]>' (e.g. ['10.1.1.2:icmp', '10.1.1.0/24:tcp:22'])."),
-    reason: z.string().trim().min(3).max(400).describe("Short explanation of why LAN access is needed (displayed to the operator)."),
-    branch: z.string().trim().min(1).max(120).optional().describe("New Git branch name for this workspace."),
-    baseBranch: z.string().trim().min(1).max(120).optional().describe("Base branch, tag, or commit ref from the mirrored repo."),
-    title: z.string().trim().min(1).max(120).optional().describe("Optional workspace title in Paseo."),
+      .array(z.string().trim().min(1)).max(16).optional()
+      .describe("Optional RFC1918 LAN allow rules (omit or [] for no LAN): 'private' or IP/CIDR, optionally with ':icmp' / ':icmpv4' / ':tcp' / ':udp' or ':(tcp|udp):<port[-port]>'. Triggers operator approval when non-empty."),
+    reason: z.string().trim().min(3).max(400).optional().describe("Short explanation of why LAN access is needed (required when lanAllow is non-empty; displayed to the operator)."),
   }),
   async execute(input, { agent, paseo, notifications, signal }) {
-    if (!LAN_ENABLED) return { isError: true, text: "LAN workspaces are disabled by host policy (devbox_workspace_lan_enabled: false)." };
     const resolved = await resolveImportedProject(input.project);
     if ("error" in resolved) return { isError: true, text: resolved.error };
-    const proposedRules = normalizeLanRules(input.lanAllow);
+
+    const proposedRules = input.lanAllow ? normalizeLanRules(input.lanAllow) : [];
+    if (proposedRules.length === 0) {
+      try {
+        const result = await createWorkerWorkspace(paseo, resolved.sourcePath, input);
+        return {
+          text: `Created isolated worker microVM workspace ${result.workspaceId} (branch=${result.branch ?? "auto"}, directory=${result.directory ?? "?"}). Launch an agent inside it with create_agent({ workspaceId: "${result.workspaceId}", title: "...", provider: "${DEFAULT_WORKER_PROVIDER}", initialPrompt: "..." }).`,
+          structuredContent: result,
+        };
+      } catch (err) {
+        return { isError: true, text: `devbox_create_workspace failed: ${errMsg(err)}` };
+      }
+    }
+
+    if (!LAN_ENABLED) return { isError: true, text: "LAN access is disabled by host policy (devbox_workspace_lan_enabled: false)." };
     const ruleErr = validateLanRules(proposedRules);
     if (ruleErr) return { isError: true, text: `Invalid lanAllow: ${ruleErr}` };
+    const reason = input.reason?.trim() ?? "";
+    if (reason.length < 3) return { isError: true, text: "A short 'reason' (min 3 characters) is required when requesting lanAllow rules." };
 
     const reqId = `lan-${randomBytes(6).toString("hex")}`;
     const decision = await new Promise<{ approved: boolean; lanAllow?: string[]; reason?: string }>((resolveDecision) => {
@@ -792,7 +783,7 @@ const createLanWorkspaceTool = defineAgentTool({
 
       pendingLanRequests.set(reqId, {
         id: reqId, agentId: agent.id, project: input.project, branch: input.branch,
-        baseBranch: input.baseBranch, title: input.title, reason: input.reason,
+        baseBranch: input.baseBranch, title: input.title, reason,
         proposedLanAllow: proposedRules, createdAt: new Date().toISOString(), resolve: finish,
       });
 
@@ -800,28 +791,26 @@ const createLanWorkspaceTool = defineAgentTool({
       signal.addEventListener("abort", onAbort, { once: true });
       void notifications.send({
         title: "LAN workspace approval needed",
-        body: `${input.project}: ${input.reason}`,
+        body: `${input.project}: ${reason}`,
         key: reqId,
         open: { type: "agent", agentId: agent.id },
       }).catch(() => {});
     });
 
     if (!decision.approved || !decision.lanAllow?.length) {
-      const reason = decision.reason ?? "denied by operator";
-      return { isError: true, text: `LAN workspace request rejected: ${reason}.`, structuredContent: { approved: false, reason } };
+      const denyReason = decision.reason ?? "denied by operator";
+      return { isError: true, text: `LAN workspace request rejected: ${denyReason}.`, structuredContent: { approved: false, reason: denyReason } };
     }
 
     try {
-      const result = await createWorkerWorkspace(paseo, resolved.sourcePath, input, "worker-lan", {
-        "paseo-msb.lanAllow": decision.lanAllow,
-      });
+      const result = await createWorkerWorkspace(paseo, resolved.sourcePath, input, decision.lanAllow);
       const effectiveLan = result.lanAllow ?? decision.lanAllow;
       return {
-        text: `Approved and created worker-lan microVM workspace ${result.workspaceId} (branch=${result.branch ?? "auto"}, lanAllow=${effectiveLan.join(", ")}, directory=${result.directory ?? "?"}). Launch an agent inside it with create_agent({ workspaceId: "${result.workspaceId}", provider: "${DEFAULT_WORKER_PROVIDER}", initialPrompt: "..." }).`,
+        text: `Approved and created worker microVM workspace ${result.workspaceId} (branch=${result.branch ?? "auto"}, lanAllow=${effectiveLan.join(", ")}, directory=${result.directory ?? "?"}). Launch an agent inside it with create_agent({ workspaceId: "${result.workspaceId}", title: "...", provider: "${DEFAULT_WORKER_PROVIDER}", initialPrompt: "..." }).`,
         structuredContent: { ...result, lanAllow: effectiveLan },
       };
     } catch (err) {
-      return { isError: true, text: `devbox_create_lan_workspace failed: ${errMsg(err)}` };
+      return { isError: true, text: `devbox_create_workspace failed: ${errMsg(err)}` };
     }
   },
 });
@@ -869,15 +858,15 @@ export default function contribute(server: PluginServerContext) {
 
       if (request.source.kind === "managed_directory") {
         const rawProfile = request.metadata?.["paseo-msb.profile"];
-        if (rawProfile !== undefined && rawProfile !== null && rawProfile !== "worker" && rawProfile !== "worker-lan") {
-          throw new Error("[paseo-msb] Refused non-Worker profile for a projectless workspace.");
+        if (rawProfile !== undefined && rawProfile !== null && rawProfile !== "worker" && rawProfile !== "full") {
+          throw new Error("[paseo-msb] Refused unsupported profile for a projectless workspace.");
         }
-        const mode: "worker" | "worker-lan" = rawProfile === "worker-lan" ? "worker-lan" : "worker";
-        const lanAllow = mode === "worker-lan" ? parseValidatedLanAllow(request.metadata?.["paseo-msb.lanAllow"]) : [];
-        const instance = makeInstanceSlug(mode);
+        const mode: "worker" | "full" = rawProfile === "full" ? "full" : "worker";
+        const lanAllow = parseOptionalLanAllow(request.metadata?.["paseo-msb.lanAllow"]);
+        const instance = makeInstanceSlug(mode, lanAllow.length > 0);
         const created = JSON.parse(
           await runHelper(
-            ["create", "--mode", mode, "--scratch", "--instance", instance, ...(mode === "worker-lan" ? lanAllow.flatMap((r) => ["--lan-allow", r]) : [])],
+            ["create", "--mode", mode, "--scratch", "--instance", instance, ...lanAllow.flatMap((r) => ["--lan-allow", r])],
             28_000,
           ),
         ) as { instance: string; mode?: SandboxMode; lanAllow?: string[]; projectRoot: string; sessionsDir?: string; connection: { port: number } };
@@ -941,25 +930,25 @@ export default function contribute(server: PluginServerContext) {
       const rawProfile = request.metadata?.["paseo-msb.profile"];
       const effectiveMode: SandboxMode =
         botsPluginDir ? "bot"
-          : rawProfile === "bot" || rawProfile === "worker" || rawProfile === "worker-lan" ? rawProfile
+          : rawProfile === "bot" || rawProfile === "worker" || rawProfile === "full" ? rawProfile
             : nativeBotDir || parentSandbox?.mode === "bot" ? "bot"
-              : isInside(sourcePath, PROJECTS_ROOT) || isWorkerMode(parentSandbox?.mode) ? "worker"
+              : isInside(sourcePath, PROJECTS_ROOT) || isProjectSandboxMode(parentSandbox?.mode) ? "worker"
                 : (() => {
                     const allowed = [PROJECTS_ROOT, ...(BOT_ROOT ? [BOT_ROOT] : []), ...(BOTS_PLUGIN_ROOT ? [BOTS_PLUGIN_ROOT] : [])].join(" or ");
                     throw new Error(`[paseo-msb] Refused workspace creation for '${sourcePath}': must be under ${allowed}.`);
                   })();
 
-      if (isWorkerMode(effectiveMode) && !isInside(sourcePath, PROJECTS_ROOT) && !isWorkerMode(parentSandbox?.mode)) {
-        throw new Error(`[paseo-msb] Refused Worker microVM for '${sourcePath}': must be under ${PROJECTS_ROOT}.`);
+      if (isProjectSandboxMode(effectiveMode) && !isInside(sourcePath, PROJECTS_ROOT) && !isProjectSandboxMode(parentSandbox?.mode)) {
+        throw new Error(`[paseo-msb] Refused ${effectiveMode === "full" ? "Full Access" : "Worker"} microVM for '${sourcePath}': must be under ${PROJECTS_ROOT}.`);
       }
       if (effectiveMode === "bot" && !botsPluginDir && !nativeBotDir && !isInside(sourcePath, PROJECTS_ROOT) && !parentSandbox) {
         throw new Error(`[paseo-msb] Refused Bot microVM for '${sourcePath}': must be under an enabled bot root or ${PROJECTS_ROOT}.`);
       }
 
-      const lanAllow = effectiveMode === "worker-lan" ? parseValidatedLanAllow(request.metadata?.["paseo-msb.lanAllow"]) : [];
+      const lanAllow = effectiveMode === "bot" ? [] : parseOptionalLanAllow(request.metadata?.["paseo-msb.lanAllow"]);
 
       if (!parentSandbox) projectId = await ensureProjectId(paseo, sourcePath, projectId);
-      const instance = makeInstanceSlug(effectiveMode);
+      const instance = makeInstanceSlug(effectiveMode, lanAllow.length > 0);
 
       let helperArgs: string[];
       let recordForge: string, recordRepo: string, recordBranch: string, recordUrl = "";
@@ -976,7 +965,7 @@ export default function contribute(server: PluginServerContext) {
         let parsedOrigin: { forge: string; repo?: string; url?: string; label: string };
         let sha = "";
 
-        if (isWorkerMode(parentSandbox?.mode) && parentSandbox) {
+        if (isProjectSandboxMode(parentSandbox?.mode) && parentSandbox) {
           if (parentSandbox.forge === "public") {
             if (!parentSandbox.url) throw new Error(`[paseo-msb] Missing recorded URL for public sandbox '${parentSandbox.instance}'.`);
             parsedOrigin = { forge: "public", url: parentSandbox.url, label: parentSandbox.repo };
@@ -986,8 +975,8 @@ export default function contribute(server: PluginServerContext) {
         } else {
           const realSource = realOrResolve(sourcePath), realProjectsRoot = realOrResolve(PROJECTS_ROOT);
           const relProject = realSource.startsWith(`${realProjectsRoot}/`) ? realSource.slice(realProjectsRoot.length + 1) : "";
-          if (!PROJECT_ID_RE.test(relProject)) throw new Error(`[paseo-msb] Worker source '${sourcePath}' must match ${PROJECTS_ROOT}/<forge>/<owner>/<name>.`);
-          if (!existsSync(resolve(realSource, ".git"))) throw new Error(`[paseo-msb] Worker profile requires a Git repository in ${realSource}.`);
+          if (!PROJECT_ID_RE.test(relProject)) throw new Error(`[paseo-msb] Project microVM source '${sourcePath}' must match ${PROJECTS_ROOT}/<forge>/<owner>/<name>.`);
+          if (!existsSync(resolve(realSource, ".git"))) throw new Error(`[paseo-msb] Project microVM profile requires a Git repository in ${realSource}.`);
           const [projectForgeDir, expectedOwner, expectedName] = relProject.split("/");
           const allowedForges = projectForgeDir === "public" ? [] : readForges().filter((f) => f.name === projectForgeDir);
           parsedOrigin = parseRepoOrigin(await safeHostGit(realSource, ["remote", "get-url", "origin"]), allowedForges);
@@ -1016,7 +1005,7 @@ export default function contribute(server: PluginServerContext) {
         recordBranch = sanitizeBranch(requestedBranch ?? request.title, `task-${instance}`);
         helperArgs = [
           "create", "--mode", effectiveMode, "--forge", parsedOrigin.forge, "--branch", recordBranch, "--instance", instance,
-          ...(effectiveMode === "worker-lan" ? lanAllow.flatMap((r) => ["--lan-allow", r]) : []),
+          ...lanAllow.flatMap((r) => ["--lan-allow", r]),
           ...(parsedOrigin.repo ? ["--repo", parsedOrigin.repo] : parsedOrigin.url ? ["--url", parsedOrigin.url] : []),
           ...(sha && /^[0-9a-f]{7,40}$/.test(sha) ? ["--sha", sha] : []),
         ];
@@ -1058,30 +1047,34 @@ export default function contribute(server: PluginServerContext) {
       const live = await ensureSandboxRunning(requireSandboxOrThrow(await resolveSandbox(request.cwd), request.cwd, "agent.open"));
       const isChildAgent = Boolean(request.labels["paseo.parent-server-id"] || request.labels["paseo.parent-agent-id"]);
       if (live.mode === "bot" && isChildAgent) {
-        throw new Error("[paseo-msb] Bots cannot spawn agents inside a Bot microVM (Bot workspaces are UI-only). Call devbox_create_workspace first, then create_agent with that workspaceId.");
+        throw new Error("[paseo-msb] Bots cannot spawn child agents inside a Bot microVM (manual UI-only). Call devbox_create_workspace first, then create_agent with that workspaceId.");
       }
       const disableAskQuestions = isChildAgent || request.metadata?.["paseo-msb.askQuestions"] === false;
       const wrap = buildWrap("agent", live, request.cwd, disableAskQuestions);
-      if (live.mode !== "bot") return { ...request, wrap };
+      if (live.mode === "worker") return { ...request, wrap };
       const altProviders: string[] = [
         ...(PI_ENABLED ? OTHER_MODELS.map((m) => `pi/devbox/${m}`) : []),
         ...(AGY_ENABLED && PI_ENABLED ? ["antigravity"] : []),
       ];
       const otherModelsHint = altProviders.length ? ` (other providers/models: ${altProviders.join(", ")})` : "";
+      const delegateHint = LAN_ENABLED
+        ? `create isolated Worker microVMs with devbox_create_workspace (omit lanAllow for no-LAN; pass narrowest RFC1918 lanAllow + reason directly without asking in text first when LAN is needed), then launch an agent in that new Worker workspace with create_agent({ workspaceId, title, provider: '${DEFAULT_WORKER_PROVIDER}', initialPrompt })${otherModelsHint}.`
+        : `create isolated Worker microVMs with devbox_create_workspace, then launch an agent in that new Worker workspace with create_agent({ workspaceId, title, provider: '${DEFAULT_WORKER_PROVIDER}', initialPrompt })${otherModelsHint}.`;
+      const prompt = live.mode === "bot"
+        ? [
+            "Isolated bot microVM: imported repositories are mounted read-only at /projects/<forge>/<owner>/<name>; keep persistent notes/AGENTS.md in /workspace.",
+            `Use devbox_sync_projects to refresh /projects mirrors and devbox_import_project to add repos into ${PROJECTS_ROOT}/<forge>/<owner>/<name>.`,
+            `To delegate work, ${delegateHint} Never pass your own workspaceId (or any Bot/Full Access workspaceId) to create_agent.`,
+          ].join(" ")
+        : [
+            "Full Access microVM for this workspace: you have full read/write + Git + Docker access here (other repos are not mounted under /projects).",
+            `Work directly in /workspace, spawn subagents in this same workspace by omitting workspaceId in create_agent({ title, provider: '${DEFAULT_WORKER_PROVIDER}', initialPrompt })${otherModelsHint} (great for parallel non-Git tasks on shared /workspace files), or for Git repos ${delegateHint}`,
+          ].join(" ");
       return {
         ...request,
         wrap,
-        tools: [...(request.tools ?? []), importProjectTool, syncProjectsTool, createWorkspaceTool, ...(LAN_ENABLED ? [createLanWorkspaceTool] : [])],
-        appendSystemPrompt: [
-          ...(request.appendSystemPrompt ?? []),
-          [
-            "Isolated bot microVM: imported repositories are mounted read-only at /projects/<forge>/<owner>/<name>; keep persistent notes/AGENTS.md in /workspace.",
-            `Use devbox_sync_projects to refresh /projects mirrors and devbox_import_project to add repos into ${PROJECTS_ROOT}/<forge>/<owner>/<name>.`,
-            LAN_ENABLED
-              ? `To delegate work, create a Worker microVM with devbox_create_workspace (no LAN) or devbox_create_lan_workspace (narrowest RFC1918 rules; call directly without asking in text first), then launch an agent in that new Worker workspace with create_agent({ workspaceId, provider: '${DEFAULT_WORKER_PROVIDER}', initialPrompt })${otherModelsHint}. Never pass your own Bot workspaceId to create_agent.`
-              : `To delegate work, create a Worker microVM with devbox_create_workspace, then launch an agent in that new Worker workspace with create_agent({ workspaceId, provider: '${DEFAULT_WORKER_PROVIDER}', initialPrompt })${otherModelsHint}. Never pass your own Bot workspaceId to create_agent.`,
-          ].join(" "),
-        ],
+        tools: [...(request.tools ?? []), importProjectTool, syncProjectsTool, createWorkspaceTool],
+        appendSystemPrompt: [...(request.appendSystemPrompt ?? []), prompt],
       };
     }),
 

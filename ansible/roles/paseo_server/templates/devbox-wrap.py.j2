@@ -72,40 +72,47 @@ def collect_host_temp_paths(args: list[str]) -> list[str]:
 PASEO_MCP_HOSTS = ("127.0.0.1", "::1", "localhost", "host.microsandbox.internal")
 
 
-def is_paseo_mcp_url(url: str) -> bool:
+def allowed_mcp_ports(sandbox_mode: str) -> tuple[int, ...]:
+    if sandbox_mode == "bot":
+        return HOST_MCP_PORTS
+    return (PASEO_PORT,) if sandbox_mode == "full" else ()
+
+
+def paseo_mcp_port(url: str) -> int | None:
     try:
         parsed = urllib.parse.urlsplit(url)
         port = parsed.port
     except ValueError:
-        return False
+        return None
     if parsed.hostname not in PASEO_MCP_HOSTS or port not in HOST_MCP_PORTS:
-        return False
+        return None
     if port == PASEO_PORT:
-        return parsed.path in ("/mcp", "/_internal/mcp") or parsed.path.startswith(("/mcp/", "/_internal/mcp/"))
-    return parsed.path == "/mcp" or parsed.path.startswith(("/mcp/", "/bots/", "/mcp-oauth/"))
+        return port if parsed.path in ("/mcp", "/_internal/mcp") or parsed.path.startswith(("/mcp/", "/_internal/mcp/")) else None
+    return port if parsed.path == "/mcp" or parsed.path.startswith(("/mcp/", "/bots/", "/mcp-oauth/")) else None
 
 
-def rewrite_paseo_mcp_url(url: str) -> str:
+def rewrite_paseo_mcp_url(url: str, ports: tuple[int, ...]) -> str:
     try:
         parsed = urllib.parse.urlsplit(url)
         port = parsed.port
     except ValueError:
         return url
-    if parsed.hostname in ("127.0.0.1", "::1", "localhost") and port in HOST_MCP_PORTS:
+    if parsed.hostname in ("127.0.0.1", "::1", "localhost") and port in ports:
         return urllib.parse.urlunsplit(parsed._replace(netloc=f"host.microsandbox.internal:{port}"))
     return url
 
 
-def filter_mcp_map(servers: dict) -> dict:
+def filter_mcp_map(servers: dict, sandbox_mode: str) -> dict:
+    allowed = allowed_mcp_ports(sandbox_mode)
     return {
         k: v for k, v in servers.items()
-        if not (isinstance(v, dict) and isinstance(v.get("url"), str) and is_paseo_mcp_url(v["url"]))
+        if not (isinstance(v, dict) and isinstance(v.get("url"), str) and (p := paseo_mcp_port(v["url"])) is not None and p not in allowed)
     }
 
 
-def strip_paseo_entries_from_js(text: str) -> str:
-    # Balanced scan handles repeated Object.entries({...}) calls and `})` inside values.
-    marker, decoder, out, pos = "Object.entries(", json.JSONDecoder(), [], 0
+def rewrite_js_json_objects(text: str, marker: str, transform, required_suffix: str = "") -> str:
+    # Balanced raw_decode scan handles repeated markers and nested braces inside values.
+    decoder, out, pos = json.JSONDecoder(), [], 0
     while True:
         idx = text.find(marker, pos)
         if idx == -1:
@@ -116,8 +123,8 @@ def strip_paseo_entries_from_js(text: str) -> str:
         if start < len(text) and text[start] == "{":
             try:
                 obj, end = decoder.raw_decode(text, start)
-                if isinstance(obj, dict) and end < len(text) and text[end] == ")":
-                    out.append(json.dumps(filter_mcp_map(obj)))
+                if isinstance(obj, dict) and (not required_suffix or text.startswith(required_suffix, end)):
+                    out.append(json.dumps(transform(obj)))
                     pos = end
                     continue
             except ValueError:
@@ -125,31 +132,14 @@ def strip_paseo_entries_from_js(text: str) -> str:
         pos = start
 
 
-def patch_paseo_tools_config_js(text: str, sandbox_mode: str) -> str:
-    marker, decoder, out, pos = "const paseoToolsConfig = ", json.JSONDecoder(), [], 0
-    while True:
-        idx = text.find(marker, pos)
-        if idx == -1:
-            out.append(text[pos:])
-            return "".join(out)
-        start = idx + len(marker)
-        out.append(text[pos:start])
-        if start < len(text) and text[start] == "{":
-            try:
-                obj, end = decoder.raw_decode(text, start)
-                if isinstance(obj, dict):
-                    if sandbox_mode != "bot":
-                        obj = {"baseUrl": "", "token": "", "namespace": {"name": "", "description": ""}, "tools": []}
-                    elif isinstance(obj.get("baseUrl"), str) and PI_BRIDGE_PORT > 0:
-                        parsed = urllib.parse.urlsplit(obj["baseUrl"])
-                        if parsed.hostname in ("127.0.0.1", "::1", "localhost") and parsed.port:
-                            obj = {**obj, "baseUrl": f"http://host.microsandbox.internal:{PI_BRIDGE_PORT}/b/{parsed.port}"}
-                    out.append(json.dumps(obj))
-                    pos = end
-                    continue
-            except ValueError:
-                pass
-        pos = start
+def patch_paseo_tools_config(obj: dict, sandbox_mode: str) -> dict:
+    if sandbox_mode == "worker":
+        return {"baseUrl": "", "token": "", "namespace": {"name": "", "description": ""}, "tools": []}
+    if isinstance(obj.get("baseUrl"), str) and PI_BRIDGE_PORT > 0:
+        parsed = urllib.parse.urlsplit(obj["baseUrl"])
+        if parsed.hostname in ("127.0.0.1", "::1", "localhost") and parsed.port:
+            return {**obj, "baseUrl": f"http://host.microsandbox.internal:{PI_BRIDGE_PORT}/b/{parsed.port}"}
+    return obj
 
 
 def has_unstripped_paseo_tools_config(text: str) -> bool:
@@ -170,54 +160,52 @@ def has_unstripped_paseo_tools_config(text: str) -> bool:
         pos = end
 
 
-def has_paseo_mcp_bytes(data: bytes) -> bool:
+def has_blocked_mcp_bytes(data: bytes, sandbox_mode: str) -> bool:
+    blocked_ports = tuple(p for p in HOST_MCP_PORTS if p not in allowed_mcp_ports(sandbox_mode))
     return any(
         f":{port}/mcp".encode("ascii") in data
         or f":{port}/_internal/mcp".encode("ascii") in data
         or f"host.microsandbox.internal:{port}".encode("ascii") in data
-        or (port == BOTS_RELAY_PORT and f":{port}/bots/".encode("ascii") in data)
-        for port in HOST_MCP_PORTS
-    ) or (PI_BRIDGE_PORT > 0 and f"host.microsandbox.internal:{PI_BRIDGE_PORT}".encode("ascii") in data)
+        or (port == BOTS_RELAY_PORT and (f":{port}/bots/".encode("ascii") in data or f":{port}/mcp-oauth/".encode("ascii") in data))
+        for port in blocked_ports
+    ) or (sandbox_mode == "worker" and PI_BRIDGE_PORT > 0 and f"host.microsandbox.internal:{PI_BRIDGE_PORT}".encode("ascii") in data)
 
 
 def patch_temp_file_bytes(path: str, data: bytes, sandbox_mode: str) -> bytes:
-    base = os.path.basename(path)
-    if sandbox_mode == "bot":
-        if base == "paseo-integration.mjs":
-            data = patch_paseo_tools_config_js(
-                data.decode("utf-8", errors="surrogateescape"), sandbox_mode
-            ).encode("utf-8", errors="surrogateescape")
-        for port in HOST_MCP_PORTS:
-            target = f"http://host.microsandbox.internal:{port}".encode("ascii")
-            for host in ("127.0.0.1", "[::1]", "localhost"):
-                data = data.replace(f"http://{host}:{port}".encode("ascii"), target)
-        return data
-
-    text, patched = data.decode("utf-8", errors="surrogateescape"), data
+    base, patched = os.path.basename(path), data
     if base == "paseo-integration.mjs":
-        patched_text = patch_paseo_tools_config_js(strip_paseo_entries_from_js(text), sandbox_mode)
-        patched = patched_text.encode("utf-8", errors="surrogateescape")
-    elif base == "mcp.json":
+        text = data.decode("utf-8", errors="surrogateescape")
+        if sandbox_mode != "bot":
+            text = rewrite_js_json_objects(text, "Object.entries(", lambda o: filter_mcp_map(o, sandbox_mode), ")")
+        text = rewrite_js_json_objects(text, "const paseoToolsConfig = ", lambda o: patch_paseo_tools_config(o, sandbox_mode))
+        patched = text.encode("utf-8", errors="surrogateescape")
+    elif base == "mcp.json" and sandbox_mode != "bot":
         try:
-            parsed = json.loads(text)
+            parsed = json.loads(data.decode("utf-8", errors="surrogateescape"))
             if isinstance(parsed, dict) and isinstance(parsed.get("mcpServers"), dict):
-                parsed["mcpServers"] = filter_mcp_map(parsed["mcpServers"])
+                parsed["mcpServers"] = filter_mcp_map(parsed["mcpServers"], sandbox_mode)
                 patched = (json.dumps(parsed, indent=2) + "\n").encode("utf-8")
         except ValueError:
             pass
 
-    # Fail closed if any Paseo MCP endpoint or unstripped Pi tool bridge baseUrl/token survived in worker mode.
-    if base in ("paseo-integration.mjs", "mcp.json") and (
-        has_paseo_mcp_bytes(patched)
+    for port in allowed_mcp_ports(sandbox_mode):
+        target = f"http://host.microsandbox.internal:{port}".encode("ascii")
+        for host in ("127.0.0.1", "[::1]", "localhost"):
+            patched = patched.replace(f"http://{host}:{port}".encode("ascii"), target)
+
+    # Fail closed if any disallowed host MCP endpoint or unstripped worker Pi tool config survived.
+    if sandbox_mode != "bot" and base in ("paseo-integration.mjs", "mcp.json") and (
+        has_blocked_mcp_bytes(patched, sandbox_mode)
         or (
-            base == "paseo-integration.mjs"
+            sandbox_mode == "worker"
+            and base == "paseo-integration.mjs"
             and (
                 has_unstripped_paseo_tools_config(patched.decode("utf-8", errors="surrogateescape"))
                 or bool(re.search(rb'"baseUrl"\s*:\s*"http://(?:127\.0\.0\.1|localhost|\[::1\]):\d+', patched))
             )
         )
     ):
-        die(f"refused to mirror unstripped Paseo MCP config ({path}) into worker sandbox", 1)
+        die(f"refused to mirror unstripped Paseo MCP config ({path}) into {sandbox_mode} sandbox", 1)
     return patched
 
 
@@ -283,9 +271,9 @@ class _AcpBridgeError(Exception):
     pass
 
 
-def _assert_no_worker_paseo_mcp_bytes(raw: bytes) -> None:
-    if has_paseo_mcp_bytes(raw):
-        raise _AcpBridgeError("refused to forward unstripped Paseo MCP endpoint into worker ACP session")
+def _assert_no_blocked_mcp_bytes(raw: bytes, sandbox_mode: str) -> None:
+    if has_blocked_mcp_bytes(raw, sandbox_mode):
+        raise _AcpBridgeError(f"refused to forward disallowed host MCP endpoint into {sandbox_mode} ACP session")
 
 
 def patch_acp_jsonrpc_line(raw: bytes, sandbox_mode: str) -> bytes:
@@ -298,21 +286,22 @@ def patch_acp_jsonrpc_line(raw: bytes, sandbox_mode: str) -> bytes:
     params = msg.get("params") if isinstance(msg, dict) and msg.get("method") in ("session/new", "session/load") else None
     if not isinstance(params, dict) or not isinstance(params.get("mcpServers"), list):
         if sandbox_mode != "bot":
-            _assert_no_worker_paseo_mcp_bytes(raw)
+            _assert_no_blocked_mcp_bytes(raw, sandbox_mode)
         return raw
 
+    allowed = allowed_mcp_ports(sandbox_mode)
     patched_servers = []
     for srv in params["mcpServers"]:
-        if isinstance(srv, dict) and isinstance(srv.get("url"), str) and is_paseo_mcp_url(srv["url"]):
-            if sandbox_mode != "bot":
+        if isinstance(srv, dict) and isinstance(srv.get("url"), str) and (port := paseo_mcp_port(srv["url"])) is not None:
+            if port not in allowed:
                 continue
-            srv = {**srv, "url": rewrite_paseo_mcp_url(srv["url"])}
+            srv = {**srv, "url": rewrite_paseo_mcp_url(srv["url"], allowed)}
         patched_servers.append(srv)
 
     params["mcpServers"] = patched_servers
     out = (json.dumps(msg, separators=(",", ":")) + "\n").encode("utf-8")
     if sandbox_mode != "bot":
-        _assert_no_worker_paseo_mcp_bytes(out)
+        _assert_no_blocked_mcp_bytes(out, sandbox_mode)
     return out
 
 
@@ -430,13 +419,13 @@ def run_acp_ssh_bridge(ssh_argv: list[str], sandbox_mode: str, instance: str) ->
 
 def main() -> None:
     if len(sys.argv) < 8:
-        die("usage: devbox-wrap <agent|terminal|command> <worker|bot>[+noask] <instance> <port> <cwd> <sessions_dir> <cmd> [args...]", 2)
+        die("usage: devbox-wrap <agent|terminal|command> <worker|full|bot>[+noask] <instance> <port> <cwd> <sessions_dir> <cmd> [args...]", 2)
 
     mode, raw_sandbox_mode, instance, port, cwd, sessions_dir, cmd = sys.argv[1:8]
     args = sys.argv[8:]
     no_ask = raw_sandbox_mode.endswith("+noask")
     sandbox_mode = raw_sandbox_mode[:-6] if no_ask else raw_sandbox_mode
-    if mode not in ("agent", "terminal", "command") or sandbox_mode not in ("worker", "bot") or not port.isdigit():
+    if mode not in ("agent", "terminal", "command") or sandbox_mode not in ("worker", "full", "bot") or not port.isdigit():
         die(f"invalid arguments: mode={mode} sandbox_mode={raw_sandbox_mode} port={port}", 2)
 
     if mode == "agent":

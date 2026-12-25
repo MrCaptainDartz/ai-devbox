@@ -294,6 +294,13 @@ run_msb_with_forge() {
   fi
 }
 
+# Spawn msb VM daemons in devbox's user slice so paseo-server restarts never kill running microVMs.
+run_msb_vm() {
+  local forge="$1" instance="$2"; shift 2
+  run_msb_with_forge "$forge" systemd-run --user --scope --quiet \
+    --slice=app-devbox-vm.slice --description="Sandbox microVM $instance (microsandbox)" -- "$@"
+}
+
 json_connection() {
   local dir="$1"
   jq -n \
@@ -578,7 +585,7 @@ CONF
     --net-default-egress deny --net-rule "$rules" "${dns_args[@]}" "${secret_args[@]}"
     --cpus "$cpus" --memory "${mem_mb}M" --thp madvise --nested-virt false
   )
-  run_msb_with_forge "$forge" "${msb_cmd[@]}" >&2 || die "msb create failed" 3
+  run_msb_vm "$forge" "$instance" "${msb_cmd[@]}" >&2 || die "msb create failed" 3
   MADE_SANDBOX="$instance"
 
   # Background dockerd warmup keeps create well under Paseo's 30 s hook timeout.
@@ -886,9 +893,15 @@ cmd_resume() {
     meta_update "$dir" 'del(.archived, .archivedAt)'
   fi
 
-  local list_out
-  run_msb_with_forge "$forge" "$MSB" resume "$instance" >/dev/null 2>&1 8>&- \
-    || run_msb_with_forge "$forge" "$MSB" start "$instance" >&2 8>&- || true
+  local list_out ssh_action="start"
+  if [ "$cur_state" = "paused" ]; then
+    ssh_action="restart"
+    run_msb_vm "$forge" "$instance" "$MSB" resume "$instance" >/dev/null 2>&1 8>&- \
+      || run_msb_vm "$forge" "$instance" "$MSB" start "$instance" >&2 8>&- || true
+  elif [ "$cur_state" != "running" ]; then
+    ssh_action="restart"
+    run_msb_vm "$forge" "$instance" "$MSB" start "$instance" >&2 8>&- || true
+  fi
   list_out="$("$MSB" list 2>/dev/null 8>&- || true)"
   [ "$(printf '%s\n' "$list_out" | awk -v n="$instance" '$1 == n { print $3 }')" = "running" ] \
     || die "microVM $instance is not running" 3
@@ -897,7 +910,7 @@ cmd_resume() {
     run_msb_with_forge "$forge" "$MSB" exec "$instance" -- sh -c 'nohup /usr/local/bin/devbox-warmup >/var/log/devbox-warmup.log 2>&1 </dev/null &' </dev/null >&2 8>&- || true
   fi
   sync_agy_auth "$instance" "$rroot" 8>&-
-  systemctl --user start "devbox-workspace@$instance" >&2 8>&- || die "SSH endpoint failed to start for $instance" 3
+  systemctl --user "$ssh_action" "devbox-workspace@$instance" >&2 8>&- || die "SSH endpoint failed to start for $instance" 3
   wait_ssh_ready "$instance" "$(meta_get .port "$dir")" 8>&- || die "SSH endpoint did not become ready for $instance" 3
   touch "$dir/.devbox/last_active" 2>/dev/null || true
   ROLLBACK=0

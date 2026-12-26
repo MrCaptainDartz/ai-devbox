@@ -49,7 +49,6 @@ Proxmox VE VM (Ubuntu, cpu_type = host → /dev/kvm)
 ├── image/workspace/                OCI image `devbox/workspace:1` (Debian, Pi, Antigravity, Docker, dev/IaC/net tools)
 │   ├── Dockerfile
 │   ├── devbox-warmup.sh            Background dockerd startup inside workers
-│   ├── settings.json               Default Pi packages & model settings
 │   └── verify-tools.sh             Build-time & live audit toolchain verification
 └── ansible/
     ├── playbook.yml                Main provisioning playbook
@@ -57,6 +56,7 @@ Proxmox VE VM (Ubuntu, cpu_type = host → /dev/kvm)
     ├── group_vars/all.yml.example  All configurable variables (models, forges, quotas, ports)
     ├── inventory/inventory.yml.example
     ├── templates/pi-models.json.j2 Shared Pi model catalog (host + read-only mount in guests)
+    ├── templates/pi-settings.json.j2 Shared Pi settings & compaction thresholds (host + workspace image)
     └── roles/
         ├── base/hardening          system_timezone, essential_packages, security_hardening, firewall
         ├── users & egress          dev_user, sandbox_user, dev_egress (nftables for `paseo`)

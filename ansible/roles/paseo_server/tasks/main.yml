@@ -632,11 +632,14 @@
 
 - name: Deploy host-side Pi gateway settings for catalog discovery
   ansible.builtin.template:
-    src: host-pi-settings.json.j2
+    src: "{{ playbook_dir }}/templates/pi-settings.json.j2"
     dest: "{{ paseo_server_user_home }}/.pi/agent/settings.json"
     owner: "{{ paseo_server_user }}"
     group: "{{ paseo_server_user }}"
     mode: '0600'
+  vars:
+    pi_settings_packages: []
+    pi_settings_include_default_model: true
   when:
     - paseo_server_enabled | default(false)
     - "'pi' in (devbox_agents | default(['pi']))"

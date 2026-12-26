@@ -8,3 +8,7 @@ workspace_image_builder: /usr/local/sbin/image-build
 workspace_image_mode: auto
 workspace_image_refresh_enabled: true
 workspace_image_refresh_calendar: "*-*-* 04:00:00"
+workspace_image_pi_packages:
+  - "npm:@juicesharp/rpiv-todo"
+  - "npm:@ollama/pi-web-search"
+  - "npm:@aliou/pi-processes"

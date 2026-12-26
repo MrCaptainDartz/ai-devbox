@@ -35,6 +35,44 @@
         fail_msg: "inference_gateway_enabled with no alias table: declare inference_gateway_models, or set the flag to false (README)."
       when: inference_gateway_enabled | default(true)
 
+    - name: Pre-flight check Pi compaction and model context settings
+      vars:
+        global_vals:
+          - "{{ pi_compaction_reserve_tokens | default(62144) }}"
+          - "{{ pi_compaction_keep_recent_tokens | default(25000) }}"
+          - "{{ pi_compaction_large_reserve_tokens | default(648576) }}"
+          - "{{ pi_compaction_large_keep_recent_tokens | default(40000) }}"
+      ansible.builtin.assert:
+        that:
+          - item is not boolean
+          - (item is integer and item >= 0) or (item is string and item is match('^[0-9]+$'))
+        fail_msg: "pi_compaction_* values must be non-negative integers."
+      loop: "{{ global_vals }}"
+      tags: [always]
+
+    - name: Pre-flight check per-model context_window and compaction overrides
+      vars:
+        base_reserve: "{{ pi_compaction_reserve_tokens | default(62144) | int }}"
+        base_keep: "{{ pi_compaction_keep_recent_tokens | default(25000) | int }}"
+        large_reserve: "{{ pi_compaction_large_reserve_tokens | default(648576) | int }}"
+        large_keep: "{{ pi_compaction_large_keep_recent_tokens | default(40000) | int }}"
+        ctx_val: "{{ (item.context_window | default(1048576 if ('cloud' in (item.alias | default(''))) else 262144)) | int }}"
+        raw_reserve: "{{ (large_reserve | int) if (ctx_val | int) >= 800000 else (base_reserve | int) }}"
+        raw_keep: "{{ (large_keep | int) if (ctx_val | int) >= 800000 else (base_keep | int) }}"
+        auto_reserve: "{{ ((ctx_val | int) // 2) if ((raw_reserve | int) + (raw_keep | int)) >= (ctx_val | int) else (raw_reserve | int) }}"
+        eff_reserve: "{{ (item.compaction_reserve_tokens | default(auto_reserve)) | int }}"
+      ansible.builtin.assert:
+        that:
+          - (item.context_window is not defined) or (item.context_window is integer and item.context_window is not boolean and item.context_window > 0)
+          - (item.compaction_reserve_tokens is not defined) or (item.compaction_reserve_tokens is integer and item.compaction_reserve_tokens is not boolean and item.compaction_reserve_tokens >= 0 and item.compaction_reserve_tokens < (ctx_val | int))
+          - (item.compaction_keep_recent_tokens is not defined) or (item.compaction_keep_recent_tokens is integer and item.compaction_keep_recent_tokens is not boolean and item.compaction_keep_recent_tokens >= 0 and item.compaction_keep_recent_tokens < ((ctx_val | int) - (eff_reserve | int)))
+        fail_msg: "Invalid context_window or compaction_* on model '{{ item.alias | default('?') }}' (must be non-negative integers with reserve + keep < context_window)."
+      loop: "{{ inference_gateway_models | default([]) }}"
+      loop_control:
+        label: "{{ item.alias | default('?') }}"
+      no_log: true
+      tags: [always]
+
     # Port 22 and 53 are never allowed as loopback doors for the agent zone.
     - name: Pre-flight check that 22 and 53 are not declared as loopback doors
       ansible.builtin.assert:

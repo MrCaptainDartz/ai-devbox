@@ -1,9 +1,0 @@
-{
-  "defaultProvider": "devbox",
-  "defaultModel": {{ ((inference_gateway_models | default([{'alias': 'fast-cloud'}], true) | first).alias | default('fast-cloud')) | to_json }},
-  "defaultThinkingLevel": "max",
-  "enabledModels": ["devbox/*"],
-  "enableInstallTelemetry": false,
-  "quietStartup": "header",
-  "packages": []
-}

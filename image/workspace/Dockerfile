@@ -68,6 +68,7 @@ RUN set -eu; cd /tmp; \
 # Latest coding agents (selected via build-args INSTALL_PI / INSTALL_AGY).
 ARG INSTALL_PI=1
 ARG INSTALL_AGY=0
+# settings.json is templated by Ansible into /var/lib/devbox/images/workspace/src (reused by devbox-image-refresh).
 COPY settings.json /tmp/settings.json
 RUN set -eu; \
     : > /etc/devbox-agents; \

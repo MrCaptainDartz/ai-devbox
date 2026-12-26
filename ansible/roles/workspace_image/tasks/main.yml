@@ -22,7 +22,16 @@
     owner: root
     group: root
     mode: '0644'
-  register: workspace_image_recipe
+
+- name: Generate Pi settings.json for the workspace image from inference_gateway_models
+  ansible.builtin.template:
+    src: "{{ playbook_dir }}/templates/pi-settings.json.j2"
+    dest: "{{ workspace_image_state_dir }}/src/settings.json"
+    owner: root
+    group: root
+    mode: '0600'
+  vars:
+    pi_settings_packages: "{{ workspace_image_pi_packages }}"
 
 - name: Deploy the image build script
   ansible.builtin.copy:

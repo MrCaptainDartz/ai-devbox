@@ -87,7 +87,10 @@ inference_gateway_version: "1.113.5"
 inference_gateway_port: 4000
 inference_gateway_upstream_url: "http://127.0.0.1:11434"
 inference_gateway_models:
-  # Optional per-model fields: name, context_window, max_tokens, reasoning, input, thinking_map, rpm, tpm.
+  # Optional per-model fields: name, context_window, max_tokens, reasoning, input, thinking_map,
+  # compaction_reserve_tokens, compaction_keep_recent_tokens, rpm, tpm.
+  # Pi compaction defaults: 62144/25000 (clamped for small contexts) and 648576/40000 for context_window >= 800000;
+  # override globally via pi_compaction_[large_]{reserve,keep_recent}_tokens.
   - alias: fast-cloud
     model: "ollama_chat/deepseek-v4.1-flash:1214-cloud"
   - alias: deep-cloud

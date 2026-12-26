@@ -1,0 +1,41 @@
+{# Single source of truth for Pi's settings.json (host and microVM workspace image). #}
+{% set base_reserve = (pi_compaction_reserve_tokens | default(62144)) | int %}
+{% set base_keep = (pi_compaction_keep_recent_tokens | default(25000)) | int %}
+{% set large_reserve = (pi_compaction_large_reserve_tokens | default(648576)) | int %}
+{% set large_keep = (pi_compaction_large_keep_recent_tokens | default(40000)) | int %}
+{% set ns = namespace(overrides={}) %}
+{% for m in inference_gateway_models | default([]) %}
+{# Default contextWindow matches ansible/templates/pi-models.json.j2. #}
+{% set ctx = (m.context_window | default(1048576 if ('cloud' in m.alias) else 262144)) | int %}
+{% set auto_reserve = large_reserve if ctx >= 800000 else base_reserve %}
+{% set auto_keep = large_keep if ctx >= 800000 else base_keep %}
+{% if m.compaction_reserve_tokens is not defined and (auto_reserve + auto_keep) >= ctx %}
+{% set auto_reserve = ctx // 2 %}
+{% endif %}
+{% set reserve = (m.compaction_reserve_tokens | default(auto_reserve)) | int %}
+{% if m.compaction_keep_recent_tokens is not defined and (reserve + auto_keep) >= ctx %}
+{% set auto_keep = ((ctx - reserve) // 2) if ctx > reserve else 0 %}
+{% endif %}
+{% set keep = (m.compaction_keep_recent_tokens | default(auto_keep)) | int %}
+{% if reserve != base_reserve or keep != base_keep %}
+{% set _ = ns.overrides.update({'devbox/' ~ m.alias: {'reserveTokens': reserve, 'keepRecentTokens': keep}}) %}
+{% endif %}
+{% endfor %}
+{% set compaction = {'reserveTokens': base_reserve, 'keepRecentTokens': base_keep} %}
+{% if ns.overrides | length > 0 %}
+{% set _ = compaction.update({'modelOverrides': ns.overrides}) %}
+{% endif %}
+{% set cfg = {
+  'defaultProvider': 'devbox',
+  'defaultThinkingLevel': 'max',
+  'enabledModels': ['devbox/*'],
+  'enableInstallTelemetry': false,
+  'quietStartup': 'header',
+  'compaction': compaction,
+  'packages': pi_settings_packages | default([])
+} %}
+{# Host settings include defaultModel for Paseo catalog discovery; guest images leave selection to Paseo. #}
+{% if pi_settings_include_default_model | default(false) %}
+{% set _ = cfg.update({'defaultModel': ((inference_gateway_models | default([{'alias': 'fast-cloud'}], true) | first).alias | default('fast-cloud'))}) %}
+{% endif %}
+{{ cfg | to_nice_json(indent=2) }}

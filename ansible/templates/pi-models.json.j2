@@ -8,7 +8,7 @@
   'id': m.alias,
   'name': m.name | default(default_name),
   'contextWindow': (m.context_window | default(1048576 if is_cloud else 262144)) | int,
-  'maxTokens': (m.max_tokens | default(32768)) | int,
+  'maxTokens': (m.max_tokens | default(65536 if is_cloud else 32768)) | int,
   'reasoning': m.reasoning | default(true),
   'input': m.input | default(['text', 'image'] if is_cloud else ['text']),
   'thinkingLevelMap': m.thinking_map | default(default_tmap)

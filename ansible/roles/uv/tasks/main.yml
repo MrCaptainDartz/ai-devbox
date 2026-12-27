@@ -1,18 +1,66 @@
 ---
+- name: Check installed uv version
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: "[ -x /usr/local/bin/uv ] && /usr/local/bin/uv --version 2>&1 | awk '{print $2}' || true"
+  register: uv_installed_version
+  changed_when: false
 
-- name: Check if uv is already installed
-  ansible.builtin.stat:
-    path: /usr/local/bin/uv
-  register: uv_binary_stat
+- name: Check latest uv release tag
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: >-
+      curl -fsSLI --max-time 15 -o /dev/null -w '%{url_effective}' https://github.com/astral-sh/uv/releases/latest
+      | sed -n 's|.*/tag/v\?||p'
+  register: uv_latest_version
+  changed_when: false
+  failed_when: false
 
-- name: Download and install uv standalone binary
-  ansible.builtin.unarchive:
-    src: "{{ uv_binary_url }}"
-    dest: /usr/local/bin
-    remote_src: true
-    extra_opts:
-      - --strip-components=1
-    mode: '0755'
-    owner: root
-    group: root
-  when: not uv_binary_stat.stat.exists
+- name: Download, verify, and install or upgrade uv standalone binary
+  when: >-
+    (uv_installed_version.stdout | trim == '')
+    or ((uv_latest_version.stdout | trim != '')
+        and (uv_installed_version.stdout | trim != uv_latest_version.stdout | trim))
+  vars:
+    uv_download_base: >-
+      {{ ('https://github.com/astral-sh/uv/releases/download/' ~ (uv_latest_version.stdout | trim))
+         if ((uv_latest_version.stdout | trim) | length > 0)
+         else (uv_binary_url | dirname) }}
+    uv_archive_name: "{{ uv_binary_url | basename }}"
+  block:
+    - name: Create root-owned uv download cache directory
+      ansible.builtin.file:
+        path: /var/cache/uv-install
+        state: directory
+        owner: root
+        group: root
+        mode: '0700'
+
+    - name: Download uv archive and its SHA-256 checksum
+      ansible.builtin.get_url:
+        url: "{{ uv_download_base }}/{{ item }}"
+        dest: "/var/cache/uv-install/{{ item }}"
+        owner: root
+        group: root
+        mode: '0600'
+        force: true
+      loop:
+        - "{{ uv_archive_name }}"
+        - "{{ uv_archive_name }}.sha256"
+
+    - name: Verify uv archive against its published SHA-256 checksum
+      ansible.builtin.command:
+        cmd: "sha256sum -c {{ uv_archive_name }}.sha256"
+        chdir: /var/cache/uv-install
+      changed_when: false
+
+    - name: Extract verified uv binary into /usr/local/bin
+      ansible.builtin.unarchive:
+        src: "/var/cache/uv-install/{{ uv_archive_name }}"
+        dest: /usr/local/bin
+        remote_src: true
+        extra_opts:
+          - --strip-components=1
+        mode: '0755'
+        owner: root
+        group: root

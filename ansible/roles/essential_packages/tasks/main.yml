@@ -1,4 +1,39 @@
 ---
+# Grow a direct root partition and filesystem online before apt runs (LVM layouts are skipped).
+- name: Grow root partition and filesystem if the underlying disk grew
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      if ! command -v growpart >/dev/null 2>&1; then
+        echo "warning: growpart not installed (cloud-guest-utils); skipping root partition grow" >&2
+        exit 0
+      fi
+      src="$(findmnt -n -o SOURCE / || true)"
+      fstype="$(findmnt -n -o FSTYPE / || true)"
+      [ -b "$src" ] || exit 0
+      read -r pk partnum < <(lsblk -n -o PKNAME,PARTN "$src" 2>/dev/null) || true
+      [ -n "${pk:-}" ] && [ -n "${partnum:-}" ] && [ -b "/dev/$pk" ] || exit 0
+      rc=0
+      out="$(growpart "/dev/$pk" "$partnum" 2>&1)" || rc=$?
+      if [ "$rc" -eq 0 ]; then
+        echo "$out"
+      elif [ "$rc" -eq 1 ] && [[ "$out" == *NOCHANGE:* ]]; then
+        :
+      else
+        echo "$out" >&2
+        exit "$rc"
+      fi
+      case "$fstype" in
+        ext4) resize2fs "$src" 2>&1 ;;
+        xfs)  xfs_growfs / 2>&1 ;;
+      esac
+  register: root_disk_grow
+  changed_when: >-
+    ('CHANGED:' in (root_disk_grow.stdout | default('')))
+    or ('is now ' in (root_disk_grow.stdout | default('')))
+    or ('data blocks changed' in (root_disk_grow.stdout | default('')))
+
 - name: Update apt cache and upgrade all system packages
   ansible.builtin.apt:
     update_cache: true
@@ -10,6 +45,7 @@
     name:
       # Hypervisor integration (Proxmox VE)
       - qemu-guest-agent
+      - cloud-guest-utils
       # Editors
       - vim
       - nano

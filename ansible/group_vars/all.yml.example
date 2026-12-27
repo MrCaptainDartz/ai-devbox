@@ -40,7 +40,7 @@ paseo_server_hostnames:
   - "devbox.local"
 
 devbox_msb_enabled: true
-devbox_msb_version: "0.8.5"
+devbox_msb_version: "0.8.7"
 # Coding agents installed on the host + workspace image (supported: pi, antigravity).
 devbox_agents:
   - pi
@@ -52,8 +52,8 @@ devbox_workspace_idle_stop_hours: 4
 # devbox_workspace_bot_cpus: 2
 # devbox_workspace_memory_mb: 8192  # demand-paged ceiling per Worker
 # devbox_workspace_bot_memory_mb: 2048
-# devbox_workspace_root_disk_gb: 16
-# devbox_workspace_docker_disk_gb: 40
+# devbox_workspace_root_disk_gb: 32
+# devbox_workspace_docker_disk_gb: 32
 # devbox_workspace_min_free_disk_gb: 15
 # devbox_workspace_min_free_mem_mb: 2048
 # devbox_workspace_max_archived: 40
@@ -83,7 +83,7 @@ ollama_models:
   - ergo:cloud
 
 inference_gateway_enabled: true
-inference_gateway_version: "1.113.5"
+inference_gateway_version: "1.115.1"
 inference_gateway_port: 4000
 inference_gateway_upstream_url: "http://127.0.0.1:11434"
 inference_gateway_models:

@@ -22,8 +22,9 @@ exec 9>"$LOCK_FILE"
 flock 9
 
 resolved=""
+excl=""
 cleanup() {
-  rm -f "$TAR" "${MANIFEST}.tmp"
+  rm -f "$TAR" "${MANIFEST}.tmp" "${excl:-}"
   [ -n "$resolved" ] && buildah rm "$resolved" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -67,9 +68,13 @@ buildah push "$TAG" "oci-archive:${TAR}" >/dev/null
 chmod 0644 "$TAR"
 
 say "loading into microsandbox"
-# Remove unused images before loading the new one.
-sudo -u "$SANDBOX_USER" -H env MSB_LIBKRUNFW_PATH="$MSB_LIBKRUNFW" "$MSB" image prune --yes >/dev/null 2>&1 || true
 sudo -u "$SANDBOX_USER" -H env MSB_LIBKRUNFW_PATH="$MSB_LIBKRUNFW" "$MSB" image load -i "$TAR" -t "$TAG" --materialize "$MATERIALIZE" >&2
+# Prune replaced layers and flat artifacts (msb >= 0.8.7), keeping $TAG.
+excl="$(mktemp)"
+chmod 0644 "$excl"
+printf '%s\n' "$TAG" > "$excl"
+sudo -u "$SANDBOX_USER" -H env MSB_LIBKRUNFW_PATH="$MSB_LIBKRUNFW" "$MSB" image prune --yes --exclude-from "$excl" >/dev/null 2>&1 || true
+rm -f "$excl"; excl=""
 # Read full output before parsing (msb aborts with SIGABRT on a closed stdout pipe).
 inspect_out="$(sudo -u "$SANDBOX_USER" -H env MSB_LIBKRUNFW_PATH="$MSB_LIBKRUNFW" "$MSB" image inspect "$TAG" 2>/dev/null || true)"
 digest="$(printf '%s\n' "$inspect_out" | awk '$1 == "Digest:" { d = $2 } END { print d }')"

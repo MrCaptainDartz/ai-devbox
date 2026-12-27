@@ -243,6 +243,14 @@
         opts: defaults,noatime,discard
         state: mounted
 
+    - name: Grow XFS filesystem on ~/.microsandbox if the underlying disk grew
+      ansible.builtin.command:
+        argv:
+          - xfs_growfs
+          - "{{ devbox_msb_home }}"
+      register: devbox_msb_disk_grow
+      changed_when: "'data blocks changed' in (devbox_msb_disk_grow.stdout | default(''))"
+
     - name: Verify XFS reflink is enabled on ~/.microsandbox
       ansible.builtin.shell:
         executable: /bin/bash

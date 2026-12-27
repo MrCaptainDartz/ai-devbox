@@ -734,10 +734,22 @@ assert_host_mem() {
   fi
 }
 
+# Prune unreferenced OCI layers and flat artifacts (msb >= 0.8.7), keeping $IMAGE.
+_prune_image_cache() {
+  local excl; excl="$(mktemp)"
+  printf '%s\n' "$IMAGE" > "$excl"
+  "$MSB" image prune --yes --exclude-from "$excl" >/dev/null 2>&1 8>&- || true
+  rm -f "$excl"
+}
+
 # Caller must hold flock 8 on $LOCK_FILE; evicts oldest archives down to MIN_ARCHIVED if disk is low.
 ensure_host_disk() {
   [ "$MIN_FREE_DISK_GB" -gt 0 ] || return 0
   local free_gb; free_gb="$(avail_disk_gb)"
+  if [ "${free_gb:-0}" -lt "$MIN_FREE_DISK_GB" ]; then
+    _prune_image_cache
+    free_gb="$(avail_disk_gb)"
+  fi
   if [ "${free_gb:-0}" -lt "$MIN_FREE_DISK_GB" ]; then
     local -a evictable=()
     mapfile -t evictable < <(archived_evictable "$MIN_ARCHIVED")
@@ -746,6 +758,7 @@ ensure_host_disk() {
       [ -n "$inst" ] || continue
       say "free disk ${free_gb} GiB < ${MIN_FREE_DISK_GB} GiB: evicting oldest archive $inst (keeping >= $MIN_ARCHIVED)"
       if _destroy_unlocked "$inst"; then
+        _prune_image_cache
         free_gb="$(avail_disk_gb)"
         [ "${free_gb:-0}" -ge "$MIN_FREE_DISK_GB" ] && break
       else
@@ -822,6 +835,7 @@ cmd_destroy() {
   instance_ok "$instance" || die "instance must match [a-z0-9][a-z0-9-]*" 2
   mkdir -p "$ROOT"; exec 8>"$LOCK_FILE"; flock 8
   _destroy_unlocked "$instance" || { exec 8>&-; exit 3; }
+  _prune_image_cache
   exec 8>&-
 }
 
@@ -830,8 +844,10 @@ cmd_archive() {
   instance_ok "$instance" || die "instance must match [a-z0-9][a-z0-9-]*" 2
   mkdir -p "$ROOT"; exec 8>"$LOCK_FILE"; flock 8
 
+  local pruned=0
   if [ "$MAX_ARCHIVED" -le 0 ]; then
     _destroy_unlocked "$instance" || { exec 8>&-; exit 3; }
+    pruned=1
   else
     local dir; dir="$(find_instance "$instance")"
     if [ -n "$dir" ]; then
@@ -853,8 +869,9 @@ cmd_archive() {
   for old_inst in "${evictable[@]}"; do
     [ -n "$old_inst" ] || continue
     say "evicting oldest archived sandbox $old_inst (limit $max_keep)"
-    _destroy_unlocked "$old_inst" || say "warning: failed to evict $old_inst"
+    _destroy_unlocked "$old_inst" && pruned=1 || say "warning: failed to evict $old_inst"
   done
+  [ "$pruned" = 1 ] && _prune_image_cache
   exec 8>&-
 }
 
@@ -956,16 +973,24 @@ cmd_ls() {
 
 cmd_prune() {
   local apply="${1:-}" found
+  if [ "$apply" = "--apply" ]; then
+    mkdir -p "$ROOT"; exec 8>"$LOCK_FILE"; flock 8
+  fi
   while IFS=$'\t' read -r instance _repo; do
     [ -n "${instance:-}" ] || continue
     [ -d "$IMPORTS_DIR/$instance" ] && continue
     found="$(find_instance "$instance")"
     if [ -z "$found" ] || [ "$(meta_get '.archived // false' "$found" 2>/dev/null || echo false)" = "true" ]; then
       say "stale relay session: $instance"
-      [ "$apply" = "--apply" ] && sudo -n "$RELAY_KEY_HELPER" rm "$instance" >&2
+      [ "$apply" = "--apply" ] && sudo -n "$RELAY_KEY_HELPER" rm "$instance" >&2 8>&-
     fi
-  done < <(sudo -n "$RELAY_KEY_HELPER" list 2>/dev/null || true)
-  [ "$apply" = "--apply" ] || say "dry run: pass --apply to remove"
+  done < <(sudo -n "$RELAY_KEY_HELPER" list 2>/dev/null 8>&- || true)
+  if [ "$apply" = "--apply" ]; then
+    _prune_image_cache
+    exec 8>&-
+  else
+    say "dry run: pass --apply to remove (also prunes unreferenced msb image cache)"
+  fi
 }
 
 cmd_doctor() {

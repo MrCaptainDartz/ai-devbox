@@ -20,4 +20,7 @@ export const RUNTIME_CONFIG = {
   previewPortSpan: {{ devbox_workspace_preview_port_span | default(100) | int }},
   agents: {{ (devbox_agents | default(['pi'])) | to_json }},
   models: {{ (inference_gateway_models | default([]) | map(attribute='alias') | list) | to_json }},
+  ollamaUsageEnabled: {{ (ollama_enabled | default(true)) | bool | to_json }},
+  ollamaUsageBin: {{ ollama_usage_helper | to_json }},
+  ollamaUser: {{ ollama_user | to_json }},
 } as const;

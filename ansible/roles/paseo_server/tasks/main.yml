@@ -734,6 +734,8 @@
     mode: '0644'
   loop:
     - paseo-plugin.json
+    - ollama-icon.svg
+    - server/ollama-usage.ts
     - shared/projects.ts
     - shared/git.ts
     - shared/lan.ts
@@ -755,6 +757,32 @@
     - shared/config.ts
   when: paseo_server_enabled | default(false)
   notify: Reload paseo-msb plugin
+
+- name: Deploy read-only Ollama Cloud usage helper for Paseo
+  ansible.builtin.copy:
+    src: ollama-cloud-usage.py
+    dest: "{{ ollama_usage_helper }}"
+    owner: root
+    group: root
+    mode: '0755'
+  when:
+    - paseo_server_enabled | default(false)
+    - ollama_enabled | default(true)
+
+# Narrow no-arg sudo rule so Paseo reads Ollama Cloud quotas without direct access to port 11434.
+- name: Allow Paseo to invoke the read-only Ollama Cloud usage helper
+  ansible.builtin.copy:
+    content: |
+      Defaults:{{ paseo_server_user }} env_reset, !setenv
+      {{ paseo_server_user }} ALL=({{ ollama_user }}) NOPASSWD: {{ ollama_usage_helper }} ""
+    dest: /etc/sudoers.d/ollama-cloud-usage
+    owner: root
+    group: root
+    mode: '0440'
+    validate: visudo -cf %s
+  when:
+    - paseo_server_enabled | default(false)
+    - ollama_enabled | default(true)
 
 - name: Deploy the Paseo daemon systemd unit
   ansible.builtin.template:

@@ -242,6 +242,16 @@
       when: paseo_server_enabled | default(false)
       tags: [paseo]
   post_tasks:
+    - name: Remove Ollama Cloud usage helper and sudoers when Ollama or Paseo is disabled
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/sudoers.d/ollama-cloud-usage
+        - "{{ ollama_usage_helper | default('/usr/local/bin/ollama-cloud-usage') }}"
+      when: not ((ollama_enabled | default(true)) and (paseo_server_enabled | default(false)))
+      tags: [ollama, inference, paseo]
+
     - name: Check if a reboot is required
       ansible.builtin.stat:
         path: /var/run/reboot-required

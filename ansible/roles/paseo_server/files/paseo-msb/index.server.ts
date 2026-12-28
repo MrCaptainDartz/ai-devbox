@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { defineAgentTool, type PluginLaunchWrap, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { RUNTIME_CONFIG } from "./server/config";
+import { registerOllamaUsageSource } from "./server/ollama-usage";
 import { branchNameFromRef, sanitizeBranchName } from "./shared/git";
 import {
   listLanRequestsRpc,
@@ -1103,6 +1104,13 @@ export default function contribute(server: PluginServerContext) {
       await refreshSandboxState();
     }),
   ];
+
+  if (RUNTIME_CONFIG.ollamaUsageEnabled) {
+    registerOllamaUsageSource(server, {
+      helperBin: RUNTIME_CONFIG.ollamaUsageBin,
+      ollamaUser: RUNTIME_CONFIG.ollamaUser,
+    });
+  }
 
   let disposed = false, botsWatcher: FSWatcher | null = null;
   let botsDebounce: ReturnType<typeof setTimeout> | null = null, botsInterval: ReturnType<typeof setInterval> | null = null;

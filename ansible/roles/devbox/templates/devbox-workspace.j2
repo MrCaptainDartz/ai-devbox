@@ -707,7 +707,7 @@ assert_not_creating() {
   if [ "$(meta_get '.creating // false' "$dir" 2>/dev/null || echo false)" = "true" ]; then
     local cpid; cpid="$(meta_get '.creatorPid // 0' "$dir" 2>/dev/null || echo 0)"
     if [[ "$cpid" =~ ^[0-9]+$ ]] && [ "$cpid" -gt 0 ] && kill -0 "$cpid" 2>/dev/null; then
-      exec 8>&- 2>/dev/null || true
+      exec 8>&-
       die "instance '$instance' is currently being created (pid $cpid)" 3
     fi
   fi
@@ -753,8 +753,8 @@ assert_host_mem() {
   done
   local effective_mb=$(( ${free_mb:-0} - creating * 1024 ))
   if [ "$effective_mb" -lt "$MIN_FREE_MEM_MB" ]; then
-    exec 8>&- 2>/dev/null || true
-    die "insufficient free host RAM (${free_mb:-0} MiB available, ${creating} creating, need >= ${MIN_FREE_MEM_MB} MiB) — stop or archive a running workspace first" 4
+    exec 8>&-
+    die "insufficient free host RAM (${free_mb:-0} MiB available, ${creating} creating, need >= ${MIN_FREE_MEM_MB} MiB): stop or archive a running workspace first" 4
   fi
 }
 
@@ -791,8 +791,8 @@ ensure_host_disk() {
     done
   fi
   if [ "${free_gb:-0}" -lt "$MIN_FREE_DISK_GB" ]; then
-    exec 8>&- 2>/dev/null || true
-    die "insufficient free disk space (${free_gb:-0} GiB available, need >= ${MIN_FREE_DISK_GB} GiB) — archive or destroy unused workspaces" 4
+    exec 8>&-
+    die "insufficient free disk space (${free_gb:-0} GiB available, need >= ${MIN_FREE_DISK_GB} GiB): archive or destroy unused workspaces" 4
   fi
 }
 

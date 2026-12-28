@@ -157,11 +157,22 @@ function findSandboxForPath(targetPath: string | null | undefined): SandboxRecor
 }
 
 async function runHelper(args: string[], timeoutMs = 25_000): Promise<string> {
-  const { stdout } = await execFileAsync("sudo", ["-n", "-u", SANDBOX_USER, HELPER_BIN, ...args], {
-    timeout: timeoutMs,
-    maxBuffer: 4 * 1024 * 1024,
-  });
-  return stdout.trim();
+  try {
+    const { stdout } = await execFileAsync("sudo", ["-n", "-u", SANDBOX_USER, HELPER_BIN, ...args], {
+      timeout: timeoutMs,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    return stdout.trim();
+  } catch (err) {
+    const stderr = typeof (err as { stderr?: unknown })?.stderr === "string" ? (err as { stderr: string }).stderr : "";
+    const detail = stderr
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => l && !/^devbox-workspace:\s*rolling back\b/.test(l))
+      .pop()
+      ?.replace(/^devbox-workspace:\s*/, "");
+    throw new Error(detail || errMsg(err));
+  }
 }
 
 // Only invoked on host-owned PROJECTS_ROOT mirrors (never guest-writable clones).

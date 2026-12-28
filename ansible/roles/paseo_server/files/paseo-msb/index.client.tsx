@@ -651,8 +651,9 @@ function SandboxControlsField(props: PluginNewWorkspaceItemProps) {
 
 function AskQuestionsToggle() {
   const composer = useComposer();
-  // Pi loads `--extension` only at process launch; hide on already-running agents.
-  if (composer.context === "agent") return null;
+  const provider = composer.agent.provider;
+  // Pi loads `--extension` only at process launch; hide on running agents and non-Pi providers.
+  if (composer.context === "agent" || (provider !== "pi" && !provider?.startsWith("pi/"))) return null;
   const enabled = composer.agent.metadata["paseo-msb.askQuestions"] !== false;
   return (
     <Toggle

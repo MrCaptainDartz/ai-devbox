@@ -2,7 +2,7 @@
 
 OpenTofu + Ansible to provision a **Proxmox VE** VM as a 24/7 **AI development hub** built around **Paseo** and **microsandbox (`msb`)**.
 
-- **No real credentials inside agents.** Forge SSH keys, forge API tokens, and LLM provider keys stay in separate host accounts and are relayed or substituted outside the microVM.
+- **No forge or gateway credentials inside agents.** Forge SSH keys, forge API tokens, and LiteLLM/Ollama provider keys stay in separate host accounts and are relayed or substituted outside the microVM. *(Optional subscription-bound CLIs — `antigravity` OAuth and `mistral-vibe` OIDC — share their user session into microVMs via `/etc/devbox/agy-auth` or `/run/devbox-vibe-keyring.json` + `devbox-vibe-keyring`; those subscription sessions are therefore readable inside microVMs and by `devbox`.)*
 - **One KVM microVM per workspace.** Every workspace gets its own Linux kernel, standalone Git clone, and Docker daemon.
 - **Always-on VM, thin client laptop & mobile.** Everything runs 24/7 on the VM; Paseo Desktop connects over SSH (`127.0.0.1:6767`), with optional CIDR-restricted direct access (`paseo_server_direct_cidrs`) for Paseo Mobile over VPN.
 - **Disposable by design.** No migration roles: `tofu destroy && tofu apply` + `ansible-playbook` rebuilds a clean Devbox from scratch.
@@ -14,13 +14,13 @@ OpenTofu + Ansible to provision a **Proxmox VE** VM as a 24/7 **AI development h
 | Account / Zone | Role | Holds | Cannot access |
 |---|---|---|---|
 | **Laptop (Paseo Desktop)** | Thin client (UI / CLI) | Operator SSH key + Paseo password | Working clones, forge keys, KVM |
-| **`paseo`** *(host)* | Paseo daemon + `paseo-msb` plugin | `PASEO_PASSWORD`, loopback microVM SSH key, narrow `sudo` for `devbox-workspace` | Forge keys/tokens, LLM keys, `/dev/kvm`, LAN (`nftables` drop), `devbox-workspace exec` |
-| **`devbox`** *(host)* | Owns KVM microVMs (`msb`) & workspaces | `/dev/kvm`, `/etc/devbox/<forge>.token` (`0640`), optional `/etc/devbox/agy-auth` (`0640`), workspace clones | Forge SSH keys, LLM keys, Paseo DB/password |
+| **`paseo`** *(host)* | Paseo daemon + `paseo-msb` plugin + `devbox-vibe-keyring` (`127.0.0.1:6770`) | `PASEO_PASSWORD`, loopback microVM SSH key, optional Mistral Vibe OIDC + keyring bearer token (`0600`), narrow `sudo` for `devbox-workspace` | Forge keys/tokens, LLM API keys, `/dev/kvm`, LAN (`nftables` drop), `devbox-workspace exec` |
+| **`devbox`** *(host)* | Owns KVM microVMs (`msb`) & workspaces | `/dev/kvm`, `/etc/devbox/<forge>.token` (`0640`), optional `/etc/devbox/agy-auth` (`0640`), workspace clones | Forge SSH keys, LLM API keys (LiteLLM/Ollama), Paseo DB/password |
 | **`git-broker`** *(host)* | Loopback SSH Git relay (`127.0.0.1:2222`) | Forge machine-account SSH keys (`0700`) | Forge API tokens, microVMs, LLM keys |
 | **`infer-gateway`** *(host)* | Loopback LiteLLM proxy (`127.0.0.1:4000`) | LLM / Ollama `:cloud` credentials (`0700`) | Forge keys, microVMs, Paseo |
-| **`Worker` microVM** | Coding + Docker (`WORKER` / `WORKER · LAN`) | Ephemeral 1-repo relay SSH key, optional `$FORGE_TOKEN`, optional LAN rules | Real forge/LLM keys, Paseo (`6767`/`6768`/`6769`), unapproved LAN, other repos |
-| **`Full Access` microVM** | Manual project/scratch work + delegation (`FULL` / `FULL · LAN`, UI-only) | Same as `Worker` + Paseo MCP (`6767`) & Pi bridge (`6768`) | Real forge/LLM keys, `/projects:ro`, bots relay (`6769`), creating `Full Access`/`Bot` |
-| **`Bot` microVM** | 24/7 orchestrator (`BOT` / `BOT · LAN`, UI-only) | Persistent `/workspace`, `/projects:ro`, Paseo MCP, optional LAN rules | Git push keys, forge/LLM keys, Docker, unapproved LAN, creating `Bot`/`Full Access` |
+| **`Worker` microVM** | Coding + Docker (`WORKER` / `WORKER · LAN`) | Ephemeral 1-repo relay SSH key, optional `$FORGE_TOKEN`, optional LAN rules | Real forge/LLM API keys, Paseo (`6767`/`6768`/`6769`), unapproved LAN, other repos |
+| **`Full Access` microVM** | Manual project/scratch work + delegation (`FULL` / `FULL · LAN`, UI-only) | Same as `Worker` + Paseo MCP (`6767`) & Pi bridge (`6768`) | Real forge/LLM API keys, `/projects:ro`, bots relay (`6769`), creating `Full Access`/`Bot` |
+| **`Bot` microVM** | 24/7 orchestrator (`BOT` / `BOT · LAN`, UI-only) | Persistent `/workspace`, `/projects:ro`, Paseo MCP, optional LAN rules | Git push keys, forge/LLM API keys, Docker, unapproved LAN, creating `Bot`/`Full Access` |
 
 ```text
 Laptop (Paseo Desktop)
@@ -102,10 +102,11 @@ If using Ollama `:cloud` models, open the sign-in URL exported by the play:
 cat ansible/output/ollama-signin-url.txt
 ```
 
-If `antigravity` is enabled in `devbox_agents`, sign in once using the command exported in `ansible/output/devbox-agy-login.txt`:
+If `antigravity` or `mistral-vibe` is enabled in `devbox_agents`, sign in once using the command exported in `ansible/output/devbox-agy-login.txt` / `ansible/output/devbox-vibe-login.txt`:
 
 ```bash
 ssh -t ubuntu@<vm> sudo devbox-agy-login
+ssh -t ubuntu@<vm> sudo devbox-vibe-login
 ```
 
 ### Targeted Updates & Rebuild
@@ -145,7 +146,7 @@ cd ../ansible && ansible-playbook -i inventory/inventory.yml playbook.yml && ans
      - In **New workspace**, use the **LAN** button (`Off`, `Private`, or custom RFC1918 `IP/CIDR[:proto[:port]]`).
      - From a **Bot** or **Full Access** agent, `devbox_create_workspace` creates a `Worker`: without `lanAllow` it auto-approves; with `lanAllow` + `reason` it opens an in-chat approval card where you can edit, approve, or deny the rules.
    - **Branches & previews**: name a branch with the pencil icon, and use **Preview** (globe icon) on `Worker` / `Full Access` workspaces to forward a guest port to `127.0.0.1:2400-2499`.
-   - **Agents & plugins**: configure `devbox_agents` (`pi`, `antigravity`) and optional host-side UI plugins in `paseo_extra_plugins`. `rpiv-ask-user-question` is on by default for human sessions and off for agent-spawned subagents.
+   - **Agents & plugins**: configure `devbox_agents` (`pi`, `antigravity`, `mistral-vibe`) and optional host-side UI plugins in `paseo_extra_plugins`. `rpiv-ask-user-question` is on by default for human sessions and off for agent-spawned subagents.
    - **Archiving & quotas**: creation checks free disk (`>= 15 GiB`) and RAM (`>= 2 GiB`). Archiving stops the microVM, revokes its relay key, and keeps up to `devbox_workspace_max_archived` (`40`) restorable archives (auto-evicted down to `4` if disk runs low).
 4. **Maintenance**:
    ```bash

@@ -9,6 +9,7 @@ STATE="${4:-/var/lib/devbox/images/workspace}"
 SANDBOX_USER="${SANDBOX_USER:-devbox}"
 INSTALL_PI="${INSTALL_PI:-1}"
 INSTALL_AGY="${INSTALL_AGY:-0}"
+INSTALL_VIBE="${INSTALL_VIBE:-0}"
 MSB="${MSB:-/opt/microsandbox/bin/msb}"
 MSB_LIBKRUNFW="${MSB_LIBKRUNFW:-/opt/microsandbox/lib/libkrunfw-linux-x86_64.so}"
 MANIFEST="${STATE}/manifest.json"
@@ -32,7 +33,7 @@ trap cleanup EXIT
 MSB_HOME="$(getent passwd "$SANDBOX_USER" | cut -d: -f6)/.microsandbox"
 MATERIALIZE="layered"
 [ "$(stat -f -c %T "$MSB_HOME" 2>/dev/null || true)" = "xfs" ] && MATERIALIZE="flat"
-key="$(cd "$SRC" && { sha256sum Dockerfile settings.json devbox-warmup.sh verify-tools.sh; printf 'INSTALL_PI=%s\nINSTALL_AGY=%s\nMATERIALIZE=%s\n' "$INSTALL_PI" "$INSTALL_AGY" "$MATERIALIZE"; } | sha256sum | awk '{print $1}')"
+key="$(cd "$SRC" && { sha256sum Dockerfile settings.json devbox-warmup.sh verify-tools.sh devbox_vibe_keyring.py; printf 'INSTALL_PI=%s\nINSTALL_AGY=%s\nINSTALL_VIBE=%s\nMATERIALIZE=%s\n' "$INSTALL_PI" "$INSTALL_AGY" "$INSTALL_VIBE" "$MATERIALIZE"; } | sha256sum | awk '{print $1}')"
 
 image_loaded() {
   sudo -u "$SANDBOX_USER" -H env MSB_LIBKRUNFW_PATH="$MSB_LIBKRUNFW" \
@@ -60,7 +61,7 @@ fi
 
 say "building $TAG (inputs ${key:0:12})"
 cd "$SRC"
-build_args=(--build-arg "INSTALL_PI=${INSTALL_PI}" --build-arg "INSTALL_AGY=${INSTALL_AGY}")
+build_args=(--build-arg "INSTALL_PI=${INSTALL_PI}" --build-arg "INSTALL_AGY=${INSTALL_AGY}" --build-arg "INSTALL_VIBE=${INSTALL_VIBE}")
 [ "$MODE" = always ] && build_args+=(--pull=newer --no-cache)
 buildah bud --network host --format oci "${build_args[@]}" -t "$TAG" . >&2
 rm -f "$TAR"

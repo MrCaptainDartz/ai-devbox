@@ -187,6 +187,27 @@
     - "'antigravity' in (devbox_agents | default(['pi']))"
   notify: Restart Paseo server
 
+- name: Deploy Mistral Vibe CLI installer/updater on host
+  ansible.builtin.copy:
+    src: vibe-install.sh
+    dest: /usr/local/sbin/vibe-install
+    owner: root
+    group: root
+    mode: '0755'
+  when:
+    - paseo_server_enabled | default(false)
+    - "'mistral-vibe' in (devbox_agents | default(['pi']))"
+
+- name: Install or update Mistral Vibe CLI on host
+  ansible.builtin.command:
+    cmd: /usr/local/sbin/vibe-install
+  register: paseo_vibe_install
+  changed_when: "'UPDATED' in (paseo_vibe_install.stdout | default(''))"
+  when:
+    - paseo_server_enabled | default(false)
+    - "'mistral-vibe' in (devbox_agents | default(['pi']))"
+  notify: Restart Paseo server
+
 - name: Ensure local output directory exists
   ansible.builtin.file:
     path: "{{ paseo_server_password_file | dirname }}"
@@ -616,6 +637,17 @@
     - paseo_server_enabled | default(false)
     - "'antigravity' in (devbox_agents | default(['pi']))"
 
+- name: Create host Mistral Vibe config directory
+  ansible.builtin.file:
+    path: "{{ paseo_server_user_home }}/.vibe"
+    state: directory
+    owner: "{{ paseo_server_user }}"
+    group: "{{ paseo_server_user }}"
+    mode: '0700'
+  when:
+    - paseo_server_enabled | default(false)
+    - "'mistral-vibe' in (devbox_agents | default(['pi']))"
+
 - name: Deploy host-side Pi models catalog from inference_gateway_models
   ansible.builtin.template:
     src: pi-models.json.j2
@@ -783,6 +815,99 @@
   when:
     - paseo_server_enabled | default(false)
     - ollama_enabled | default(true)
+
+- name: Configure Mistral Vibe host login helper
+  when:
+    - paseo_server_enabled | default(false)
+    - "'mistral-vibe' in (devbox_agents | default(['pi']))"
+  block:
+    - name: Deploy one-time Mistral Vibe host login helper
+      ansible.builtin.template:
+        src: devbox-vibe-login.sh.j2
+        dest: /usr/local/bin/devbox-vibe-login
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Check whether Mistral Vibe OIDC session exists on host
+      ansible.builtin.stat:
+        path: "{{ paseo_server_user_home }}/.vibe/oidc_tokens.json"
+      register: devbox_vibe_tokens_stat
+
+    - name: Export Mistral Vibe login command when credentials are missing
+      when: not (devbox_vibe_tokens_stat.stat.exists | default(false))
+      block:
+        - name: Ensure local output directory exists for Mistral Vibe login command
+          ansible.builtin.file:
+            path: "{{ devbox_vibe_login_cmd_file | dirname }}"
+            state: directory
+            mode: '0700'
+          delegate_to: localhost
+          become: false
+
+        - name: Write Mistral Vibe login command to control node output file
+          ansible.builtin.copy:
+            content: |
+              ssh -t{% if (ansible_port | default(22) | int) != 22 %} -p {{ ansible_port | int }}{% endif %} {{ ((ansible_user | default('ubuntu')) ~ '@' ~ (ansible_host | default(inventory_hostname))) | quote }} sudo devbox-vibe-login
+            dest: "{{ devbox_vibe_login_cmd_file }}"
+            mode: '0600'
+          delegate_to: localhost
+          become: false
+
+        - name: Report Mistral Vibe login command file when authentication is pending
+          ansible.builtin.debug:
+            msg: "Mistral Vibe sign-in pending — run the command saved in {{ devbox_vibe_login_cmd_file }}"
+
+- name: Configure Mistral Vibe loopback keyring service for microVMs
+  when:
+    - paseo_server_enabled | default(false)
+    - devbox_msb_enabled | default(false)
+    - "'mistral-vibe' in (devbox_agents | default(['pi']))"
+  block:
+    # Loopback bearer token (0600 paseo:paseo) blocking unauthenticated host accounts on port 6770.
+    - name: Generate Mistral Vibe keyring bearer token when absent or empty
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -euo pipefail
+          f={{ paseo_vibe_keyring_token_file | quote }}
+          [ -s "$f" ] && exit 0
+          umask 077
+          tmp="$(mktemp "${f}.tmp.XXXXXX")"
+          trap 'rm -f "$tmp"' EXIT
+          /usr/bin/python3 -c 'import secrets; print(secrets.token_hex(32))' > "$tmp"
+          chown {{ (paseo_server_user ~ ':' ~ paseo_server_user) | quote }} "$tmp"
+          chmod 0600 "$tmp"
+          mv -f "$tmp" "$f"
+          echo CREATED
+      register: paseo_vibe_keyring_token_gen
+      changed_when: "'CREATED' in (paseo_vibe_keyring_token_gen.stdout | default(''))"
+
+    - name: Ensure Mistral Vibe keyring bearer token permissions
+      ansible.builtin.file:
+        path: "{{ paseo_vibe_keyring_token_file }}"
+        owner: "{{ paseo_server_user }}"
+        group: "{{ paseo_server_user }}"
+        mode: '0600'
+
+    - name: Deploy Mistral Vibe loopback keyring service files
+      ansible.builtin.template:
+        src: "{{ item.src }}"
+        dest: "{{ item.dest }}"
+        owner: root
+        group: root
+        mode: "{{ item.mode }}"
+      loop:
+        - { src: devbox-vibe-keyring.py.j2, dest: /usr/local/bin/devbox-vibe-keyring, mode: '0755' }
+        - { src: devbox-vibe-keyring.service.j2, dest: /etc/systemd/system/devbox-vibe-keyring.service, mode: '0644' }
+      register: paseo_vibe_keyring_deploy
+
+    - name: Start and enable Mistral Vibe loopback keyring service
+      ansible.builtin.systemd_service:
+        name: devbox-vibe-keyring.service
+        enabled: true
+        state: "{{ 'restarted' if ((paseo_vibe_keyring_deploy.changed | default(false)) or (paseo_vibe_keyring_token_gen.changed | default(false))) else 'started' }}"
+        daemon_reload: true
 
 - name: Deploy the Paseo daemon systemd unit
   ansible.builtin.template:

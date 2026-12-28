@@ -27,6 +27,9 @@ fi
 if [ -f /etc/devbox-agents ] && grep -qx antigravity /etc/devbox-agents; then
   check agy        agy --version
 fi
+if [ -f /etc/devbox-agents ] && grep -qx mistral-vibe /etc/devbox-agents; then
+  check vibe-acp   vibe-acp --version
+fi
 check python3    python3 --version
 check ansible-lint ansible-lint --version
 check tofu       tofu version

@@ -20,9 +20,13 @@ SSH_HOST = {{ devbox_workspace_ssh_host | default("127.0.0.1") | to_json }}
 PASEO_PORT = {{ paseo_server_port | default(6767) }}
 BOTS_RELAY_PORT = {{ paseo_bots_relay_port | default(6769) if (paseo_bots_plugin_enabled | default(false)) else 0 }}
 PI_BRIDGE_PORT = {{ paseo_pi_bridge_port | default(6768) | int if ('pi' in (devbox_agents | default(['pi']))) else 0 }}
+VIBE_KEYRING_PORT = {{ paseo_vibe_keyring_port | default(6770) | int if (devbox_msb_enabled | default(false) and paseo_server_enabled | default(false) and ('mistral-vibe' in (devbox_agents | default(['pi'])))) else 0 }}
+VIBE_KEYRING_TOKEN_FILE = {{ paseo_vibe_keyring_token_file | to_json }}
 HOST_MCP_PORTS = tuple(p for p in (PASEO_PORT, BOTS_RELAY_PORT) if p > 0)
 GUEST_PI_BIN = "/usr/local/bin/pi"
 GUEST_AGY_BIN = "/usr/local/bin/agy"
+GUEST_VIBE_BIN = "/usr/local/bin/vibe"
+GUEST_VIBE_ACP_BIN = "/usr/local/bin/vibe-acp"
 SAFE_ENV_KEYS = ("TERM", "COLORTERM", "LANG", "LC_ALL", "COLUMNS", "LINES", "NO_COLOR", "FORCE_COLOR")
 TEMP_PATH_FLAGS = ("--extension", "-e", "--mcp-config", "--session")
 
@@ -251,6 +255,31 @@ def sync_temp_paths_to_guest(port: str, paths: list[str], sandbox_mode: str) -> 
         die(f"failed to mirror temp files into sandbox: {proc.stderr.decode('utf-8', errors='replace').strip()}", proc.returncode)
 
 
+def sync_vibe_keyring_config(port: str) -> None:
+    # Atomically push keyring port + bearer token over stdin into guest tmpfs (0600, never in argv).
+    if VIBE_KEYRING_PORT <= 0 or not os.path.isfile(VIBE_KEYRING_TOKEN_FILE):
+        return
+    try:
+        with open(VIBE_KEYRING_TOKEN_FILE, "r", encoding="utf-8") as fh:
+            token = fh.read().strip()
+    except OSError:
+        return
+    if not token:
+        return
+    payload = json.dumps({"port": VIBE_KEYRING_PORT, "token": token}).encode("utf-8")
+    remote = "umask 077 && tmp=$(mktemp /run/.devbox-vibe-keyring.XXXXXX) && trap 'rm -f \"$tmp\"' EXIT && cat > \"$tmp\" && mv -f \"$tmp\" /run/devbox-vibe-keyring.json"
+    try:
+        res = subprocess.run(
+            base_ssh_cmd(port, tty=False) + ["--", remote],
+            input=payload, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=10,
+        )
+        if res.returncode != 0:
+            err = res.stderr.decode("utf-8", errors="replace").strip()
+            sys.stderr.write(f"devbox-wrap: warning: vibe keyring sync exited {res.returncode}: {err}\n")
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        sys.stderr.write(f"devbox-wrap: warning: failed to sync vibe keyring config: {exc}\n")
+
+
 def rewrite_guest_command(mode: str, cmd: str, args: list[str], sessions_dir: str) -> tuple[str, list[str]]:
     new_cmd, new_args = cmd, list(args)
     if cmd == "pi" or cmd.endswith("/pi") or cmd == HOST_NODE_BIN + "/pi":
@@ -264,6 +293,10 @@ def rewrite_guest_command(mode: str, cmd: str, args: list[str], sessions_dir: st
                 new_args = ["--session-dir", sessions_dir] + new_args
     elif cmd == "agy" or cmd.endswith("/agy"):
         new_cmd = GUEST_AGY_BIN
+    elif cmd == "vibe-acp" or cmd.endswith("/vibe-acp"):
+        new_cmd = GUEST_VIBE_ACP_BIN
+    elif cmd == "vibe" or cmd.endswith("/vibe"):
+        new_cmd = GUEST_VIBE_BIN
     return new_cmd, new_args
 
 
@@ -319,7 +352,7 @@ def _acquire_acp_init_lock(instance: str) -> int | None:
         return None
 
 
-def run_acp_ssh_bridge(ssh_argv: list[str], sandbox_mode: str, instance: str) -> None:
+def run_acp_ssh_bridge(ssh_argv: list[str], sandbox_mode: str, instance: str, wait_session: bool = True) -> None:
     lock_fd = _acquire_acp_init_lock(instance)
     lock_mu = threading.Lock()
     timers: list[threading.Timer] = []
@@ -396,9 +429,12 @@ def run_acp_ssh_bridge(ssh_argv: list[str], sandbox_mode: str, instance: str) ->
         for line in ssh_stdout:
             if first_line:
                 first_line = False
-                # Release shortly after `initialize` if the client does not follow up with session/new|load.
-                _schedule_release(1.0, lambda: not saw_session_req)
-            if b'"sessionId"' in line:
+                if not wait_session:
+                    _release_lock()
+                else:
+                    # Release shortly after `initialize` if the client does not follow up with session/new|load.
+                    _schedule_release(1.0, lambda: not saw_session_req)
+            if wait_session and b'"sessionId"' in line:
                 _release_lock()
             try:
                 sys.stdout.buffer.write(line)
@@ -412,9 +448,11 @@ def run_acp_ssh_bridge(ssh_argv: list[str], sandbox_mode: str, instance: str) ->
         except OSError:
             pass
     rc = proc.wait()
-    if abort_rc:
-        sys.exit(abort_rc[0])
-    sys.exit(128 + (-rc) if rc < 0 else rc)
+    exit_code = abort_rc[0] if abort_rc else (128 + (-rc) if rc < 0 else rc)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    # Exit directly after proc.wait() + flush to avoid Python 3.14 daemon-thread _enter_buffered_busy on stdin.
+    os._exit(exit_code)
 
 
 def main() -> None:
@@ -444,6 +482,8 @@ def main() -> None:
                 pass
 
     guest_cmd, guest_args = rewrite_guest_command(mode, cmd, args, sessions_dir)
+    if VIBE_KEYRING_PORT > 0 and (guest_cmd in (GUEST_VIBE_BIN, GUEST_VIBE_ACP_BIN) or mode == "terminal"):
+        sync_vibe_keyring_config(port)
     env_assigns = [f"{k}={os.environ[k]}" for k in SAFE_ENV_KEYS if os.environ.get(k)]
     if no_ask:
         env_assigns.append("DEVBOX_NO_ASK_USER=1")
@@ -452,8 +492,10 @@ def main() -> None:
 
     # Quote script once so OpenSSH concatenating argv does not split `sh -lc <script>`.
     ssh_argv = base_ssh_cmd(port, tty=(mode == "terminal")) + ["--", f"sh -lc {shlex.quote(remote_shell)}"]
-    if mode == "agent" and guest_cmd == GUEST_AGY_BIN and any(a in ("acp", "--acp") for a in guest_args):
-        run_acp_ssh_bridge(ssh_argv, sandbox_mode, instance)
+    is_acp = (guest_cmd == GUEST_AGY_BIN and any(a in ("acp", "--acp") for a in guest_args)) or guest_cmd == GUEST_VIBE_ACP_BIN
+    if mode == "agent" and is_acp:
+        # `agy acp` spawns its backend during session/new; `vibe-acp` does its heavy imports before `initialize`.
+        run_acp_ssh_bridge(ssh_argv, sandbox_mode, instance, wait_session=(guest_cmd == GUEST_AGY_BIN))
     os.execvp("ssh", ssh_argv)
 
 

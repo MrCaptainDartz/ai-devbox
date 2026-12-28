@@ -32,6 +32,14 @@
         "args": ["--dangerously-skip-permissions", {{ '--prompt-interactive={{{prompt}}}' | to_json }}],
         "icon": "antigravity"
       }{{ ',' if not loop.last else '' }}
+{% elif _agent == 'mistral-vibe' %}
+      {
+        "id": "mistral-vibe",
+        "name": "Mistral Vibe",
+        "command": "vibe",
+        "args": [{{ '{{{prompt}}}' | to_json }}],
+        "icon": "mistral-vibe"
+      }{{ ',' if not loop.last else '' }}
 {% endif %}
 {% endfor %}
     ]

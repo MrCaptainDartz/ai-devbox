@@ -20,6 +20,7 @@ audit_expected_ports: >-
       + ([paseo_server_port | default(6767)] if paseo_server_enabled | default(false) else [])
       + ([paseo_bots_relay_port | default(6769)] if (paseo_server_enabled | default(false) and paseo_bots_plugin_enabled | default(false)) else [])
       + ([paseo_pi_bridge_port | default(6768)] if (devbox_msb_enabled | default(false) and paseo_server_enabled | default(false) and ('pi' in (devbox_agents | default(['pi'])))) else [])
+      + ([paseo_vibe_keyring_port | default(6770)] if (devbox_msb_enabled | default(false) and paseo_server_enabled | default(false) and ('mistral-vibe' in (devbox_agents | default(['pi'])))) else [])
       + (range(devbox_workspace_ssh_port_base | default(2300) | int,
                 (devbox_workspace_ssh_port_base | default(2300) | int) + (devbox_workspace_ssh_port_span | default(100) | int))
          | list if devbox_msb_enabled | default(false) else [])
@@ -31,7 +32,8 @@ audit_expected_ports: >-
 
 audit_units: >-
   {{ ([inference_gateway_service_name | default('inference-gateway')] if inference_gateway_enabled | default(true) else [])
-     + ([git_broker_service_name | default('git-broker-ssh')] if git_broker_enabled | default(false) else []) }}
+     + ([git_broker_service_name | default('git-broker-ssh')] if git_broker_enabled | default(false) else [])
+     + (['devbox-vibe-keyring'] if (devbox_msb_enabled | default(false) and paseo_server_enabled | default(false) and ('mistral-vibe' in (devbox_agents | default(['pi'])))) else []) }}
 
 audit_secret_dirs: >-
   {{ [inference_gateway_config_dir | default('/etc/inference-gateway'),

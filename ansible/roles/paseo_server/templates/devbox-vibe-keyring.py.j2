@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""Authenticated loopback OIDC token store for Mistral Vibe microVMs (backs Paseo's oidc_tokens.json)."""
+import base64
+import fcntl
+import hmac
+import http.server
+import json
+import os
+import tempfile
+import time
+
+HOST = "127.0.0.1"
+PORT = {{ paseo_vibe_keyring_port | default(6770) | int }}
+VIBE_DIR = {{ (paseo_server_user_home ~ "/.vibe") | to_json }}
+TOKENS_FILE = os.path.join(VIBE_DIR, "oidc_tokens.json")
+LOCK_FILE = os.path.join(VIBE_DIR, ".oidc_tokens.json.lock")
+ENTRY_KEY = "cli-oidc:v1:tokens"
+ALLOWED_ISSUERS = {"https://auth.mistral.ai", "https://auth.globalaegis.net"}
+MAX_BODY_BYTES = 32 * 1024
+MAX_TTL_S = 30 * 86400
+MAX_SKEW_S = 300
+
+with open({{ paseo_vibe_keyring_token_file | to_json }}, "r", encoding="utf-8") as _tf:
+    AUTH_TOKEN = _tf.read().strip()
+if not AUTH_TOKEN:
+    raise SystemExit("devbox-vibe-keyring: empty bearer token file")
+
+
+def _is_num(val: object) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def jwt_claims(token: str) -> dict | None:
+    parts = token.split(".")
+    if len(parts) != 3 or not all(parts):
+        return None
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+        return claims if isinstance(claims, dict) else None
+    except Exception:
+        return None
+
+
+def parse_valid_token(raw: str, check_bounds: bool = False) -> dict | None:
+    try:
+        tok = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(tok, dict) or tok.get("version") != 1 or tok.get("issuer") not in ALLOWED_ISSUERS:
+        return None
+    if any(not isinstance(tok.get(f), str) or not tok[f] for f in ("client_id", "audience", "subject", "access_token", "id_token")):
+        return None
+    rt = tok.get("refresh_token")
+    if rt is not None and (not isinstance(rt, str) or not rt):
+        return None
+    exp = tok.get("expires_at")
+    if not _is_num(exp) or exp <= 0:
+        return None
+    if check_bounds:
+        now = time.time()
+        claims = jwt_claims(tok["id_token"])
+        aud = claims.get("aud") if claims else None
+        iat = claims.get("iat") if claims else None
+        jwt_exp = claims.get("exp") if claims else None
+        if (
+            exp > now + MAX_TTL_S
+            or not claims
+            or claims.get("iss") != tok["issuer"]
+            or claims.get("sub") != tok["subject"]
+            or (aud != tok["client_id"] and not (isinstance(aud, list) and tok["client_id"] in aud))
+            or not _is_num(iat) or iat <= 0 or iat > now + MAX_SKEW_S
+            or not _is_num(jwt_exp) or jwt_exp <= now or jwt_exp > now + MAX_TTL_S
+        ):
+            return None
+    return tok
+
+
+def is_older(candidate: dict, current: dict) -> bool:
+    c_iat = (jwt_claims(candidate["id_token"]) or {}).get("iat")
+    cur_iat = (jwt_claims(current["id_token"]) or {}).get("iat")
+    if _is_num(c_iat) and _is_num(cur_iat) and c_iat != cur_iat:
+        return float(c_iat) < float(cur_iat)
+    return float(candidate["expires_at"]) < float(current["expires_at"])
+
+
+def with_store(fn):
+    os.makedirs(VIBE_DIR, mode=0o700, exist_ok=True)
+    with open(LOCK_FILE, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            store = {"version": 1, "entries": {}}
+            try:
+                with open(TOKENS_FILE, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                if isinstance(data, dict) and data.get("version") == 1 and isinstance(data.get("entries"), dict):
+                    store = data
+            except Exception:
+                pass
+            return fn(store)
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def save_store(data: dict) -> None:
+    fd, tmp = tempfile.mkstemp(prefix=".oidc_tokens.", suffix=".tmp", dir=VIBE_DIR)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, TOKENS_FILE)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, code: int, body: bytes = b"") -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def _check_oidc_auth(self) -> bool:
+        if self.path != "/oidc":
+            self._send(404)
+            return False
+        hdr = self.headers.get("Authorization", "")
+        if not hdr.startswith("Bearer ") or not hmac.compare_digest(hdr[7:], AUTH_TOKEN):
+            self._send(401)
+            return False
+        return True
+
+    def do_GET(self) -> None:
+        if self.path == "/health":
+            self._send(200, b'{"ok":true}')
+            return
+        if not self._check_oidc_auth():
+            return
+        entry = with_store(lambda s: s["entries"].get(ENTRY_KEY))
+        self._send(200, entry.encode("utf-8")) if isinstance(entry, str) and entry else self._send(404)
+
+    def do_PUT(self) -> None:
+        if not self._check_oidc_auth():
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self._send(400)
+            return
+        if length <= 0 or length > MAX_BODY_BYTES:
+            self._send(413 if length > MAX_BODY_BYTES else 400)
+            return
+        try:
+            raw = self.rfile.read(length).decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            self._send(400)
+            return
+        candidate = parse_valid_token(raw, check_bounds=True)
+        if candidate is None:
+            self._send(400)
+            return
+
+        def update(store: dict) -> int:
+            existing_raw = store["entries"].get(ENTRY_KEY)
+            existing = parse_valid_token(existing_raw) if isinstance(existing_raw, str) else None
+            # Only host login creates a session; microVMs may only refresh the same account.
+            if existing is None or any(candidate[k] != existing[k] for k in ("issuer", "client_id", "audience", "subject")):
+                return 403
+            if is_older(candidate, existing):
+                return 409
+            store["entries"][ENTRY_KEY] = raw
+            save_store(store)
+            return 200
+
+        self._send(with_store(update))
+
+    def do_DELETE(self) -> None:
+        # MicroVMs cannot wipe the host session; use `sudo devbox-vibe-login` on the host instead.
+        if self._check_oidc_auth():
+            self._send(204)
+
+
+if __name__ == "__main__":
+    http.server.ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()

@@ -65,11 +65,13 @@ RUN set -eu; cd /tmp; \
     ln -sf /opt/ansible-lint/bin/ansible-lint /usr/local/bin/ansible-lint; \
     ln -sf /opt/ansible-lint/bin/ansible-playbook /usr/local/bin/ansible-playbook
 
-# Latest coding agents (selected via build-args INSTALL_PI / INSTALL_AGY).
+# Latest coding agents (selected via build-args INSTALL_PI / INSTALL_AGY / INSTALL_VIBE).
 ARG INSTALL_PI=1
 ARG INSTALL_AGY=0
+ARG INSTALL_VIBE=0
 # settings.json is templated by Ansible into /var/lib/devbox/images/workspace/src (reused by devbox-image-refresh).
 COPY settings.json /tmp/settings.json
+COPY devbox_vibe_keyring.py /tmp/devbox_vibe_keyring.py
 RUN set -eu; \
     : > /etc/devbox-agents; \
     if [ "${INSTALL_PI}" = "1" ]; then \
@@ -99,7 +101,30 @@ RUN set -eu; \
       chmod 700 /root/.gemini /root/.gemini/antigravity-cli; \
       echo antigravity >> /etc/devbox-agents; \
     fi; \
-    rm -f /tmp/settings.json
+    if [ "${INSTALL_VIBE}" = "1" ]; then \
+      uv_ver="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/astral-sh/uv/releases/latest" | sed 's|.*/tag/v\?||')"; \
+      uv_asset="uv-x86_64-unknown-linux-gnu.tar.gz"; \
+      uv_base="https://github.com/astral-sh/uv/releases/download/${uv_ver}"; \
+      curl -fsSL --retry 3 -o "/tmp/${uv_asset}" "${uv_base}/${uv_asset}"; \
+      curl -fsSL --retry 3 -o "/tmp/${uv_asset}.sha256" "${uv_base}/${uv_asset}.sha256"; \
+      (cd /tmp && sha256sum -c --quiet "${uv_asset}.sha256"); \
+      tar -xzf "/tmp/${uv_asset}" -C /usr/local/bin --strip-components=1; \
+      rm -f "/tmp/${uv_asset}" "/tmp/${uv_asset}.sha256"; \
+      UV_TOOL_DIR=/opt/vibe-tools UV_TOOL_BIN_DIR=/usr/local/bin UV_PYTHON_INSTALL_DIR=/opt/vibe-python \
+        /usr/local/bin/uv tool install --python 3.14 --compile-bytecode --quiet mistral-vibe; \
+      /usr/local/bin/uv cache clean; \
+      vibe_site="$(/opt/vibe-tools/mistral-vibe/bin/python -c 'import site; print(site.getsitepackages()[0])')"; \
+      install -D -m 0644 /tmp/devbox_vibe_keyring.py "${vibe_site}/devbox_vibe_keyring.py"; \
+      /opt/vibe-tools/mistral-vibe/bin/python -m compileall -q "${vibe_site}/devbox_vibe_keyring.py"; \
+      mkdir -p /root/.config/python_keyring /root/.vibe; \
+      chmod 700 /root/.vibe; \
+      printf '[backend]\ndefault-keyring=devbox_vibe_keyring.DevboxVibeKeyring\n' > /root/.config/python_keyring/keyringrc.cfg; \
+      printf '{"version": 1, "mechanism": "oidc", "source": "explicit", "ignore_shell_api_key": true}\n' > /root/.vibe/auth_mechanism.json; \
+      printf 'theme = "auto"\n' > /root/.vibe/config.toml; \
+      chmod 600 /root/.vibe/auth_mechanism.json /root/.vibe/config.toml; \
+      echo mistral-vibe >> /etc/devbox-agents; \
+    fi; \
+    rm -f /tmp/settings.json /tmp/devbox_vibe_keyring.py
 
 # Pi models.json is mounted read-only from /etc/devbox/pi-models.json at microVM creation.
 COPY devbox-warmup.sh /usr/local/bin/devbox-warmup

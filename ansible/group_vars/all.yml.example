@@ -24,6 +24,7 @@ paseo_server_node_sha256: "e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b6
 # - paseo_bots_plugin_enabled: @oliexe/paseo-bots plugin (relay pinned to a fixed loopback port).
 paseo_native_bot_enabled: true
 paseo_pi_bridge_port: 6768
+paseo_vibe_keyring_port: 6770
 paseo_bots_plugin_enabled: false
 paseo_bots_version: "0.15.0"
 paseo_bots_relay_port: 6769
@@ -44,10 +45,11 @@ paseo_server_hostnames:
 
 devbox_msb_enabled: true
 devbox_msb_version: "0.8.7"
-# Coding agents installed on the host + workspace image (supported: pi, antigravity).
+# Coding agents installed on the host + workspace image (supported: pi, antigravity, mistral-vibe).
 devbox_agents:
   - pi
   - antigravity
+#  - mistral-vibe
 devbox_workspace_lan_enabled: true
 devbox_workspace_idle_stop_hours: 4
 # Optional resource & capacity overrides (defaults shown):

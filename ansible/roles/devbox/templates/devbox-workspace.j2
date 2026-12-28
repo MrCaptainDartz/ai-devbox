@@ -41,6 +41,8 @@ HOST_ALIAS=host.microsandbox.internal
 TOKEN_DIR=/etc/devbox
 PI_ENABLED={{ '1' if ('pi' in (devbox_agents | default(['pi']))) else '0' }}
 AGY_ENABLED={{ '1' if ('antigravity' in (devbox_agents | default(['pi']))) else '0' }}
+VIBE_ENABLED={{ '1' if ('mistral-vibe' in (devbox_agents | default(['pi']))) else '0' }}
+VIBE_KEYRING_PORT={{ paseo_vibe_keyring_port | default(6770) | int if ((paseo_server_enabled | default(false)) and ('mistral-vibe' in (devbox_agents | default(['pi'])))) else 0 }}
 PI_MODELS_FILE=/etc/devbox/pi-models.json
 AGY_AUTH_DIR={{ devbox_agy_auth_dir | quote }}
 MSB_NETWORK_CONFIG={{ devbox_msb_network_config | quote }}
@@ -465,6 +467,7 @@ cmd_create() {
   local -a msb_mounts=() secret_args=() docker_args=() dns_args=(--dns-nameserver 127.0.0.53)
   local cpus="$CPUS" mem_mb="$MEMORY_MB" no_rebind=0
   local rules="allow@public,allow@host:tcp:{{ inference_gateway_port | default(4000) }},allow@dns"
+  [ "$VIBE_KEYRING_PORT" -gt 0 ] && rules="$rules,allow@host:tcp:$VIBE_KEYRING_PORT"
 
   if [ "$mode" = "bot" ]; then
     if [ -z "$bot_dir" ]; then
@@ -1009,6 +1012,16 @@ cmd_doctor() {
     local agy_found=0 af
     for af in "$AGY_AUTH_DIR"/antigravity-oauth-token*; do [ -r "$af" ] && agy_found=1; done
     [ "$agy_found" = 1 ] && say "  credentials present in $AGY_AUTH_DIR" || say "  no credentials in $AGY_AUTH_DIR (run 'sudo devbox-agy-login')"
+  fi
+  if [ "$VIBE_ENABLED" = "1" ]; then
+    say "mistral-vibe:"
+    if [ "$VIBE_KEYRING_PORT" -le 0 ]; then
+      say "  keyring service disabled (Paseo disabled)"
+    elif ss -H -ltn "src = 127.0.0.1 and sport = :$VIBE_KEYRING_PORT" 2>/dev/null | grep -q .; then
+      say "  keyring service listening on 127.0.0.1:$VIBE_KEYRING_PORT"
+    else
+      say "  keyring service NOT listening on 127.0.0.1:$VIBE_KEYRING_PORT"
+    fi
   fi
   say "network config:"
   if [ -r "$MSB_NETWORK_CONFIG" ]; then

@@ -1,0 +1,27 @@
+[Unit]
+Description=Devbox Mistral Vibe OIDC keyring service
+After=local-fs.target
+
+[Service]
+Type=simple
+User={{ paseo_server_user }}
+Group={{ paseo_server_user }}
+ExecStart=/usr/local/bin/devbox-vibe-keyring
+Restart=on-failure
+RestartSec=2
+ProtectSystem=strict
+ReadWritePaths={{ paseo_server_user_home }}/.vibe
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+UMask=0077
+MemoryMax=128M
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target

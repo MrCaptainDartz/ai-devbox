@@ -18,6 +18,7 @@ paseo_server_pi_version: "latest"
 devbox_agents:
   - pi
 paseo_server_agy_bin: /usr/local/bin/agy
+paseo_server_vibe_bin: /usr/local/bin/vibe
 
 paseo_server_direct_cidrs: []
 paseo_server_listen_list: "{{ ('0.0.0.0:' if ((paseo_server_direct_cidrs | default([], true)) | length > 0) else '127.0.0.1:') ~ (paseo_server_port | string) }}"
@@ -36,6 +37,9 @@ paseo_server_bot_root: "{{ paseo_server_user_home }}/bot"
 paseo_bots_plugin_enabled: false
 paseo_bots_relay_port: 6769
 paseo_pi_bridge_port: 6768
+paseo_vibe_keyring_port: 6770
+paseo_vibe_keyring_token_file: "{{ paseo_server_config_dir }}/vibe-keyring.token"
+devbox_vibe_login_cmd_file: "{{ playbook_dir }}/output/devbox-vibe-login.txt"
 paseo_bots_version: "0.15.0"
 paseo_bots_package: "npm:@oliexe/paseo-bots@{{ paseo_bots_version }}"
 paseo_bots_host_dir: "{{ paseo_server_user_home }}/bots"

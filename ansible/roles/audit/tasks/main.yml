@@ -633,6 +633,41 @@
     - paseo_server_enabled | default(false)
     - "'pi' in (devbox_agents | default(['pi']))"
 
+- name: Verify devbox-vibe-keyring listens on loopback and enforces Bearer authentication
+  when:
+    - devbox_msb_enabled | default(false)
+    - paseo_server_enabled | default(false)
+    - "'mistral-vibe' in (devbox_agents | default(['pi']))"
+  block:
+    - name: Probe devbox-vibe-keyring listener, auth enforcement, and token file permissions
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -u
+          port={{ paseo_vibe_keyring_port | default(6770) | int }}
+          tf={{ paseo_vibe_keyring_token_file | default((paseo_server_config_dir | default('/etc/paseo')) ~ '/vibe-keyring.token') | quote }}
+          listen=$(ss -H -ltn "src = 127.0.0.1 and sport = :${port}" 2>/dev/null | wc -l)
+          unauth=$(curl -sS -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${port}/oidc" || echo err)
+          bad=$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer invalid' "http://127.0.0.1:${port}/oidc" || echo err)
+          valid=$([ -r "$tf" ] && printf 'header = "Authorization: Bearer %s"\n' "$(tr -d '\r\n' < "$tf")" | curl -sS -m 5 -K - -o /dev/null -w '%{http_code}' "http://127.0.0.1:${port}/oidc" || echo err)
+          tstat=$(stat -c '%a %U:%G' "$tf" 2>/dev/null || echo missing)
+          printf '%s|%s|%s|%s|%s\n' "$listen" "$unauth" "$bad" "$valid" "$tstat"
+      register: audit_vibe_keyring
+      changed_when: false
+
+    - name: Assert devbox-vibe-keyring is listening, authenticated, and token file is restricted to paseo
+      vars:
+        _p: "{{ (audit_vibe_keyring.stdout | trim).split('|') }}"
+        _u: "{{ paseo_server_user | default(audit_dev_name) }}"
+      ansible.builtin.assert:
+        that:
+          - (_p[0] | int) > 0
+          - _p[1] == '401'
+          - _p[2] == '401'
+          - _p[3] in ['200', '404']
+          - _p[4] == ('600 ' ~ _u ~ ':' ~ _u)
+        fail_msg: "devbox-vibe-keyring audit failed: {{ audit_vibe_keyring.stdout | trim }}."
+
 - name: Check sandbox home permissions are traverse-only (0710)
   ansible.builtin.command:
     cmd: "stat -c %a /home/{{ audit_sandbox_user }}"

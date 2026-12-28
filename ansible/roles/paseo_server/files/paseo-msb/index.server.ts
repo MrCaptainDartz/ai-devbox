@@ -46,9 +46,14 @@ const {
 } = RUNTIME_CONFIG;
 const PI_ENABLED = (ENABLED_AGENTS as readonly string[]).includes("pi");
 const AGY_ENABLED = (ENABLED_AGENTS as readonly string[]).includes("antigravity");
+const VIBE_ENABLED = (ENABLED_AGENTS as readonly string[]).includes("mistral-vibe");
 const DEFAULT_MODEL = MODEL_ALIASES[0] ?? "fast-cloud";
 const OTHER_MODELS = MODEL_ALIASES.slice(1);
-const DEFAULT_WORKER_PROVIDER = PI_ENABLED ? `pi/devbox/${DEFAULT_MODEL}` : "antigravity";
+const DEFAULT_WORKER_PROVIDER = PI_ENABLED
+  ? `pi/devbox/${DEFAULT_MODEL}`
+  : AGY_ENABLED ? "antigravity"
+    : VIBE_ENABLED ? "mistral-vibe"
+      : `pi/devbox/${DEFAULT_MODEL}`;
 const IMPORT_BIN = "/usr/local/bin/devbox-import";
 const PROJECTS_ROOT = resolve(RUNTIME_CONFIG.projectsRoot);
 const NATIVE_BOT_ENABLED = Boolean(RUNTIME_CONFIG.nativeBotEnabled);
@@ -313,6 +318,55 @@ const guestCwdFor = (record: SandboxRecord, cwd: string): string => {
   if (realCwd.startsWith(`${realRoot}/`)) return `${record.projectRoot}${realCwd.slice(realRoot.length)}`;
   return cwd;
 };
+
+// Pre-warm Vibe Python/EPT pages and first-session caches within the remaining hook budget (< 30 s).
+async function warmupVibeAcp(record: SandboxRecord, hookStartedAt: number): Promise<void> {
+  if (!VIBE_ENABLED) return;
+  const budgetMs = Math.min(14_000, 26_000 - (Date.now() - hookStartedAt));
+  if (budgetMs < 4_000) return;
+  await new Promise<void>((done) => {
+    let settled = false, sentSession = false, buf = "";
+    let grace: ReturnType<typeof setTimeout> | null = null;
+    const finish = (kill = true) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (grace) clearTimeout(grace);
+      if (kill) { try { proc.kill("SIGTERM"); } catch {} }
+      done();
+    };
+    const proc = spawn(WRAP_BIN, ["agent", record.mode, record.instance, String(record.port), record.projectRoot, "-", "vibe-acp"], {
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+    const timer = setTimeout(() => finish(true), budgetMs);
+    proc.once("error", () => finish(true));
+    proc.once("exit", () => finish(false));
+    proc.stdin.on("error", () => finish(true));
+    const send = (obj: Record<string, unknown>) => {
+      if (!settled && !proc.stdin.destroyed) { try { proc.stdin.write(`${JSON.stringify(obj)}\n`); } catch { finish(true); } }
+    };
+    proc.stdout.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      for (let nl; (nl = buf.indexOf("\n")) !== -1; ) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        let id: number | undefined;
+        try { id = (JSON.parse(line) as { id?: number }).id; } catch {}
+        if (!sentSession && id === 1) {
+          sentSession = true;
+          send({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: record.projectRoot, mcpServers: [] } });
+        } else if (id === 2) {
+          try { proc.stdin.end(); } catch {}
+          // Let vibe-acp exit cleanly on EOF before falling back to SIGTERM.
+          grace ??= setTimeout(() => finish(true), 500);
+          return;
+        }
+      }
+    });
+    send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "paseo-msb-warmup", version: "0" } } });
+  });
+}
 
 const buildWrap = (kind: "agent" | "terminal" | "command", record: SandboxRecord, cwd: string, disableAskQuestions = false): PluginLaunchWrap => {
   const wrapMode = record.mode;
@@ -852,6 +906,7 @@ export default function contribute(server: PluginServerContext) {
     server.handle(stopPreviewRpc, async (input) => ({ stopped: stopPreviewById(input.id) })),
 
     server.addHook("workspace.create.before", async ({ request }, { paseo }) => {
+      const hookStartedAt = Date.now();
       let sourcePath: string | null = null;
       let projectId: string | undefined;
       let requestedBranch: string | undefined;
@@ -886,6 +941,7 @@ export default function contribute(server: PluginServerContext) {
         const state = readState();
         state[record.projectRoot] = record;
         writeState(state);
+        await warmupVibeAcp(record, hookStartedAt);
         // Path lies under ~/.paseo/workspaces -> _scratch so Paseo keeps projectId=null without managing host rm.
         return {
           ...request,
@@ -1033,6 +1089,7 @@ export default function contribute(server: PluginServerContext) {
       const state = readState();
       state[record.projectRoot] = record;
       writeState(state);
+      await warmupVibeAcp(record, hookStartedAt);
 
       return {
         ...request,
@@ -1060,7 +1117,8 @@ export default function contribute(server: PluginServerContext) {
       if (live.mode === "worker") return { ...request, wrap };
       const altProviders: string[] = [
         ...(PI_ENABLED ? OTHER_MODELS.map((m) => `pi/devbox/${m}`) : []),
-        ...(AGY_ENABLED && PI_ENABLED ? ["antigravity"] : []),
+        ...(AGY_ENABLED && DEFAULT_WORKER_PROVIDER !== "antigravity" ? ["antigravity"] : []),
+        ...(VIBE_ENABLED && DEFAULT_WORKER_PROVIDER !== "mistral-vibe" ? ["mistral-vibe"] : []),
       ];
       const otherModelsHint = altProviders.length ? ` (other providers/models: ${altProviders.join(", ")})` : "";
       const delegateHint = LAN_ENABLED

@@ -1,0 +1,32 @@
+#!/bin/bash
+# Interactive host login for Mistral Vibe CLI (OIDC device-code); microVMs use devbox-vibe-keyring.
+set -euo pipefail
+[ "$(id -u)" -eq 0 ] || { echo "devbox-vibe-login: run with sudo" >&2; exit 1; }
+
+PASEO_USER={{ paseo_server_user | default(dev_name | default('paseo')) | quote }}
+PASEO_HOME={{ paseo_server_user_home | default('/home/' ~ (paseo_server_user | default(dev_name | default('paseo')))) | quote }}
+VIBE_BIN={{ paseo_server_vibe_bin | default('/usr/local/bin/vibe') | quote }}
+TOKENS_FILE="${PASEO_HOME}/.vibe/oidc_tokens.json"
+
+case "${1:-}" in
+  --status)
+    if sudo -u "$PASEO_USER" -H test -f "$TOKENS_FILE"; then
+      sudo -u "$PASEO_USER" -H /usr/bin/python3 - "$TOKENS_FILE" <<'PY'
+import json, sys, time
+try:
+    rem = int(float(json.loads(json.load(open(sys.argv[1]))["entries"]["cli-oidc:v1:tokens"])["expires_at"]) - time.time())
+    print(f"Mistral Vibe OIDC session active (access token expires in {rem // 60}m)" if rem > 0 else f"Mistral Vibe OIDC access token expired {-rem // 60}m ago (refreshable or re-run 'sudo devbox-vibe-login')")
+except Exception:
+    print(f"Mistral Vibe OIDC file unreadable/invalid: {sys.argv[1]} (run 'sudo devbox-vibe-login')")
+PY
+    else
+      echo "Mistral Vibe not signed in (run 'sudo devbox-vibe-login')"
+    fi
+    ;;
+  --help|-h) echo "usage: sudo devbox-vibe-login [--status]" ;;
+  "")
+    (cd "$PASEO_HOME" && sudo -u "$PASEO_USER" -H env -u SSH_CONNECTION -u SSH_CLIENT -u SSH_TTY VIBE_TOKEN_STORE=file "$VIBE_BIN" --setup)
+    echo "devbox-vibe-login: done. MicroVMs read/refresh this OIDC session via devbox-vibe-keyring."
+    ;;
+  *) echo "usage: sudo devbox-vibe-login [--status]" >&2; exit 2 ;;
+esac

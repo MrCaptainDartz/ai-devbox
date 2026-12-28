@@ -106,7 +106,7 @@ trap rollback EXIT
 
 usage() {
   cat >&2 <<'USAGE'
-usage: devbox-workspace create [--mode <worker|full|bot>] [--lan-allow <rule>]... (--scratch | [--bot-name <slug>] --forge <name|public|none> (--repo <owner/name> | --url <https-url>) [--branch <name>] [--sha <commit>]) --instance <slug>
+usage: devbox-workspace create [--mode <worker|full|bot>] [--memory-gb <GB>] [--lan-allow <rule>]... (--scratch | [--bot-name <slug>] --forge <name|public|none> (--repo <owner/name> | --url <https-url>) [--branch <name>] [--sha <commit>]) --instance <slug>
        devbox-workspace archive|destroy|suspend|resume <instance>
        devbox-workspace import --forge <name> --repo <owner/name> | cleanup-import <slug>
        devbox-workspace ls [--json] | prune [--apply] | doctor | exec <instance> -- <cmd...>
@@ -312,11 +312,13 @@ json_connection() {
     --arg port "$(meta_get .port "$dir")" --arg root "$(meta_get .projectRoot "$dir")" \
     --arg sessions "$(meta_get .sessionsDir "$dir")" --arg key "$(meta_get .keyFile "$dir")" \
     --argjson lan "$(jq -c '.lanAllow // []' "$dir/meta.json")" \
+    --argjson mem "$(jq -c '.memoryMb // null' "$dir/meta.json")" \
     '{instance: $instance, mode: $mode, forge: $forge, repo: $repo, url: $url, branch: $branch,
       projectRoot: $root, sessionsDir: $sessions,
       connection: {type: "ssh", host: {{ devbox_workspace_ssh_host | to_json }}, port: ($port | tonumber),
                    username: "root", identityFile: $key, identitiesOnly: true}}
-     + (if ($lan | length) > 0 then {lanAllow: $lan} else {} end)'
+     + (if ($lan | length) > 0 then {lanAllow: $lan} else {} end)
+     + (if $mem != null then {memoryMb: $mem} else {} end)'
 }
 
 checkout_branch() {
@@ -339,11 +341,12 @@ checkout_branch() {
 }
 
 cmd_create() {
-  local mode="worker" forge="" repo="" url="" branch="" sha="" instance="" bot_name_arg="" bot_dir="" scratch=0
+  local mode="worker" forge="" repo="" url="" branch="" sha="" instance="" bot_name_arg="" bot_dir="" mem_gb_arg="" scratch=0
   local -a lan_allow=()
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --mode) mode="${2:-}"; shift 2 ;;
+      --memory-gb) mem_gb_arg="${2:-}"; shift 2 ;;
       --lan-allow) lan_allow+=("${2:-}"); shift 2 ;;
       --bot-name) bot_name_arg="${2:-}"; shift 2 ;;
       --scratch) scratch=1; shift ;;
@@ -362,6 +365,23 @@ cmd_create() {
   instance_ok "$instance" || die "instance must match [a-z0-9][a-z0-9-]*" 2
   [ -z "$sha" ] || sha_ok "$sha" || die "sha must be 7 to 40 lowercase hex characters" 2
   [ -r "$MSB_NETWORK_CONFIG" ] || die "missing msb network config $MSB_NETWORK_CONFIG" 3
+
+  local host_gb max_gb mem_override_mb=""
+  if [ "$mode" != "bot" ]; then
+    host_gb="$(host_mem_gb)"
+    max_gb=$(( host_gb > 4 ? host_gb - 2 : 2 ))
+    if [ -n "$mem_gb_arg" ]; then
+      [[ "$mem_gb_arg" =~ ^[1-9][0-9]{0,3}$ ]] || die "--memory-gb must be a positive integer in GiB (got '$mem_gb_arg')" 2
+      if [ "$mem_gb_arg" -lt 2 ] || [ "$mem_gb_arg" -gt "$max_gb" ]; then
+        die "--memory-gb ${mem_gb_arg} must be between 2 and ${max_gb} GiB on this ${host_gb} GiB host" 2
+      fi
+      mem_override_mb=$(( mem_gb_arg * 1024 ))
+    elif [ "$MEMORY_MB" -gt $(( max_gb * 1024 )) ]; then
+      mem_override_mb=$(( max_gb * 1024 ))
+    fi
+  elif [ -n "$mem_gb_arg" ]; then
+    die "--memory-gb is only valid with worker or full" 2
+  fi
 
   local lan_allow_json="[]"
   if [ -n "${lan_allow[0]:-}" ]; then
@@ -465,7 +485,7 @@ cmd_create() {
   exec 8>&-
 
   local -a msb_mounts=() secret_args=() docker_args=() dns_args=(--dns-nameserver 127.0.0.53)
-  local cpus="$CPUS" mem_mb="$MEMORY_MB" no_rebind=0
+  local cpus="$CPUS" mem_mb="${mem_override_mb:-$MEMORY_MB}" no_rebind=0
   local rules="allow@public,allow@host:tcp:{{ inference_gateway_port | default(4000) }},allow@dns"
   [ "$VIBE_KEYRING_PORT" -gt 0 ] && rules="$rules,allow@host:tcp:$VIBE_KEYRING_PORT"
 
@@ -612,11 +632,11 @@ CONF
         --arg sha "$sha" --arg instance "$instance" --arg port "$port" \
         --arg root "$guest_root" --arg sessions "$sessions" --arg key "$ENDPOINT_KEY" --arg dir "$dir" \
         --arg tree_dir "$tree_dir" --arg image "$IMAGE" --arg image_digest "${image_digest:-unknown}" \
-        --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg mem_mb "$mem_mb" \
         --argjson lan "$lan_allow_json" \
         '{repo: $repo, mode: $mode, forge: $forge, url: $url, branch: $branch, sha: $sha, instance: $instance,
-          port: ($port | tonumber), projectRoot: $root, sessionsDir: $sessions, keyFile: $key, dir: $dir,
-          created: $created, image: $image, imageDigest: $image_digest}
+          port: ($port | tonumber), memoryMb: ($mem_mb | tonumber), projectRoot: $root, sessionsDir: $sessions,
+          keyFile: $key, dir: $dir, created: $created, image: $image, imageDigest: $image_digest}
          + (if ($tree_dir | length) > 0 then {treeDir: $tree_dir} else {} end)
          + (if ($lan | length) > 0 then {lanAllow: $lan} else {} end)' \
     > "$dir/meta.json.tmp" && mv -f "$dir/meta.json.tmp" "$dir/meta.json"
@@ -693,6 +713,7 @@ assert_not_creating() {
   fi
 }
 
+host_mem_gb() { awk '/^MemTotal:/ { print int(($2 + 524288) / 1048576); exit }' /proc/meminfo; }
 avail_mem_mb() { awk '/^MemAvailable:/ { print int($2 / 1024); exit }' /proc/meminfo; }
 avail_disk_gb() {
   local p1="$ROOT" p2="$MSB_HOME"; [ -d "$p1" ] || p1="/"; [ -d "$p2" ] || p2="/"
@@ -719,7 +740,7 @@ archived_evictable() {
   [ -n "$out" ] && printf '%s\n' "$out"
 }
 
-# Caller must hold flock 8 on $LOCK_FILE; reserves 1 GiB startup RAM per concurrent creation in flight.
+# Caller must hold flock 8; demand-paged overcommit is intentional, guarded by MIN_FREE_MEM_MB + 1 GiB/creating.
 assert_host_mem() {
   [ "$MIN_FREE_MEM_MB" -gt 0 ] || return 0
   local free_mb creating=0 m cpid

@@ -26,7 +26,7 @@ import {
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState, useCallback, type ReactNode } from "react";
 import { KeyboardAvoidingView, Modal as RNModal, Platform, Pressable, Text, useWindowDimensions, View } from "react-native";
-import { BOTS_PLUGIN_ROOTS, LAN_ENABLED, WORK_ROOT } from "./shared/config";
+import { BOTS_PLUGIN_ROOTS, LAN_ENABLED, WORK_ROOT, WORKER_MEMORY_DEFAULT_GB, WORKER_MEMORY_PRESETS_GB } from "./shared/config";
 import { sanitizeBranchName } from "./shared/git";
 import { listLanRequestsRpc, parseLanRules, resolveLanRequestRpc, validateLanRules, type LanApprovalRequest } from "./shared/lan";
 import { listPreviewsRpc, startPreviewRpc, stopPreviewRpc } from "./shared/previews";
@@ -331,6 +331,38 @@ function EditorActions({ c, saving, left, onCancel, onApply, mobile }: {
   );
 }
 
+function ChoiceRow({ c, icon, iconColor, label, description, selected, disabled, mobile, accessibilityLabel, onPress }: {
+  c: Colors; icon: string; iconColor: string; label: string; description?: string;
+  selected: boolean; disabled: boolean; mobile: boolean; accessibilityLabel: string; onPress: () => void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      disabled={disabled}
+      onPress={onPress}
+      style={({ pressed }) => ({
+        flexDirection: "row",
+        alignItems: "center",
+        gap: mobile ? 10 : 8,
+        paddingHorizontal: mobile ? 12 : 8,
+        paddingVertical: mobile ? 11 : 7,
+        borderRadius: mobile ? 10 : 8,
+        backgroundColor: selected || pressed ? c.surface2 : "transparent",
+      })}
+    >
+      <Icon name={icon} size={mobile ? 16 : 14} color={iconColor} />
+      <View style={{ flex: 1, gap: 2 }}>
+        <Text style={{ color: selected ? c.foreground : c.foregroundMuted, fontSize: mobile ? 14 : 12, fontWeight: selected ? "600" : "500" }}>
+          {label}
+        </Text>
+        {mobile && description ? <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{description}</Text> : null}
+      </View>
+      {selected ? <Icon name="Check" size={mobile ? 16 : 13} color={c.foregroundMuted} /> : null}
+    </Pressable>
+  );
+}
+
 function SandboxProfileField({ theme, layout }: PluginNewWorkspaceItemProps) {
   const c = theme.colors;
   const nw = useNewWorkspace();
@@ -397,43 +429,19 @@ function SandboxProfileField({ theme, layout }: PluginNewWorkspaceItemProps) {
           {options.map((option) => {
             const selected = option.value === value;
             return (
-              <Pressable
+              <ChoiceRow
                 key={option.value}
-                accessibilityRole="button"
-                accessibilityLabel={`${option.label}: ${option.description}`}
+                c={c}
+                icon={option.icon}
+                iconColor={option.warning ? yellow : selected ? c.foreground : c.foregroundMuted}
+                label={option.label}
+                description={option.description}
+                selected={selected}
                 disabled={saving}
+                mobile={isMobile}
+                accessibilityLabel={`${option.label}: ${option.description}`}
                 onPress={() => void selectProfile(option.value)}
-                style={({ pressed }) => ({
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: isMobile ? 10 : 8,
-                  paddingHorizontal: isMobile ? 12 : 8,
-                  paddingVertical: isMobile ? 11 : 7,
-                  borderRadius: isMobile ? 10 : 8,
-                  backgroundColor: selected || pressed ? c.surface2 : "transparent",
-                })}
-              >
-                <Icon
-                  name={option.icon}
-                  size={isMobile ? 16 : 14}
-                  color={option.warning ? yellow : selected ? c.foreground : c.foregroundMuted}
-                />
-                <View style={{ flex: 1, gap: 2 }}>
-                  <Text
-                    style={{
-                      color: selected ? c.foreground : c.foregroundMuted,
-                      fontSize: isMobile ? 14 : 12,
-                      fontWeight: selected ? "600" : "500",
-                    }}
-                  >
-                    {option.label}
-                  </Text>
-                  {isMobile ? (
-                    <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{option.description}</Text>
-                  ) : null}
-                </View>
-                {selected ? <Icon name="Check" size={isMobile ? 16 : 13} color={c.foregroundMuted} /> : null}
-              </Pressable>
+              />
             );
           })}
         </AnchoredEditor>
@@ -637,6 +645,91 @@ function LanScopeField({ theme, layout }: PluginNewWorkspaceItemProps) {
   );
 }
 
+function MemoryLimitField({ theme, layout }: PluginNewWorkspaceItemProps) {
+  const c = theme.colors;
+  const nw = useNewWorkspace();
+  const toast = useToast();
+  const [saving, setSaving] = useState(false);
+  const editor = useAnchoredEditor(saving);
+  const isMobile = layout.compact || layout.platform !== "web";
+  const profile = resolveSelectedProfile(nw.project?.name, Boolean(nw.project), nw.metadata["paseo-msb.profile"]);
+  const raw = nw.metadata["paseo-msb.memoryGb"];
+  const validRaw = typeof raw === "number" && WORKER_MEMORY_PRESETS_GB.includes(raw) ? raw : undefined;
+  const value = validRaw ?? WORKER_MEMORY_DEFAULT_GB;
+  const custom = value !== WORKER_MEMORY_DEFAULT_GB;
+  const hidden = profile === "bot" || WORKER_MEMORY_PRESETS_GB.length <= 1;
+  const stale = raw !== undefined && raw !== null && (hidden || validRaw === undefined);
+
+  useEffect(() => {
+    if (!stale) return;
+    void nw.setMetadata({ "paseo-msb.memoryGb": null }).catch(() => {});
+  }, [nw.setMetadata, stale]);
+
+  if (hidden) return null;
+
+  const yellow = c.statusWarning ?? c.accent;
+  const selectMemory = async (gb: number) => {
+    if (saving) return;
+    setSaving(true);
+    try {
+      await nw.setMetadata({ "paseo-msb.memoryGb": gb === WORKER_MEMORY_DEFAULT_GB ? null : gb });
+      editor.close();
+    } catch (err) {
+      toast.error(errMsg(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <View ref={editor.triggerRef} collapsable={false} style={isMobile ? { flex: 1, minWidth: 0 } : undefined}>
+      {isMobile ? (
+        <MobileFieldTile
+          c={c}
+          icon="Cpu"
+          iconTint={custom ? yellow : c.foregroundMuted}
+          label={`${value}G`}
+          accentBorder={custom ? yellow : undefined}
+          accessibilityLabel={`MicroVM RAM: ${value} GB`}
+          onPress={editor.show}
+        />
+      ) : (
+        <PillButton
+          c={c}
+          icon="Cpu"
+          label={`${value}G`}
+          iconTint={custom ? yellow : c.foregroundMuted}
+          size="xs"
+          accessibilityLabel={`MicroVM RAM: ${value} GB`}
+          onPress={editor.show}
+        />
+      )}
+      {editor.open ? (
+        <AnchoredEditor c={c} title="MicroVM RAM" anchor={editor.anchor} sheet={isMobile} onClose={editor.dismiss}>
+          {WORKER_MEMORY_PRESETS_GB.map((gb) => {
+            const selected = gb === value;
+            const label = `${gb} GB${gb === WORKER_MEMORY_DEFAULT_GB ? " (default)" : ""}`;
+            return (
+              <ChoiceRow
+                key={gb}
+                c={c}
+                icon="Cpu"
+                iconColor={gb !== WORKER_MEMORY_DEFAULT_GB && selected ? yellow : selected ? c.foreground : c.foregroundMuted}
+                label={label}
+                selected={selected}
+                disabled={saving}
+                mobile={isMobile}
+                accessibilityLabel={label}
+                onPress={() => void selectMemory(gb)}
+              />
+            );
+          })}
+        </AnchoredEditor>
+      ) : null}
+    </View>
+  );
+}
+
 // Group sandbox controls in one row so mobile displays labeled tiles side by side instead of stacked thin bars.
 function SandboxControlsField(props: PluginNewWorkspaceItemProps) {
   const isMobile = props.layout.compact || props.layout.platform !== "web";
@@ -644,6 +737,7 @@ function SandboxControlsField(props: PluginNewWorkspaceItemProps) {
     <View style={{ flexDirection: "row", alignItems: isMobile ? "stretch" : "center", gap: isMobile ? 8 : 6 }}>
       <BranchNameField {...props} />
       <SandboxProfileField {...props} />
+      <MemoryLimitField {...props} />
       {LAN_ENABLED ? <LanScopeField {...props} /> : null}
     </View>
   );
@@ -756,9 +850,16 @@ function LanApprovalFooter({ agentId, host, theme }: PluginChatFooterItemProps) 
                 <Icon name="Network" size={15} color={c.statusWarning ?? c.accent} />
                 <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}>LAN workspace approval</Text>
               </View>
-              <Text style={{ color: c.foregroundMuted, fontSize: 12 }} numberOfLines={1}>
-                {req.project}{req.branch ? ` · ${req.branch}` : ""}
-              </Text>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1 }}>
+                <Text style={{ color: c.foregroundMuted, fontSize: 12, flexShrink: 1 }} numberOfLines={1}>
+                  {req.project}{req.branch ? ` · ${req.branch}` : ""}
+                </Text>
+                {req.memoryGb && req.memoryGb !== WORKER_MEMORY_DEFAULT_GB ? (
+                  <Text style={{ color: c.statusWarning ?? c.accent, fontSize: 12, fontWeight: "600", flexShrink: 0 }}>
+                    {req.memoryGb}G
+                  </Text>
+                ) : null}
+              </View>
             </View>
             <Text style={{ color: c.foreground, fontSize: 13 }}>{req.reason}</Text>
             <View style={{ gap: 4 }}>

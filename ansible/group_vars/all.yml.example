@@ -55,7 +55,8 @@ devbox_workspace_idle_stop_hours: 4
 # Optional resource & capacity overrides (defaults shown):
 # devbox_workspace_cpus: 4          # default: max(2, host vCPUs - 2)
 # devbox_workspace_bot_cpus: 2
-# devbox_workspace_memory_mb: 8192  # demand-paged ceiling per Worker
+# devbox_workspace_memory_mb: 4096  # default RAM per Worker (clamped to host RAM - 2 GiB)
+# devbox_workspace_memory_presets_gb: [4, 8, 12, 16, 32]  # selectable UI/tool presets (filtered to <= host RAM - 2 GiB)
 # devbox_workspace_bot_memory_mb: 2048
 # devbox_workspace_root_disk_gb: 32
 # devbox_workspace_docker_disk_gb: 32

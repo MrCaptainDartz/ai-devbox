@@ -24,7 +24,8 @@ devbox_workspace_unit_dir: "/home/{{ devbox_msb_dev_name }}/.config/systemd/user
 devbox_workspace_image: devbox/workspace:1
 devbox_workspace_cpus: "{{ [((ansible_facts['processor_vcpus'] | default(6)) | int) - 2, 2] | max }}"
 devbox_workspace_bot_cpus: "{{ devbox_workspace_cpus }}"
-devbox_workspace_memory_mb: 8192
+devbox_workspace_memory_mb: 4096
+devbox_workspace_memory_presets_gb: [4, 8, 12, 16, 32]
 devbox_workspace_bot_memory_mb: 2048
 devbox_workspace_root_disk_gb: 32
 devbox_workspace_docker_disk_gb: 32

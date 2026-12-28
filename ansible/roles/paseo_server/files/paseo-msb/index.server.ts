@@ -9,6 +9,7 @@ import { defineAgentTool, type PluginLaunchWrap, type PluginServerContext } from
 import { z } from "zod";
 import { RUNTIME_CONFIG } from "./server/config";
 import { registerOllamaUsageSource } from "./server/ollama-usage";
+import { WORKER_MEMORY_DEFAULT_GB, WORKER_MEMORY_PRESETS_GB } from "./shared/config";
 import { branchNameFromRef, sanitizeBranchName } from "./shared/git";
 import {
   listLanRequestsRpc,
@@ -79,6 +80,7 @@ interface SandboxRecord {
   repo: string;
   url?: string;
   branch: string;
+  memoryMb?: number;
   lanAllow?: string[];
   state?: string;
   archived?: boolean;
@@ -254,6 +256,7 @@ async function refreshSandboxState(): Promise<StateMap> {
         repo: item.repo,
         ...(item.url ? { url: item.url } : {}),
         branch: item.branch,
+        ...(typeof item.memoryMb === "number" && item.memoryMb > 0 ? { memoryMb: item.memoryMb } : {}),
         ...(Array.isArray(item.lanAllow) && item.lanAllow.length > 0 ? { lanAllow: item.lanAllow } : {}),
         ...(item.state ? { state: item.state } : {}),
         ...(item.archived ? { archived: true } : {}),
@@ -380,8 +383,30 @@ const sandboxMeta = (record: SandboxRecord) => ({
   sessionsDir: record.sessionsDir,
   repo: record.repo,
   branch: record.branch,
+  ...(record.memoryMb ? { memoryMb: record.memoryMb } : {}),
   ...(record.lanAllow?.length ? { lanAllow: record.lanAllow } : {}),
 });
+
+const formatMemGb = (mb: number | undefined): string =>
+  mb ? `${Math.round(mb / 1024)}G` : `${WORKER_MEMORY_DEFAULT_GB}G`;
+const memoryCliArgs = (gb: number | undefined): string[] =>
+  gb && gb !== WORKER_MEMORY_DEFAULT_GB ? ["--memory-gb", String(gb)] : [];
+
+function parseOptionalMemoryGb(raw: unknown): number | undefined {
+  if (raw === undefined || raw === null || raw === "") return undefined;
+  let gb: number | null = null;
+  if (typeof raw === "number" && Number.isInteger(raw)) {
+    gb = raw;
+  } else if (typeof raw === "string") {
+    const m = raw.trim().match(/^(\d+)[Gg]?$/);
+    if (m) gb = Number(m[1]);
+  }
+  if (gb === null || !WORKER_MEMORY_PRESETS_GB.includes(gb)) {
+    const preview = String(raw).slice(0, 64);
+    throw new Error(`[paseo-msb] Unsupported workspace memory '${preview}' (allowed on this host: ${WORKER_MEMORY_PRESETS_GB.map((g) => `${g}G`).join(", ")}).`);
+  }
+  return gb;
+}
 
 const toPreviewEntry = ({ proc: _proc, ...entry }: ActivePreview): PreviewEntry => entry;
 
@@ -719,7 +744,7 @@ async function reconcileDeletedPluginBots(isDisposed: () => boolean): Promise<vo
 async function createWorkerWorkspace(
   paseo: { workspaces: { create: (opts: Parameters<PluginServerContext["paseo"]["workspaces"]["create"]>[0]) => ReturnType<PluginServerContext["paseo"]["workspaces"]["create"]> } },
   sourcePath: string,
-  input: { branch?: string; baseBranch?: string; title?: string },
+  input: { branch?: string; baseBranch?: string; title?: string; memoryGb?: number },
   lanAllow: string[] = [],
 ) {
   const ws = await paseo.workspaces.create({
@@ -730,9 +755,13 @@ async function createWorkerWorkspace(
       ...(input.baseBranch ? { baseBranch: input.baseBranch } : {}),
     },
     ...(input.title ? { title: input.title } : {}),
-    metadata: { "paseo-msb.profile": "worker", ...(lanAllow.length ? { "paseo-msb.lanAllow": lanAllow } : {}) },
+    metadata: {
+      "paseo-msb.profile": "worker",
+      ...(input.memoryGb && input.memoryGb !== WORKER_MEMORY_DEFAULT_GB ? { "paseo-msb.memoryGb": input.memoryGb } : {}),
+      ...(lanAllow.length ? { "paseo-msb.lanAllow": lanAllow } : {}),
+    },
   });
-  const meta = (ws.metadata?.["paseo-msb"] as { instance?: string; branch?: string; repo?: string; lanAllow?: string[] } | undefined) ?? {};
+  const meta = (ws.metadata?.["paseo-msb"] as { instance?: string; branch?: string; repo?: string; memoryMb?: number; lanAllow?: string[] } | undefined) ?? {};
   return {
     workspaceId: ws.id,
     projectId: ws.projectId,
@@ -742,6 +771,7 @@ async function createWorkerWorkspace(
     instance: meta.instance ?? null,
     branch: meta.branch ?? input.branch ?? null,
     repo: meta.repo ?? null,
+    ...(meta.memoryMb ? { memoryMb: meta.memoryMb } : {}),
     ...(meta.lanAllow?.length ? { lanAllow: meta.lanAllow } : {}),
   };
 }
@@ -783,6 +813,9 @@ const syncProjectsTool = defineAgentTool({
   },
 });
 
+const WORKER_MEMORY_OPTIONS = WORKER_MEMORY_PRESETS_GB.map((gb) => `${gb}G`) as [string, ...string[]];
+const HIGHER_MEMORY_LABELS = WORKER_MEMORY_PRESETS_GB.slice(1).map((gb) => `'${gb}G'`);
+
 const createWorkspaceTool = defineAgentTool({
   name: "devbox_create_workspace",
   title: "Create Devbox MicroVM Workspace",
@@ -794,6 +827,14 @@ const createWorkspaceTool = defineAgentTool({
     branch: z.string().trim().min(1).max(120).optional().describe("New Git branch name for this workspace."),
     baseBranch: z.string().trim().min(1).max(120).optional().describe("Base branch, tag, or commit ref from the mirrored repo."),
     title: z.string().trim().min(1).max(120).optional().describe("Optional workspace title in Paseo."),
+    ...(HIGHER_MEMORY_LABELS.length > 0
+      ? {
+          memory: z
+            .enum(WORKER_MEMORY_OPTIONS)
+            .optional()
+            .describe(`Optional microVM RAM limit (default '${WORKER_MEMORY_DEFAULT_GB}G'). Only select ${HIGHER_MEMORY_LABELS.join(" / ")} for memory-heavy builds, monorepos, or Docker Compose stacks.`),
+        }
+      : {}),
     lanAllow: z
       .array(z.string().trim().min(1)).max(16).optional()
       .describe("Optional RFC1918 LAN allow rules (omit or [] for no LAN): 'private' or IP/CIDR, optionally with ':icmp' / ':icmpv4' / ':tcp' / ':udp' or ':(tcp|udp):<port[-port]>'. Triggers operator approval when non-empty."),
@@ -802,13 +843,16 @@ const createWorkspaceTool = defineAgentTool({
   async execute(input, { agent, paseo, notifications, signal }) {
     const resolved = await resolveImportedProject(input.project);
     if ("error" in resolved) return { isError: true, text: resolved.error };
+    const rawMem = (input as { memory?: string }).memory;
+    const memoryGb = rawMem ? Number.parseInt(rawMem, 10) : undefined;
+    const createOpts = { branch: input.branch, baseBranch: input.baseBranch, title: input.title, memoryGb };
 
     const proposedRules = input.lanAllow ? normalizeLanRules(input.lanAllow) : [];
     if (proposedRules.length === 0) {
       try {
-        const result = await createWorkerWorkspace(paseo, resolved.sourcePath, input);
+        const result = await createWorkerWorkspace(paseo, resolved.sourcePath, createOpts);
         return {
-          text: `Created isolated worker microVM workspace ${result.workspaceId} (branch=${result.branch ?? "auto"}, directory=${result.directory ?? "?"}). Launch an agent inside it with create_agent({ workspaceId: "${result.workspaceId}", title: "...", provider: "${DEFAULT_WORKER_PROVIDER}", initialPrompt: "..." }).`,
+          text: `Created isolated worker microVM workspace ${result.workspaceId} (branch=${result.branch ?? "auto"}, ram=${formatMemGb(result.memoryMb)}, directory=${result.directory ?? "?"}). Launch an agent inside it with create_agent({ workspaceId: "${result.workspaceId}", title: "...", provider: "${DEFAULT_WORKER_PROVIDER}", initialPrompt: "..." }).`,
           structuredContent: result,
         };
       } catch (err) {
@@ -838,7 +882,7 @@ const createWorkspaceTool = defineAgentTool({
 
       pendingLanRequests.set(reqId, {
         id: reqId, agentId: agent.id, project: input.project, branch: input.branch,
-        baseBranch: input.baseBranch, title: input.title, reason,
+        baseBranch: input.baseBranch, title: input.title, ...(memoryGb ? { memoryGb } : {}), reason,
         proposedLanAllow: proposedRules, createdAt: new Date().toISOString(), resolve: finish,
       });
 
@@ -858,10 +902,10 @@ const createWorkspaceTool = defineAgentTool({
     }
 
     try {
-      const result = await createWorkerWorkspace(paseo, resolved.sourcePath, input, decision.lanAllow);
+      const result = await createWorkerWorkspace(paseo, resolved.sourcePath, createOpts, decision.lanAllow);
       const effectiveLan = result.lanAllow ?? decision.lanAllow;
       return {
-        text: `Approved and created worker microVM workspace ${result.workspaceId} (branch=${result.branch ?? "auto"}, lanAllow=${effectiveLan.join(", ")}, directory=${result.directory ?? "?"}). Launch an agent inside it with create_agent({ workspaceId: "${result.workspaceId}", title: "...", provider: "${DEFAULT_WORKER_PROVIDER}", initialPrompt: "..." }).`,
+        text: `Approved and created worker microVM workspace ${result.workspaceId} (branch=${result.branch ?? "auto"}, ram=${formatMemGb(result.memoryMb)}, lanAllow=${effectiveLan.join(", ")}, directory=${result.directory ?? "?"}). Launch an agent inside it with create_agent({ workspaceId: "${result.workspaceId}", title: "...", provider: "${DEFAULT_WORKER_PROVIDER}", initialPrompt: "..." }).`,
         structuredContent: { ...result, lanAllow: effectiveLan },
       };
     } catch (err) {
@@ -918,14 +962,19 @@ export default function contribute(server: PluginServerContext) {
           throw new Error("[paseo-msb] Refused unsupported profile for a projectless workspace.");
         }
         const mode: "worker" | "full" = rawProfile === "full" ? "full" : "worker";
+        const memoryGb = parseOptionalMemoryGb(request.metadata?.["paseo-msb.memoryGb"]);
         const lanAllow = parseOptionalLanAllow(request.metadata?.["paseo-msb.lanAllow"]);
         const instance = makeInstanceSlug(mode, lanAllow.length > 0);
         const created = JSON.parse(
           await runHelper(
-            ["create", "--mode", mode, "--scratch", "--instance", instance, ...lanAllow.flatMap((r) => ["--lan-allow", r])],
+            [
+              "create", "--mode", mode, "--scratch", "--instance", instance,
+              ...memoryCliArgs(memoryGb),
+              ...lanAllow.flatMap((r) => ["--lan-allow", r]),
+            ],
             28_000,
           ),
-        ) as { instance: string; mode?: SandboxMode; lanAllow?: string[]; projectRoot: string; sessionsDir?: string; connection: { port: number } };
+        ) as { instance: string; mode?: SandboxMode; memoryMb?: number; lanAllow?: string[]; projectRoot: string; sessionsDir?: string; connection: { port: number } };
         const record: SandboxRecord = {
           instance: created.instance ?? instance,
           mode: created.mode ?? mode,
@@ -935,6 +984,7 @@ export default function contribute(server: PluginServerContext) {
           forge: "none",
           repo: "_scratch/ws",
           branch: "scratch",
+          ...(created.memoryMb ? { memoryMb: created.memoryMb } : {}),
           ...(created.lanAllow?.length ? { lanAllow: created.lanAllow } : lanAllow.length ? { lanAllow } : {}),
           createdAt: new Date().toISOString(),
         };
@@ -1002,6 +1052,7 @@ export default function contribute(server: PluginServerContext) {
         throw new Error(`[paseo-msb] Refused Bot microVM for '${sourcePath}': must be under an enabled bot root or ${PROJECTS_ROOT}.`);
       }
 
+      const memoryGb = effectiveMode === "bot" ? undefined : parseOptionalMemoryGb(request.metadata?.["paseo-msb.memoryGb"]);
       const lanAllow = parseOptionalLanAllow(request.metadata?.["paseo-msb.lanAllow"]);
 
       if (!parentSandbox) projectId = await ensureProjectId(paseo, sourcePath, projectId);
@@ -1063,6 +1114,7 @@ export default function contribute(server: PluginServerContext) {
         recordBranch = sanitizeBranch(requestedBranch ?? request.title, `task-${instance}`);
         helperArgs = [
           "create", "--mode", effectiveMode, "--forge", parsedOrigin.forge, "--branch", recordBranch, "--instance", instance,
+          ...memoryCliArgs(memoryGb),
           ...lanAllow.flatMap((r) => ["--lan-allow", r]),
           ...(parsedOrigin.repo ? ["--repo", parsedOrigin.repo] : parsedOrigin.url ? ["--url", parsedOrigin.url] : []),
           ...(sha && /^[0-9a-f]{7,40}$/.test(sha) ? ["--sha", sha] : []),
@@ -1070,7 +1122,7 @@ export default function contribute(server: PluginServerContext) {
       }
 
       const created = JSON.parse(await runHelper(helperArgs, 28_000)) as {
-        instance: string; mode?: SandboxMode; url?: string; lanAllow?: string[]; projectRoot: string; sessionsDir?: string; connection: { port: number };
+        instance: string; mode?: SandboxMode; url?: string; memoryMb?: number; lanAllow?: string[]; projectRoot: string; sessionsDir?: string; connection: { port: number };
       };
       const record: SandboxRecord = {
         instance: created.instance ?? instance,
@@ -1082,6 +1134,7 @@ export default function contribute(server: PluginServerContext) {
         repo: recordRepo,
         ...((created.url || recordUrl) ? { url: created.url || recordUrl } : {}),
         branch: recordBranch,
+        ...(created.memoryMb ? { memoryMb: created.memoryMb } : {}),
         ...(created.lanAllow?.length ? { lanAllow: created.lanAllow } : lanAllow.length ? { lanAllow } : {}),
         createdAt: new Date().toISOString(),
       };

@@ -75,6 +75,7 @@ export const lanApprovalRequestSchema = z.object({
   branch: z.string().optional(),
   baseBranch: z.string().optional(),
   title: z.string().optional(),
+  memoryGb: z.number().int().positive().optional(),
   reason: z.string(),
   proposedLanAllow: z.array(z.string()),
   createdAt: z.string(),

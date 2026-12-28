@@ -15,13 +15,23 @@
     group: root
     mode: '0755'
 
-- name: Copy the image recipe
+- name: Copy the image recipe files
   ansible.builtin.copy:
-    src: "{{ workspace_image_src }}/"
-    dest: "{{ workspace_image_state_dir }}/src/"
+    src: "{{ workspace_image_src }}/{{ item }}"
+    dest: "{{ workspace_image_state_dir }}/src/{{ item }}"
     owner: root
     group: root
     mode: '0644'
+  loop:
+    - Dockerfile
+    - devbox-warmup.sh
+    - verify-tools.sh
+    - devbox_vibe_keyring.py
+
+- name: Remove stale build context artifacts such as __pycache__
+  ansible.builtin.file:
+    path: "{{ workspace_image_state_dir }}/src/__pycache__"
+    state: absent
 
 - name: Generate Pi settings.json for the workspace image from inference_gateway_models
   ansible.builtin.template:
@@ -80,12 +90,17 @@
   loop:
     - devbox-image-refresh.service
     - devbox-image-refresh.timer
+  register: workspace_image_refresh_units
   when: workspace_image_refresh_enabled | default(true)
 
-- name: Enable and start nightly workspace image refresh timer
+- name: Enable, restart, or disable nightly workspace image refresh timer
   ansible.builtin.systemd_service:
     name: devbox-image-refresh.timer
-    enabled: true
-    state: started
-    daemon_reload: true
-  when: workspace_image_refresh_enabled | default(true)
+    enabled: "{{ workspace_image_refresh_enabled | default(true) | bool }}"
+    state: "{{ 'restarted' if ((workspace_image_refresh_enabled | default(true) | bool) and (workspace_image_refresh_units.changed | default(false))) else ('started' if (workspace_image_refresh_enabled | default(true) | bool) else 'stopped') }}"
+    daemon_reload: "{{ workspace_image_refresh_units.changed | default(false) }}"
+  register: workspace_image_refresh_timer
+  failed_when: >-
+    (workspace_image_refresh_timer.failed | default(false))
+    and ((workspace_image_refresh_enabled | default(true) | bool)
+         or ('Could not find' not in (workspace_image_refresh_timer.msg | default(''))))

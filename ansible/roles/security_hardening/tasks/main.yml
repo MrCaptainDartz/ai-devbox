@@ -80,6 +80,7 @@
       - update-notifier-common
     state: present
     update_cache: true
+    cache_valid_time: 3600
   when: security_hardening_unattended_upgrades_enabled | default(true)
 
 - name: Configure periodic unattended-upgrades
@@ -148,6 +149,7 @@
       - apparmor-utils
     state: present
     update_cache: true
+    cache_valid_time: 3600
   when: security_hardening_apparmor_enabled | default(true)
 
 - name: Ensure AppArmor service is enabled and started

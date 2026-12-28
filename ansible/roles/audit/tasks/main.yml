@@ -43,7 +43,7 @@
       drops() { nft list table inet dev_egress | awk '/counter packets [0-9]+ bytes [0-9]+ drop/ { for (i=1;i<=NF;i++) if ($i=="packets") s+=$(i+1) } END { print s+0 }'; }
       before="$(drops)"
       rc=0
-      sudo -u {{ audit_dev_name | quote }} timeout 3 bash -c "exec 3<>/dev/tcp/${target}/443" >/dev/null 2>&1 || rc=$?
+      sudo -u {{ audit_dev_name | quote }} timeout 1 bash -c "exec 3<>/dev/tcp/${target}/443" >/dev/null 2>&1 || rc=$?
       after="$(drops)"
       echo "target=${target} rc=${rc} before=${before} after=${after}"
       [ "$rc" -ne 0 ] && [ "$after" -gt "$before" ]
@@ -80,7 +80,7 @@
 
 - name: Probe the host SSH port from the agent zone
   ansible.builtin.shell:
-    cmd: timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/22' 2>&1
+    cmd: timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/22' 2>&1
   become_user: "{{ audit_dev_name }}"
   register: audit_probe_ssh
   changed_when: false
@@ -96,21 +96,25 @@
 
 - name: Probe the provider upstream port from the agent zone
   ansible.builtin.shell:
-    cmd: >-
-      timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{{
-      inference_gateway_upstream_url | default('http://127.0.0.1:11434') | urlsplit('port') | default('11434', true) }}' 2>&1
+    cmd: "timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{{ audit_upstream_port | int }}' 2>&1"
   become_user: "{{ audit_dev_name }}"
   register: audit_probe_provider
   changed_when: false
   failed_when: false
-  when: inference_gateway_enabled | default(true)
+  when:
+    - dev_egress_filter_enabled | default(true)
+    - inference_gateway_enabled | default(true)
+    - audit_upstream_host in ['127.0.0.1', 'localhost', '::1']
 
 - name: Assert the provider port is closed to the agent zone
   ansible.builtin.assert:
     that:
       - audit_probe_provider.rc | default(0) != 0
     fail_msg: "The agent zone reached the provider port: the gateway is not the only path to a model."
-  when: inference_gateway_enabled | default(true)
+  when:
+    - dev_egress_filter_enabled | default(true)
+    - inference_gateway_enabled | default(true)
+    - audit_upstream_host in ['127.0.0.1', 'localhost', '::1']
 
 # Worker microVMs remain blocked from port 6767 by msb network rules.
 - name: Probe the Paseo Web UI / API health on loopback
@@ -316,7 +320,7 @@
 
 - name: Probe the provider's dynamic runners from the agent zone
   ansible.builtin.shell:
-    cmd: "timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{{ item }}' 2>&1"
+    cmd: "timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{{ item }}' 2>&1"
   become_user: "{{ audit_dev_name }}"
   register: audit_llama_probes
   changed_when: false

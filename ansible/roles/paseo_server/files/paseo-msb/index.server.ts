@@ -1,6 +1,6 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, watch, writeFileSync, type FSWatcher } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { rm } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { basename, dirname, resolve } from "node:path";
@@ -113,16 +113,28 @@ function readJsonFile<T>(path: string, fallback: T): T {
   catch { return fallback; }
 }
 
+let stateCache: StateMap | null = null;
+let stateJsonCache = "";
+let lastStateRefreshAt = 0;
+const STATE_REFRESH_TTL_MS = 3_000;
+
 const readState = (): StateMap => {
+  if (stateCache) return stateCache;
   const s = readJsonFile<unknown>(STATE_FILE, {});
-  return s && typeof s === "object" && !Array.isArray(s) ? (s as StateMap) : {};
+  stateCache = s && typeof s === "object" && !Array.isArray(s) ? (s as StateMap) : {};
+  stateJsonCache = `${JSON.stringify(stateCache, null, 2)}\n`;
+  return stateCache;
 };
 
 function writeState(state: StateMap): void {
+  const serialized = `${JSON.stringify(state, null, 2)}\n`;
+  stateCache = state;
+  if (serialized === stateJsonCache) return;
   mkdirSync(dirname(STATE_FILE), { recursive: true, mode: 0o700 });
   const tmp = `${STATE_FILE}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  writeFileSync(tmp, serialized, { encoding: "utf8", mode: 0o600 });
   renameSync(tmp, STATE_FILE);
+  stateJsonCache = serialized;
 }
 
 const readForges = (): DeclaredForge[] => {
@@ -152,8 +164,11 @@ const pluginBotIdFromPath = (p: string): string | null => {
 
 function findSandboxForPath(targetPath: string | null | undefined): SandboxRecord | null {
   if (!targetPath) return null;
-  const resolved = resolve(targetPath);
-  return Object.values(readState()).find((r) => isInside(resolved, r.projectRoot)) ?? null;
+  const realTarget = realOrResolve(resolve(targetPath));
+  return Object.values(readState()).find((r) => {
+    const p = realOrResolve(r.projectRoot);
+    return realTarget === p || realTarget.startsWith(`${p}/`);
+  }) ?? null;
 }
 
 async function runHelper(args: string[], timeoutMs = 25_000): Promise<string> {
@@ -247,6 +262,7 @@ function isTcpReachable(port: number, timeoutMs = 400): Promise<boolean> {
 let refreshInFlight: Promise<StateMap> | null = null;
 
 async function refreshSandboxState(fresh = false): Promise<StateMap> {
+  if (!fresh && stateCache && Date.now() - lastStateRefreshAt < STATE_REFRESH_TTL_MS) return stateCache;
   if (refreshInFlight && !fresh) return refreshInFlight;
   while (refreshInFlight) await refreshInFlight.catch(() => undefined);
   const run = (async () => {
@@ -283,6 +299,7 @@ async function refreshSandboxState(fresh = false): Promise<StateMap> {
       for (const [key, existing] of Object.entries(readState())) {
         if (!next[key] && Date.parse(existing.createdAt) >= startedAt - 2_000) next[key] = existing;
       }
+      lastStateRefreshAt = Date.now();
       writeState(next);
       return next;
     } catch {
@@ -298,7 +315,7 @@ async function resolveSandbox(cwd: string | null | undefined): Promise<SandboxRe
   const cached = findSandboxForPath(cwd);
   if (cached) return cached;
   if (isInside(cwd, WORK_ROOT) || (BOTS_PLUGIN_HOST_DIR && isInside(cwd, BOTS_PLUGIN_HOST_DIR))) {
-    await refreshSandboxState();
+    await refreshSandboxState(true);
     return findSandboxForPath(cwd);
   }
   return null;
@@ -324,12 +341,12 @@ function requireSandboxOrThrow(record: SandboxRecord | null, cwd: string | null 
 
 async function ensureSandboxRunning(record: SandboxRecord): Promise<SandboxRecord> {
   // Check actual msb VM state as well as TCP: `msb ssh serve` stays listening when the VM is stopped.
-  const fresh = (await refreshSandboxState())[record.projectRoot] ?? record;
+  const recentlyCreated = !record.archived && record.state === "running" && Date.now() - Date.parse(record.createdAt) < STATE_REFRESH_TTL_MS;
+  const fresh = recentlyCreated ? record : ((await refreshSandboxState())[record.projectRoot] ?? record);
   if (!fresh.archived && fresh.state === "running" && (await isTcpReachable(fresh.port))) return fresh;
   const parsed = JSON.parse(await runHelper(["resume", fresh.instance], 25_000)) as { connection?: { port?: number }; port?: number };
   const updated: SandboxRecord = { ...fresh, port: parsed.connection?.port ?? parsed.port ?? fresh.port, state: "running", archived: false };
-  const state = readState();
-  state[fresh.projectRoot] = updated;
+  const state = { ...readState(), [fresh.projectRoot]: updated };
   writeState(state);
   return updated;
 }
@@ -520,28 +537,32 @@ function listSubdirs(dir: string): string[] {
   catch { return []; }
 }
 
-async function listImportedProjects() {
-  const projects: Array<{ id: string; forge: string; repo: string; path: string; branch: string; sha: string }> = [];
+function listImportedProjectDirs(): Array<{ id: string; forge: string; repo: string; path: string }> {
+  const dirs: Array<{ id: string; forge: string; repo: string; path: string }> = [];
   for (const forge of listSubdirs(PROJECTS_ROOT)) {
     for (const owner of listSubdirs(resolve(PROJECTS_ROOT, forge))) {
       for (const name of listSubdirs(resolve(PROJECTS_ROOT, forge, owner))) {
         const path = resolve(PROJECTS_ROOT, forge, owner, name);
-        if (!existsSync(resolve(path, ".git"))) continue;
-        const [branch, sha] = await Promise.all([
-          safeHostGit(path, ["rev-parse", "--abbrev-ref", "HEAD"]).catch(() => ""),
-          safeHostGit(path, ["rev-parse", "--short", "HEAD"]).catch(() => ""),
-        ]);
-        projects.push({ id: `${forge}/${owner}/${name}`, forge, repo: `${owner}/${name}`, path, branch, sha });
+        if (existsSync(resolve(path, ".git"))) dirs.push({ id: `${forge}/${owner}/${name}`, forge, repo: `${owner}/${name}`, path });
       }
     }
   }
-  return projects;
+  return dirs;
 }
 
-async function resolveImportedProject(project: string): Promise<{ sourcePath: string } | { error: string }> {
+async function listImportedProjects() {
+  return Promise.all(
+    listImportedProjectDirs().map(async (d) => {
+      const [fullSha = "", branch = ""] = (await safeHostGit(d.path, ["rev-parse", "HEAD", "--abbrev-ref", "HEAD"]).catch(() => "")).split("\n");
+      return { ...d, branch: branch.trim(), sha: fullSha.trim().slice(0, 7) };
+    }),
+  );
+}
+
+function resolveImportedProject(project: string): { sourcePath: string } | { error: string } {
   const sourcePath = resolve(PROJECTS_ROOT, project);
   if (isInside(sourcePath, PROJECTS_ROOT) && existsSync(resolve(sourcePath, ".git"))) return { sourcePath };
-  const available = (await listImportedProjects()).map((p) => p.id);
+  const available = listImportedProjectDirs().map((p) => p.id);
   return {
     error: `Imported project '${project}' not found under ${PROJECTS_ROOT}. Available projects: ${available.length ? available.join(", ") : "(none — call devbox_import_project first)"}.`,
   };
@@ -571,21 +592,10 @@ async function runSync(project?: string): Promise<SyncResult[]> {
   }
 }
 
-async function findPaseoProjectIdByPath(targetPath: string): Promise<string | null> {
-  const target = resolve(targetPath);
-  try {
-    const { stdout } = await execFileAsync(PASEO_BIN, ["project", "ls", "--json"], { timeout: 10_000 });
-    const match = unwrapList<ProjectEntry>(JSON.parse(stdout || "[]"), "projects").find((p) => {
-      const c = p.path ?? p.rootPath ?? p.cwd;
-      return c ? resolve(c) === target : false;
-    });
-    return match?.projectId ?? match?.id ?? null;
-  } catch {
-    return null;
-  }
-}
-
-async function runDeleteProject(project: string): Promise<{ deleted: string; projectId: string | null }> {
+async function runDeleteProject(
+  project: string,
+  paseo: { projects: { list: () => Promise<unknown> } },
+): Promise<{ deleted: string; projectId: string | null }> {
   const target = resolve(PROJECTS_ROOT, project);
   if (!isInside(target, PROJECTS_ROOT)) throw new Error(`Invalid project path: ${project}`);
   // Destroy all project sandboxes first so failures keep the project and mirror intact for retry.
@@ -603,7 +613,11 @@ async function runDeleteProject(project: string): Promise<{ deleted: string; pro
   }
   if (destroyed > 0) await refreshSandboxState(true);
   if (destroyErrors.length > 0) throw new Error(`Failed to destroy sandbox(es) before removing project: ${destroyErrors.join("; ")}`);
-  const projectId = await findPaseoProjectIdByPath(target);
+  const match = (await listProjectsSafe(paseo)).find((p) => {
+    const c = p.rootPath ?? p.path ?? p.cwd;
+    return c ? resolve(c) === target : false;
+  });
+  const projectId = match?.projectId ?? match?.id ?? null;
   if (projectId) await execFileAsync(PASEO_BIN, ["project", "delete", projectId, "--json"], { timeout: 45_000 });
   await execFileAsync(IMPORT_BIN, ["--delete", project], { timeout: 30_000 });
   return { deleted: project, projectId };
@@ -613,6 +627,17 @@ async function runDeleteProject(project: string): Promise<{ deleted: string; pro
 const BOTS_RECONCILE_GRACE_MS = 30_000;
 let botsReconciling = false;
 let botsReconcileQueued = false;
+let lastBotsCleanFp: string | null = null;
+
+function botsFingerprint(): string | null {
+  if (!BOTS_PLUGIN_SETTINGS_FILE || !BOTS_PLUGIN_HOST_DIR) return null;
+  try {
+    const st = statSync(BOTS_PLUGIN_SETTINGS_FILE);
+    const dirs = existsSync(BOTS_PLUGIN_HOST_DIR) ? readdirSync(BOTS_PLUGIN_HOST_DIR).sort().join(",") : "";
+    const bots = Object.values(readState()).filter((r) => r.mode === "bot").map((r) => r.instance).sort().join(",");
+    return `${st.mtimeMs}:${st.size}|${dirs}|${bots}`;
+  } catch { return null; }
+}
 
 function readActivePluginBotIds(): Set<string> | null {
   if (!BOTS_PLUGIN_SETTINGS_FILE) return null;
@@ -622,10 +647,13 @@ function readActivePluginBotIds(): Set<string> | null {
   } catch { return null; }
 }
 
-async function reconcileDeletedPluginBots(isDisposed: () => boolean): Promise<void> {
+async function reconcileDeletedPluginBots(isDisposed: () => boolean, force = false): Promise<void> {
   if (!BOTS_PLUGIN_ENABLED || !BOTS_PLUGIN_ROOT || !BOTS_PLUGIN_HOST_DIR || isDisposed()) return;
   if (botsReconciling) { botsReconcileQueued = true; return; }
+  const fp = botsFingerprint();
+  if (!force && fp && fp === lastBotsCleanFp) return;
   botsReconciling = true;
+  let allClean = false;
   try {
     const activeIds = readActivePluginBotIds();
     if (!activeIds) return;
@@ -670,16 +698,21 @@ async function reconcileDeletedPluginBots(isDisposed: () => boolean): Promise<vo
     }
 
     const botIds = new Set([...staleSandboxes.keys(), ...staleWorkspaces.keys(), ...staleDirs].filter((id) => !protectedBots.has(id)));
-    if (isDisposed() || botIds.size === 0) return;
+    if (isDisposed()) return;
+    if (botIds.size === 0) {
+      allClean = protectedBots.size === 0;
+      return;
+    }
 
     let destroyedAny = false;
+    let anyFailed = false;
     for (const botId of botIds) {
       if (isDisposed()) break;
       let ok = true;
       for (const wsId of staleWorkspaces.get(botId) ?? []) {
         if (isDisposed()) break;
         try { await execFileAsync(PASEO_BIN, ["workspace", "archive", wsId], { timeout: 30_000 }); }
-        catch (err) { ok = false; console.error(`[paseo-msb] failed to archive deleted bot workspace ${wsId} (${botId}):`, errMsg(err)); }
+        catch (err) { ok = false; anyFailed = true; console.error(`[paseo-msb] failed to archive deleted bot workspace ${wsId} (${botId}):`, errMsg(err)); }
       }
       if (!ok || isDisposed()) continue;
 
@@ -687,7 +720,7 @@ async function reconcileDeletedPluginBots(isDisposed: () => boolean): Promise<vo
         if (isDisposed()) break;
         stopPreviewsForInstance(instance);
         try { await runHelper(["destroy", instance], 25_000); destroyedAny = true; }
-        catch (err) { ok = false; console.error(`[paseo-msb] failed to destroy deleted bot sandbox ${instance} (${botId}):`, errMsg(err)); }
+        catch (err) { ok = false; anyFailed = true; console.error(`[paseo-msb] failed to destroy deleted bot sandbox ${instance} (${botId}):`, errMsg(err)); }
       }
       if (!ok || isDisposed()) continue;
 
@@ -697,17 +730,19 @@ async function reconcileDeletedPluginBots(isDisposed: () => boolean): Promise<vo
           const st = lstatSync(botDir);
           if (st.isDirectory() && !st.isSymbolicLink()) await rm(botDir, { recursive: true, force: true });
         } catch (err) {
-          if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") { ok = false; console.error(`[paseo-msb] failed to remove deleted bot dir ${botDir}:`, errMsg(err)); }
+          if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") { ok = false; anyFailed = true; console.error(`[paseo-msb] failed to remove deleted bot dir ${botDir}:`, errMsg(err)); }
         }
       }
       if (ok) console.log(`[paseo-msb] cleaned deleted plugin bot ${botId}`);
     }
     if (destroyedAny && !isDisposed()) await refreshSandboxState(true);
+    allClean = !anyFailed && protectedBots.size === 0;
   } catch (err) {
     console.error("[paseo-msb] deleted bot reconciliation failed:", errMsg(err));
   } finally {
+    lastBotsCleanFp = allClean ? botsFingerprint() : null;
     botsReconciling = false;
-    if (botsReconcileQueued && !isDisposed()) { botsReconcileQueued = false; void reconcileDeletedPluginBots(isDisposed); }
+    if (botsReconcileQueued && !isDisposed()) { botsReconcileQueued = false; void reconcileDeletedPluginBots(isDisposed, true); }
   }
 }
 
@@ -811,78 +846,101 @@ const createWorkspaceTool = defineAgentTool({
     reason: z.string().trim().min(3).max(400).optional().describe("Short explanation of why LAN access is needed (required when lanAllow is non-empty; displayed to the operator)."),
   }),
   async execute(input, { agent, paseo, notifications, signal }) {
-    const resolved = await resolveImportedProject(input.project);
+    const resolved = resolveImportedProject(input.project);
     if ("error" in resolved) return { isError: true, text: resolved.error };
     const rawMem = (input as { memory?: string }).memory;
     const memoryGb = rawMem ? Number.parseInt(rawMem, 10) : undefined;
     const createOpts = { branch: input.branch, baseBranch: input.baseBranch, title: input.title, memoryGb };
 
+    let approvedLan: string[] | undefined;
     const proposedRules = input.lanAllow ? normalizeLanRules(input.lanAllow) : [];
-    if (proposedRules.length === 0) {
-      try {
-        const result = await createWorkerWorkspace(paseo, resolved.sourcePath, createOpts);
-        return {
-          text: `Created isolated worker microVM workspace ${result.workspaceId} (branch=${result.branch ?? "auto"}, ram=${formatMemGb(result.memoryMb)}, directory=${result.directory ?? "?"}). Launch an agent inside it with create_agent({ workspaceId: "${result.workspaceId}", title: "...", provider: "${DEFAULT_WORKER_PROVIDER}", initialPrompt: "..." }).`,
-          structuredContent: result,
+    if (proposedRules.length > 0) {
+      if (!LAN_ENABLED) return { isError: true, text: "LAN access is disabled by host policy (devbox_workspace_lan_enabled: false)." };
+      const ruleErr = validateLanRules(proposedRules);
+      if (ruleErr) return { isError: true, text: `Invalid lanAllow: ${ruleErr}` };
+      const reason = input.reason?.trim() ?? "";
+      if (reason.length < 3) return { isError: true, text: "A short 'reason' (min 3 characters) is required when requesting lanAllow rules." };
+
+      const reqId = `lan-${randomBytes(6).toString("hex")}`;
+      const decision = await new Promise<{ approved: boolean; lanAllow?: string[]; reason?: string }>((resolveDecision) => {
+        let settled = false;
+        const finish = (res: { approved: boolean; lanAllow?: string[]; reason?: string }) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          signal.removeEventListener("abort", onAbort);
+          pendingLanRequests.delete(reqId);
+          resolveDecision(res);
         };
-      } catch (err) {
-        return { isError: true, text: `devbox_create_workspace failed: ${errMsg(err)}` };
-      }
-    }
+        const onAbort = () => finish({ approved: false, reason: "Request cancelled." });
+        const timer = setTimeout(() => finish({ approved: false, reason: "Approval timed out after 30 minutes." }), LAN_APPROVAL_TIMEOUT_MS);
 
-    if (!LAN_ENABLED) return { isError: true, text: "LAN access is disabled by host policy (devbox_workspace_lan_enabled: false)." };
-    const ruleErr = validateLanRules(proposedRules);
-    if (ruleErr) return { isError: true, text: `Invalid lanAllow: ${ruleErr}` };
-    const reason = input.reason?.trim() ?? "";
-    if (reason.length < 3) return { isError: true, text: "A short 'reason' (min 3 characters) is required when requesting lanAllow rules." };
+        pendingLanRequests.set(reqId, {
+          id: reqId, agentId: agent.id, project: input.project, branch: input.branch,
+          baseBranch: input.baseBranch, title: input.title, ...(memoryGb ? { memoryGb } : {}), reason,
+          proposedLanAllow: proposedRules, createdAt: new Date().toISOString(), resolve: finish,
+        });
 
-    const reqId = `lan-${randomBytes(6).toString("hex")}`;
-    const decision = await new Promise<{ approved: boolean; lanAllow?: string[]; reason?: string }>((resolveDecision) => {
-      let settled = false;
-      const finish = (res: { approved: boolean; lanAllow?: string[]; reason?: string }) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        signal.removeEventListener("abort", onAbort);
-        pendingLanRequests.delete(reqId);
-        resolveDecision(res);
-      };
-      const onAbort = () => finish({ approved: false, reason: "Request cancelled." });
-      const timer = setTimeout(() => finish({ approved: false, reason: "Approval timed out after 30 minutes." }), LAN_APPROVAL_TIMEOUT_MS);
-
-      pendingLanRequests.set(reqId, {
-        id: reqId, agentId: agent.id, project: input.project, branch: input.branch,
-        baseBranch: input.baseBranch, title: input.title, ...(memoryGb ? { memoryGb } : {}), reason,
-        proposedLanAllow: proposedRules, createdAt: new Date().toISOString(), resolve: finish,
+        if (signal.aborted) { onAbort(); return; }
+        signal.addEventListener("abort", onAbort, { once: true });
+        void notifications.send({
+          title: "LAN workspace approval needed",
+          body: `${input.project}: ${reason}`,
+          key: reqId,
+          open: { type: "agent", agentId: agent.id },
+        }).catch(() => {});
       });
 
-      if (signal.aborted) { onAbort(); return; }
-      signal.addEventListener("abort", onAbort, { once: true });
-      void notifications.send({
-        title: "LAN workspace approval needed",
-        body: `${input.project}: ${reason}`,
-        key: reqId,
-        open: { type: "agent", agentId: agent.id },
-      }).catch(() => {});
-    });
-
-    if (!decision.approved || !decision.lanAllow?.length) {
-      const denyReason = decision.reason ?? "denied by operator";
-      return { isError: true, text: `LAN workspace request rejected: ${denyReason}.`, structuredContent: { approved: false, reason: denyReason } };
+      if (!decision.approved || !decision.lanAllow?.length) {
+        const denyReason = decision.reason ?? "denied by operator";
+        return { isError: true, text: `LAN workspace request rejected: ${denyReason}.`, structuredContent: { approved: false, reason: denyReason } };
+      }
+      approvedLan = decision.lanAllow;
     }
 
     try {
-      const result = await createWorkerWorkspace(paseo, resolved.sourcePath, createOpts, decision.lanAllow);
-      const effectiveLan = result.lanAllow ?? decision.lanAllow;
+      const result = await createWorkerWorkspace(paseo, resolved.sourcePath, createOpts, approvedLan);
+      const effectiveLan = approvedLan ? (result.lanAllow ?? approvedLan) : undefined;
+      const prefix = effectiveLan ? "Approved and created worker" : "Created isolated worker";
+      const lanPart = effectiveLan ? `, lanAllow=${effectiveLan.join(", ")}` : "";
       return {
-        text: `Approved and created worker microVM workspace ${result.workspaceId} (branch=${result.branch ?? "auto"}, ram=${formatMemGb(result.memoryMb)}, lanAllow=${effectiveLan.join(", ")}, directory=${result.directory ?? "?"}). Launch an agent inside it with create_agent({ workspaceId: "${result.workspaceId}", title: "...", provider: "${DEFAULT_WORKER_PROVIDER}", initialPrompt: "..." }).`,
-        structuredContent: { ...result, lanAllow: effectiveLan },
+        text: `${prefix} microVM workspace ${result.workspaceId} (branch=${result.branch ?? "auto"}, ram=${formatMemGb(result.memoryMb)}${lanPart}, directory=${result.directory ?? "?"}). Launch an agent inside it with create_agent({ workspaceId: "${result.workspaceId}", title: "...", provider: "${DEFAULT_WORKER_PROVIDER}", initialPrompt: "..." }).`,
+        structuredContent: effectiveLan ? { ...result, lanAllow: effectiveLan } : result,
       };
     } catch (err) {
       return { isError: true, text: `devbox_create_workspace failed: ${errMsg(err)}` };
     }
   },
 });
+
+async function createAndRecordSandbox(
+  helperArgs: string[],
+  defaults: { instance: string; mode: SandboxMode; forge: string; repo: string; url?: string; branch: string; lanAllow: string[] },
+): Promise<SandboxRecord> {
+  const created = JSON.parse(await runHelper(helperArgs, 28_000)) as {
+    instance?: string; mode?: SandboxMode; url?: string; memoryMb?: number; lanAllow?: string[]; projectRoot: string; sessionsDir?: string; connection: { port: number };
+  };
+  const projectRoot = resolve(created.projectRoot);
+  const url = created.url || defaults.url;
+  const effectiveLan = created.lanAllow?.length ? created.lanAllow : defaults.lanAllow;
+  const record: SandboxRecord = {
+    instance: created.instance ?? defaults.instance,
+    mode: created.mode ?? defaults.mode,
+    port: created.connection.port,
+    projectRoot,
+    sessionsDir: created.sessionsDir ?? `${dirname(projectRoot)}/.devbox/sessions`,
+    forge: defaults.forge,
+    repo: defaults.repo,
+    ...(url ? { url } : {}),
+    branch: defaults.branch,
+    ...(created.memoryMb ? { memoryMb: created.memoryMb } : {}),
+    ...(effectiveLan.length ? { lanAllow: effectiveLan } : {}),
+    state: "running",
+    createdAt: new Date().toISOString(),
+  };
+  writeState({ ...readState(), [record.projectRoot]: record });
+  return record;
+}
 
 export default function contribute(server: PluginServerContext) {
   void refreshSandboxState();
@@ -891,7 +949,7 @@ export default function contribute(server: PluginServerContext) {
     server.handle(listProjectsRpc, async () => ({ forges: readForges().map((f) => f.name), projects: await listImportedProjects() })),
     server.handle(importProjectRpc, async (input, { paseo }) => runImport(input, paseo)),
     server.handle(syncProjectsRpc, async (input) => ({ results: await runSync(input.project) })),
-    server.handle(deleteProjectRpc, async (input) => runDeleteProject(input.project)),
+    server.handle(deleteProjectRpc, async (input, { paseo }) => runDeleteProject(input.project, paseo)),
     server.handle(listLanRequestsRpc, async (input) => ({
       requests: [...pendingLanRequests.values()]
         .filter((req) => !input.agentId || req.agentId === input.agentId)
@@ -934,32 +992,14 @@ export default function contribute(server: PluginServerContext) {
         const memoryGb = parseOptionalMemoryGb(request.metadata?.["paseo-msb.memoryGb"]);
         const lanAllow = parseOptionalLanAllow(request.metadata?.["paseo-msb.lanAllow"]);
         const instance = makeInstanceSlug(mode, lanAllow.length > 0);
-        const created = JSON.parse(
-          await runHelper(
-            [
-              "create", "--mode", mode, "--scratch", "--instance", instance,
-              ...memoryCliArgs(memoryGb),
-              ...lanAllow.flatMap((r) => ["--lan-allow", r]),
-            ],
-            28_000,
-          ),
-        ) as { instance: string; mode?: SandboxMode; memoryMb?: number; lanAllow?: string[]; projectRoot: string; sessionsDir?: string; connection: { port: number } };
-        const record: SandboxRecord = {
-          instance: created.instance ?? instance,
-          mode: created.mode ?? mode,
-          port: created.connection.port,
-          projectRoot: resolve(created.projectRoot),
-          sessionsDir: created.sessionsDir ?? `${dirname(resolve(created.projectRoot))}/.devbox/sessions`,
-          forge: "none",
-          repo: "_scratch/ws",
-          branch: "scratch",
-          ...(created.memoryMb ? { memoryMb: created.memoryMb } : {}),
-          ...(created.lanAllow?.length ? { lanAllow: created.lanAllow } : lanAllow.length ? { lanAllow } : {}),
-          createdAt: new Date().toISOString(),
-        };
-        const state = readState();
-        state[record.projectRoot] = record;
-        writeState(state);
+        const record = await createAndRecordSandbox(
+          [
+            "create", "--mode", mode, "--scratch", "--instance", instance,
+            ...memoryCliArgs(memoryGb),
+            ...lanAllow.flatMap((r) => ["--lan-allow", r]),
+          ],
+          { instance, mode, forge: "none", repo: "_scratch/ws", branch: "scratch", lanAllow },
+        );
         // Path lies under ~/.paseo/workspaces -> _scratch so Paseo keeps projectId=null without managing host rm.
         return {
           ...request,
@@ -1089,27 +1129,9 @@ export default function contribute(server: PluginServerContext) {
         ];
       }
 
-      const created = JSON.parse(await runHelper(helperArgs, 28_000)) as {
-        instance: string; mode?: SandboxMode; url?: string; memoryMb?: number; lanAllow?: string[]; projectRoot: string; sessionsDir?: string; connection: { port: number };
-      };
-      const record: SandboxRecord = {
-        instance: created.instance ?? instance,
-        mode: created.mode ?? effectiveMode,
-        port: created.connection.port,
-        projectRoot: resolve(created.projectRoot),
-        sessionsDir: created.sessionsDir ?? `${dirname(resolve(created.projectRoot))}/.devbox/sessions`,
-        forge: recordForge,
-        repo: recordRepo,
-        ...((created.url || recordUrl) ? { url: created.url || recordUrl } : {}),
-        branch: recordBranch,
-        ...(created.memoryMb ? { memoryMb: created.memoryMb } : {}),
-        ...(created.lanAllow?.length ? { lanAllow: created.lanAllow } : lanAllow.length ? { lanAllow } : {}),
-        createdAt: new Date().toISOString(),
-      };
-
-      const state = readState();
-      state[record.projectRoot] = record;
-      writeState(state);
+      const record = await createAndRecordSandbox(helperArgs, {
+        instance, mode: effectiveMode, forge: recordForge, repo: recordRepo, url: recordUrl, branch: recordBranch, lanAllow,
+      });
 
       return {
         ...request,
@@ -1128,9 +1150,9 @@ export default function contribute(server: PluginServerContext) {
       if (live.mode === "bot" && isChildAgent) {
         throw new Error("[paseo-msb] Bots cannot spawn child agents inside a Bot microVM (manual UI-only). Call devbox_create_workspace first, then create_agent with that workspaceId.");
       }
-      // Keep Paseo workspace metadata (and sidebar badge) in sync after CLI microVM recreation.
+      // Keep Paseo workspace metadata in sync asynchronously so agent launch never blocks on setMetadata.
       if (request.workspaceId) {
-        await paseo.workspaces.ref(request.workspaceId).setMetadata({ "paseo-msb": sandboxMeta(live) }).catch(() => {});
+        void paseo.workspaces.ref(request.workspaceId).setMetadata({ "paseo-msb": sandboxMeta(live) }).catch(() => {});
       }
       const disableAskQuestions = isChildAgent || request.metadata?.["paseo-msb.askQuestions"] === false;
       const wrap = buildWrap("agent", live, request.cwd, disableAskQuestions);
@@ -1193,23 +1215,23 @@ export default function contribute(server: PluginServerContext) {
   let disposed = false, botsWatcher: FSWatcher | null = null;
   let botsDebounce: ReturnType<typeof setTimeout> | null = null, botsInterval: ReturnType<typeof setInterval> | null = null;
   const isDisposed = () => disposed;
-  const scheduleBotsReconcile = (delayMs = 2_000) => {
+  const scheduleBotsReconcile = (delayMs = 2_000, force = true) => {
     if (disposed) return;
     if (botsDebounce) clearTimeout(botsDebounce);
-    botsDebounce = setTimeout(() => { botsDebounce = null; void reconcileDeletedPluginBots(isDisposed); }, delayMs);
+    botsDebounce = setTimeout(() => { botsDebounce = null; void reconcileDeletedPluginBots(isDisposed, force); }, delayMs);
     botsDebounce.unref?.();
   };
   const ensureBotsWatcher = () => {
     if (disposed || botsWatcher || !BOTS_PLUGIN_SETTINGS_FILE || !existsSync(dirname(BOTS_PLUGIN_SETTINGS_FILE))) return;
     try {
-      botsWatcher = watch(dirname(BOTS_PLUGIN_SETTINGS_FILE), (_ev, f) => { if (!f || f === basename(BOTS_PLUGIN_SETTINGS_FILE)) scheduleBotsReconcile(); });
+      botsWatcher = watch(dirname(BOTS_PLUGIN_SETTINGS_FILE), (_ev, f) => { if (!f || f === basename(BOTS_PLUGIN_SETTINGS_FILE)) scheduleBotsReconcile(2_000, true); });
       botsWatcher.on("error", () => { botsWatcher?.close(); botsWatcher = null; });
     } catch {}
   };
   if (BOTS_PLUGIN_ENABLED && BOTS_PLUGIN_SETTINGS_FILE) {
     ensureBotsWatcher();
-    scheduleBotsReconcile(3_000);
-    botsInterval = setInterval(() => { ensureBotsWatcher(); void reconcileDeletedPluginBots(isDisposed); }, 60_000);
+    scheduleBotsReconcile(3_000, true);
+    botsInterval = setInterval(() => { ensureBotsWatcher(); void reconcileDeletedPluginBots(isDisposed, false); }, 60_000);
     botsInterval.unref?.();
   }
 

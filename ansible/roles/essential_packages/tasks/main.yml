@@ -92,6 +92,7 @@
       - ufw
     state: present
     update_cache: true
+    cache_valid_time: 3600
 
 - name: Ensure qemu-guest-agent service is started and enabled
   ansible.builtin.systemd_service:
@@ -104,6 +105,7 @@
     name: "{{ essential_packages_extra }}"
     state: present
     update_cache: true
+    cache_valid_time: 3600
   when: essential_packages_extra is defined and (essential_packages_extra | length > 0)
 
 # Extra internal root CAs (forges, self-signed HTTPS proxies) installed with managed prefix so removals are purged.

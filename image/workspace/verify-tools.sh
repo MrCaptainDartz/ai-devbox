@@ -28,6 +28,7 @@ if [ -f /etc/devbox-agents ] && grep -qx antigravity /etc/devbox-agents; then
   check agy        agy --version
 fi
 if [ -f /etc/devbox-agents ] && grep -qx mistral-vibe /etc/devbox-agents; then
+  check vibe       vibe --version
   check vibe-acp   vibe-acp --version
 fi
 check python3    python3 --version
@@ -45,7 +46,7 @@ check ping       ping -V
 check ip         ip -Version
 check traceroute traceroute --version
 check dig        dig -v
-check nc         sh -c 'command -v nc'
+check nc         command -v nc
 check tcpdump    tcpdump --version
 check lsof       lsof -v
 check wget       wget --version

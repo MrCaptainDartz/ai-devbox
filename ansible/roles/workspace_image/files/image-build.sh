@@ -22,11 +22,9 @@ mkdir -p "$STATE"
 exec 9>"$LOCK_FILE"
 flock 9
 
-resolved=""
 excl=""
 cleanup() {
   rm -f "$TAR" "${MANIFEST}.tmp" "${excl:-}"
-  [ -n "$resolved" ] && buildah rm "$resolved" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -37,8 +35,7 @@ key="$(cd "$SRC" && { sha256sum Dockerfile settings.json devbox-warmup.sh verify
 
 image_loaded() {
   sudo -u "$SANDBOX_USER" -H env MSB_LIBKRUNFW_PATH="$MSB_LIBKRUNFW" \
-    "$MSB" image inspect "$TAG" >/dev/null 2>&1 \
-    || sudo -u "$SANDBOX_USER" -H "$MSB" image inspect "$TAG" >/dev/null 2>&1
+    "$MSB" image inspect "$TAG" >/dev/null 2>&1
 }
 
 loaded_key=""
@@ -82,20 +79,10 @@ digest="$(printf '%s\n' "$inspect_out" | awk '$1 == "Digest:" { d = $2 } END { p
 [ -n "$digest" ] || { say "loaded, but msb reports no digest"; exit 3; }
 
 mkdir -p "$STATE"
-printf '{}\n' > "${STATE}/resolved.json"
-resolved="$(buildah from "$TAG" 2>/dev/null || true)"
-if [ -n "$resolved" ]; then
-  buildah run --network none "$resolved" -- /usr/local/bin/verify-tools --json 2>/dev/null \
-    > "${STATE}/resolved.json" || printf '{}\n' > "${STATE}/resolved.json"
-  buildah rm "$resolved" >/dev/null 2>&1 || true
-  resolved=""
-fi
-# All jq options must precede the filter expression.
+rm -f "${STATE}/resolved.json"
 jq -n --arg key "$key" --arg tag "$TAG" --arg digest "$digest" \
       --arg built "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg mode "$MODE" \
-      --rawfile resolved "${STATE}/resolved.json" \
-      '{key: $key, tag: $tag, digest: $digest, built: $built, mode: $mode,
-        resolved: ($resolved | try fromjson catch {})}' > "${MANIFEST}.tmp"
+      '{key: $key, tag: $tag, digest: $digest, built: $built, mode: $mode}' > "${MANIFEST}.tmp"
 mv -f "${MANIFEST}.tmp" "$MANIFEST"
 
 rm -f "$TAR"

@@ -4,6 +4,7 @@
     name: ufw
     state: present
     update_cache: true
+    cache_valid_time: 3600
 
 - name: Set UFW default incoming policy to deny
   community.general.ufw:
@@ -62,6 +63,27 @@
     comment: 'Paseo direct (VPN/LAN)'
   loop: "{{ paseo_server_direct_cidrs | default([], true) }}"
   when: paseo_server_enabled | default(false)
+  notify: Reload UFW
+
+- name: Read current UFW rules to prune removed Paseo CIDRs
+  ansible.builtin.command:
+    cmd: ufw status
+  register: firewall_ufw_status
+  changed_when: false
+  failed_when: false
+
+- name: Revoke stale UFW allow rules for removed Paseo CIDRs
+  vars:
+    _p: "{{ paseo_server_port | default(6767) | string }}"
+    _want: "{{ (paseo_server_direct_cidrs | default([], true)) if (paseo_server_enabled | default(false)) else [] }}"
+    _have: "{{ firewall_ufw_status.stdout | default('') | regex_findall('(?m)^' ~ _p ~ '/tcp(?:\\s+\\(v6\\))?\\s+ALLOW\\s+(?:IN\\s+)?(\\S+)') | unique }}"
+  community.general.ufw:
+    rule: allow
+    port: "{{ _p }}"
+    proto: tcp
+    from_ip: "{{ 'any' if item == 'Anywhere' else item }}"
+    delete: true
+  loop: "{{ _have | difference(_want) }}"
   notify: Reload UFW
 
 - name: Enable UFW firewall with logging

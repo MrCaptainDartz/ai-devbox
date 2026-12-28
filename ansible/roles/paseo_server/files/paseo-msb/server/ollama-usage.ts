@@ -144,7 +144,7 @@ export function registerOllamaUsageSource(
   opts: { helperBin: string; ollamaUser: string },
 ): void {
   let cachedAccount: Omit<UsageAccount, "report"> | null = null;
-  let lastPayload: { data: SignedInPayload; startedAt: number } | null = null;
+  let lastPayload: { data: HelperPayload; startedAt: number } | null = null;
   let inflight: Promise<HelperPayload> | null = null;
 
   const execHelper = (): Promise<HelperPayload> => {
@@ -154,22 +154,18 @@ export function registerOllamaUsageSource(
       maxBuffer: 256 * 1024,
     }).then(({ stdout }) => {
       const data = helperPayloadSchema.parse(JSON.parse(stdout));
-      if (!lastPayload || startedAt >= lastPayload.startedAt) {
-        lastPayload = data.signedIn ? { data, startedAt } : null;
-      }
+      if (!lastPayload || startedAt >= lastPayload.startedAt) lastPayload = { data, startedAt };
       return data;
     });
   };
 
   const queryHelper = async (force: boolean): Promise<{ data: HelperPayload; fresh: boolean }> => {
-    if (force) return { data: await execHelper(), fresh: true };
-    if (lastPayload && Date.now() - lastPayload.startedAt < DISCOVER_CACHE_MS) {
+    if (!force && lastPayload && Date.now() - lastPayload.startedAt < DISCOVER_CACHE_MS) {
       return { data: lastPayload.data, fresh: false };
     }
-    if (!inflight) {
-      inflight = execHelper().finally(() => {
-        inflight = null;
-      });
+    if (!inflight || force) {
+      const run = execHelper().finally(() => { if (inflight === run) inflight = null; });
+      inflight = run;
     }
     return { data: await inflight, fresh: true };
   };

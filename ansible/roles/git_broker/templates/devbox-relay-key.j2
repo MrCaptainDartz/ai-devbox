@@ -33,23 +33,28 @@ rebuild() {
   tmp="$(mktemp "$KEYS.XXXXXX")"
   CLEANUP_FILES+=("$tmp")
   grep -v " $MARKER" "$KEYS" 2>/dev/null >"$tmp" || true
-  for session in "$SESSIONS"/*.json; do
-    [ -e "$session" ] || continue
-    python3 - "$session" >>"$tmp" <<'PY'
-import json, re, sys
-s = json.load(open(sys.argv[1]))
-if not (
-    re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", s.get("instance", ""))
-    and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", s.get("forge", ""))
-    and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*", s.get("repo", ""))
-    and s.get("key_type") in ("ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "ssh-rsa", "ssh-ed25519")
-    and re.fullmatch(r"[A-Za-z0-9+/]+=*", s.get("key", ""))
-    and "\n" not in s.get("command", "") and '"' not in s.get("command", "")
-):
-    raise SystemExit(1)
-print(f'restrict,command="{s["command"]}" {s["key_type"]} {s["key"]} {s["marker"]}')
-PY
+  local -a sessions=() s
+  for s in "$SESSIONS"/*.json; do
+    [ -e "$s" ] && sessions+=("$s")
   done
+  if (( ${#sessions[@]} )); then
+    python3 - "${sessions[@]}" >>"$tmp" <<'PY'
+import json, re, sys
+for path in sys.argv[1:]:
+    with open(path, encoding="utf-8") as fh:
+        s = json.load(fh)
+    if not (
+        re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", s.get("instance", ""))
+        and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", s.get("forge", ""))
+        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*", s.get("repo", ""))
+        and s.get("key_type") in ("ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "ssh-rsa", "ssh-ed25519")
+        and re.fullmatch(r"[A-Za-z0-9+/]+=*", s.get("key", ""))
+        and "\n" not in s.get("command", "") and '"' not in s.get("command", "")
+    ):
+        raise SystemExit(1)
+    print(f'restrict,command="{s["command"]}" {s["key_type"]} {s["key"]} {s["marker"]}')
+PY
+  fi
   sort -o "$tmp" "$tmp"
   chown root:"$BROKER_USER" "$tmp"
   chmod 0640 "$tmp"
@@ -120,14 +125,19 @@ PY
   list)
     mkdir -p "$SESSIONS"
     exec 9>"$LOCK"; flock 9
+    sessions=()
     for session in "$SESSIONS"/*.json; do
-      [ -e "$session" ] || continue
-      python3 - "$session" <<'PY'
-import json, sys
-s = json.load(open(sys.argv[1]))
-print("\t".join([s["instance"], s["forge"], s["repo"], s["added"]]))
-PY
+      [ -e "$session" ] && sessions+=("$session")
     done
+    if (( ${#sessions[@]} )); then
+      python3 - "${sessions[@]}" <<'PY'
+import json, sys
+for path in sys.argv[1:]:
+    with open(path, encoding="utf-8") as fh:
+        s = json.load(fh)
+    print("\t".join([s["instance"], s["forge"], s["repo"], s["added"]]))
+PY
+    fi
     ;;
 
   *) usage ;;

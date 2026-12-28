@@ -23,6 +23,9 @@ ProtectHome=true
 ReadWritePaths={{ inference_gateway_home }}
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 CapabilityBoundingSet=
+MemoryHigh=1536M
+MemoryMax=2G
+TasksMax=128
 
 [Install]
 WantedBy=multi-user.target

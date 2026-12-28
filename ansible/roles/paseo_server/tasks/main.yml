@@ -133,6 +133,7 @@
       @earendil-works/pi-coding-agent@{{ paseo_server_pi_version }}
   environment:
     PATH: "{{ paseo_server_node_root }}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  register: paseo_pi_install
   when:
     - paseo_server_enabled | default(false)
     - "'pi' in (devbox_agents | default(['pi']))"
@@ -143,7 +144,9 @@
   ansible.builtin.command:
     cmd: "chmod -R a+rX {{ paseo_server_node_root }}"
   changed_when: false
-  when: paseo_server_enabled | default(false)
+  when:
+    - paseo_server_enabled | default(false)
+    - (paseo_node_install.changed | default(false)) or (paseo_pi_install.changed | default(false))
 
 - name: Symlink node and npm into /usr/local/bin (paseo stays user-local to prevent paseo -> root privilege escalation)
   ansible.builtin.file:
@@ -177,9 +180,11 @@
     - paseo_server_enabled | default(false)
     - "'antigravity' in (devbox_agents | default(['pi']))"
 
-- name: Install or update official Antigravity CLI on host
+# Installed once when missing; nightly devbox-image-refresh handles rolling upgrades in lockstep with the image.
+- name: Install official Antigravity CLI on host when missing
   ansible.builtin.command:
     cmd: "/usr/local/sbin/agy-install {{ paseo_server_agy_bin }}"
+    creates: "{{ paseo_server_agy_bin }}"
   register: paseo_agy_install
   changed_when: "'UPDATED' in (paseo_agy_install.stdout | default(''))"
   when:
@@ -198,9 +203,10 @@
     - paseo_server_enabled | default(false)
     - "'mistral-vibe' in (devbox_agents | default(['pi']))"
 
-- name: Install or update Mistral Vibe CLI on host
+- name: Install Mistral Vibe CLI on host when missing
   ansible.builtin.command:
     cmd: /usr/local/sbin/vibe-install
+    creates: "{{ paseo_server_vibe_bin }}"
   register: paseo_vibe_install
   changed_when: "'UPDATED' in (paseo_vibe_install.stdout | default(''))"
   when:
@@ -691,7 +697,12 @@
       {{ lookup('ansible.builtin.template', 'paseo-config.json.j2') }}
       JSON
       if [ -s "$cfg" ] && jq -e 'type == "object"' "$cfg" >/dev/null 2>&1; then
+        {% set _disabled_agents = ['pi', 'antigravity', 'mistral-vibe'] | difference(devbox_agents | default(['pi'])) %}
+        {% if _disabled_agents | length > 0 %}
+        jq -s '(.[0] | del(.agents.providers[{{ _disabled_agents | map("to_json") | join(",") }}])) * .[1]' "$cfg" "$managed" > "$merged"
+        {% else %}
         jq -s '.[0] * .[1]' "$cfg" "$managed" > "$merged"
+        {% endif %}
       else
         jq '.' "$managed" > "$merged"
       fi
@@ -917,9 +928,7 @@
     group: root
     mode: '0644'
   when: paseo_server_enabled | default(false)
-  notify:
-    - Reload systemd daemon
-    - Restart Paseo server
+  notify: Restart Paseo server
 
 - name: Start and enable the Paseo daemon
   ansible.builtin.systemd_service:

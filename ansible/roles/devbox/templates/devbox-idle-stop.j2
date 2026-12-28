@@ -14,49 +14,46 @@ unset DBUS_SESSION_BUS_ADDRESS
 
 [ "$IDLE_SECONDS" -gt 0 ] || exit 0
 msb_table="$("$MSB" list 2>/dev/null || true)"
-now="$(date +%s)"
+metas=()
+for m in "$ROOT"/*/*/*/meta.json; do [ -e "$m" ] && [[ "$m" != "$IMPORTS_DIR/"* ]] && metas+=("$m"); done
+[ -n "${metas[0]:-}" ] || exit 0
 
 # Treat workers as busy if `ss` fails so an active session is never cut.
-is_busy() {
-  local out
-  out="$(ss -Htn state established "( sport = :$1 )" 8>&-)" || return 0
-  [ -n "$out" ]
+is_busy() { local out; out="$(ss -Htn state established "( sport = :$1 )" 8>&-)" || return 0; [ -n "$out" ]; }
+
+idle_age() {
+  local now ts last_ts mfile
+  now="$(date +%s)"; last_ts="$(stat -c %Y "$1" 2>/dev/null || echo "$now")"
+  for mfile in "$2/last_active" "$2/activity/.paseo_active"; do
+    [ -f "$mfile" ] && ts="$(stat -c %Y "$mfile" 2>/dev/null || echo 0)" && [ "$ts" -gt "$last_ts" ] && last_ts="$ts"
+  done
+  printf '%s' "$((now - last_ts))"
 }
 
-for meta in "$ROOT"/*/*/*/meta.json; do
-  [ -e "$meta" ] && [[ "$meta" != "$IMPORTS_DIR/"* ]] || continue
-  row="$(jq -r '[.mode // "worker", (.creating // false | tostring), (.archived // false | tostring), .instance // "-", (.port // "-" | tostring)] | @tsv' "$meta" 2>/dev/null)" || continue
-  IFS=$'\t' read -r mode creating archived inst port <<< "$row" || continue
-  { [ "$mode" = "worker" ] || [ "$mode" = "full" ]; } && [ "$creating" != "true" ] && [ "$archived" != "true" ] || continue
-  [ "$inst" != "-" ] && [[ "$port" =~ ^[0-9]+$ ]] || continue
-  [ "$(printf '%s\n' "$msb_table" | awk -v n="$inst" '$1 == n { print $3 }')" = "running" ] || continue
-
+while IFS=$'\t' read -r meta inst port; do
+  [ -n "${meta:-}" ] || continue
   sb_dir="$(dirname "$meta")/.devbox"
-  marker="$sb_dir/last_active"
-  if [ ! -d "$sb_dir/activity" ]; then
-    install -d -g "$SHARED_GROUP" -m 3770 "$sb_dir/activity" 2>/dev/null || true
-  fi
-  rm -f "$sb_dir/sessions/.paseo_active" 2>/dev/null || true
-  if is_busy "$port"; then
-    touch "$marker" 2>/dev/null || true
-    continue
-  fi
-
-  last_ts="$(stat -c %Y "$meta" 2>/dev/null || echo "$now")"
-  for mfile in "$marker" "$sb_dir/activity/.paseo_active"; do
-    if [ -f "$mfile" ]; then
-      ts="$(stat -c %Y "$mfile" 2>/dev/null || echo 0)"
-      [ "$ts" -gt "$last_ts" ] && last_ts="$ts"
-    fi
-  done
-  age=$((now - last_ts))
-  [ "$age" -ge "$IDLE_SECONDS" ] || continue
+  [ -d "$sb_dir/activity" ] || install -d -g "$SHARED_GROUP" -m 3770 "$sb_dir/activity" 2>/dev/null || true
+  if is_busy "$port"; then touch "$sb_dir/last_active" 2>/dev/null || true; continue; fi
+  [ "$(idle_age "$meta" "$sb_dir")" -ge "$IDLE_SECONDS" ] || continue
 
   exec 8>"$LOCK_FILE"; flock 8
   if [ -f "$meta" ] && [ "$(jq -r '(.creating // false) or (.archived // false)' "$meta" 2>/dev/null || echo true)" = "false" ] && ! is_busy "$port"; then
-    printf 'devbox-idle-stop: stopping idle worker %s (idle %ss >= %ss)\n' "$inst" "$age" "$IDLE_SECONDS" >&2
-    systemctl --user stop "devbox-workspace@$inst" >/dev/null 2>&1 8>&- || true
-    "$MSB" stop "$inst" >/dev/null 2>&1 8>&- || true
+    age="$(idle_age "$meta" "$sb_dir")"
+    if [ "$age" -ge "$IDLE_SECONDS" ]; then
+      printf 'devbox-idle-stop: stopping idle worker %s (idle %ss >= %ss)\n' "$inst" "$age" "$IDLE_SECONDS" >&2
+      systemctl --user stop "devbox-workspace@$inst" >/dev/null 2>&1 8>&- || true
+      "$MSB" stop "$inst" >/dev/null 2>&1 8>&- || true
+    fi
   fi
   exec 8>&-
-done
+done < <(
+  jq -r --arg tbl "$msb_table" '
+    ($tbl | split("\n") | map(split(" ") | map(select(length > 0)))
+     | map(select(length >= 3 and .[0] != "NAME" and .[2] == "running") | {key: .[0], value: true}) | from_entries) as $run
+    | select(((.mode // "worker") == "worker" or .mode == "full")
+             and ((.creating // false) | not) and ((.archived // false) | not)
+             and (.instance | type == "string") and (.port | type == "number") and ($run[.instance] == true))
+    | [input_filename, .instance, (.port | tostring)] | @tsv
+  ' "${metas[@]}" 2>/dev/null
+)

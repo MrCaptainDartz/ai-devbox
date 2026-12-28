@@ -5,16 +5,17 @@ set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "devbox-agy-login: run with sudo" >&2; exit 1; }
 
 PASEO_USER={{ paseo_server_user | default(dev_name | default('paseo')) | quote }}
+PASEO_HOME={{ paseo_server_user_home | default('/home/' ~ (paseo_server_user | default(dev_name | default('paseo')))) | quote }}
 SANDBOX_USER={{ devbox_msb_dev_name | quote }}
 AGY_BIN={{ paseo_server_agy_bin | default('/usr/local/bin/agy') | quote }}
-SRC_DIR="/home/${PASEO_USER}/.gemini/antigravity-cli"
+SRC_DIR="${PASEO_HOME}/.gemini/antigravity-cli"
 DST_DIR={{ devbox_agy_auth_dir | quote }}
 
 STAGE=""
 trap '[ -n "$STAGE" ] && rm -rf "$STAGE"' EXIT
 
 run_as_paseo_agy() {
-  sudo -u "$PASEO_USER" -H env -u SSH_CONNECTION -u SSH_CLIENT -u SSH_TTY "$AGY_BIN" "$@"
+  (cd "$PASEO_HOME" && sudo -u "$PASEO_USER" -H env -u SSH_CONNECTION -u SSH_CLIENT -u SSH_TTY "$AGY_BIN" "$@")
 }
 
 sync_creds() {

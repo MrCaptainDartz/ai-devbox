@@ -46,13 +46,14 @@ register_paseo_project() {
   "$PASEO_BIN" project create "$1" --json >/dev/null 2>&1 || true
 }
 
-sync_one() {
+sync_one() (
   local forge="$1" repo="$2" dest="$PROJECTS_ROOT/$1/$2"
-  local sha="" err=""
+  local sha="" old_sha="" target_sha="" err=""
   if [ ! -d "$dest/.git" ]; then
     printf '%s\n' "$(jq -nc --arg project "$forge/$repo" --arg error "not a git repo" '{project:$project,ok:false,error:$error}')"
     return 1
   fi
+  old_sha="$(safe_git -C "$dest" rev-parse HEAD 2>/dev/null || true)"
   if [ "$forge" = "public" ]; then
     if ! err="$(GIT_LFS_SKIP_SMUDGE=1 GIT_TERMINAL_PROMPT=0 /usr/bin/git -C "$dest" \
         -c core.hooksPath=/dev/null -c http.followRedirects=false \
@@ -67,43 +68,57 @@ sync_one() {
       safe_git -C "$dest" rev-parse --verify -q "refs/remotes/origin/$branch" >/dev/null 2>&1 && ref="refs/remotes/origin/$branch"
     fi
     [ -n "$ref" ] || ref="FETCH_HEAD"
-    safe_git -C "$dest" reset --hard --quiet "$ref" >/dev/null 2>&1 || {
-      printf '%s\n' "$(jq -nc --arg project "$forge/$repo" --arg error "reset failed" '{project:$project,ok:false,error:$error}')"
-      return 1
-    }
-    safe_git -C "$dest" clean -fdq >/dev/null 2>&1 || true
+    target_sha="$(safe_git -C "$dest" rev-parse --verify -q "${ref}^{commit}" 2>/dev/null || true)"
+    if [ -z "$old_sha" ] || [ "$old_sha" != "$target_sha" ]; then
+      safe_git -C "$dest" reset --hard --quiet "$ref" >/dev/null 2>&1 || {
+        printf '%s\n' "$(jq -nc --arg project "$forge/$repo" --arg error "reset failed" '{project:$project,ok:false,error:$error}')"
+        return 1
+      }
+      safe_git -C "$dest" clean -fdq >/dev/null 2>&1 || true
+    fi
   else
-    local out="" slug="" src="" errf=""
-    errf="$(mktemp)"
-    if ! out="$(sudo -n -u "$SANDBOX_USER" "$HELPER" import --forge "$forge" --repo "$repo" 2>"$errf")"; then
-      err="$(cat "$errf" 2>/dev/null || true)"; rm -f "$errf"
+    local out="" src=""
+    _SYNC_ERRF="$(mktemp)"
+    _SYNC_SLUG=""
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+    trap 'rm -f "${_SYNC_ERRF:-}"; [ -n "${_SYNC_SLUG:-}" ] && sudo -n -u "$SANDBOX_USER" "$HELPER" cleanup-import "$_SYNC_SLUG" >/dev/null 2>&1 || true' EXIT
+    if ! out="$(sudo -n -u "$SANDBOX_USER" "$HELPER" import --forge "$forge" --repo "$repo" 2>"$_SYNC_ERRF")"; then
+      err="$(cat "$_SYNC_ERRF" 2>/dev/null || true)"
       printf '%s\n' "$(jq -nc --arg project "$forge/$repo" --arg error "${err:-import failed}" '{project:$project,ok:false,error:$error}')"
       return 1
     fi
-    rm -f "$errf"
-    slug="$(printf '%s' "$out" | jq -r '.slug')"
-    src="$(printf '%s' "$out" | jq -r '.path')"
+    local -a imp=()
+    mapfile -t imp < <(printf '%s' "$out" | jq -r '.slug, .path')
+    _SYNC_SLUG="${imp[0]:-}"
+    src="${imp[1]:-}"
     local rc=0
     err="$(safe_git -C "$dest" -c "safe.directory=$src" fetch --prune --tags --quiet "$src" '+refs/remotes/origin/*:refs/remotes/origin/*' 2>&1)" || rc=$?
     if [ "$rc" -eq 0 ]; then
       err="$(safe_git -C "$dest" -c "safe.directory=$src" fetch --quiet "$src" HEAD 2>&1)" || rc=$?
     fi
     if [ "$rc" -eq 0 ]; then
-      safe_git -C "$dest" reset --hard --quiet FETCH_HEAD >/dev/null 2>&1 || rc=$?
-      safe_git -C "$dest" clean -fdq >/dev/null 2>&1 || true
+      target_sha="$(safe_git -C "$dest" rev-parse --verify -q 'FETCH_HEAD^{commit}' 2>/dev/null || true)"
+      if [ -z "$old_sha" ] || [ "$old_sha" != "$target_sha" ]; then
+        safe_git -C "$dest" reset --hard --quiet FETCH_HEAD >/dev/null 2>&1 || rc=$?
+        safe_git -C "$dest" clean -fdq >/dev/null 2>&1 || true
+      fi
     fi
-    sudo -n -u "$SANDBOX_USER" "$HELPER" cleanup-import "$slug" >/dev/null 2>&1 || true
     if [ "$rc" -ne 0 ]; then
       printf '%s\n' "$(jq -nc --arg project "$forge/$repo" --arg error "${err:-sync failed}" '{project:$project,ok:false,error:$error}')"
       return 1
     fi
   fi
   safe_git -C "$dest" config core.hooksPath /nonexistent-hooks
-  fix_perms "$dest"
+  if [ -n "$old_sha" ] && [ "$old_sha" = "$target_sha" ]; then
+    fix_perms "$dest/.git"
+  else
+    fix_perms "$dest"
+  fi
   sha="$(safe_git -C "$dest" rev-parse --short HEAD 2>/dev/null || true)"
   printf '%s\n' "$(jq -nc --arg project "$forge/$repo" --arg sha "$sha" '{project:$project,ok:true,sha:$sha}')"
   return 0
-}
+)
 
 mode="import" forge="" repo="" url="" sync_target="" delete_target="" json_out=0
 while [ "$#" -gt 0 ]; do
@@ -151,8 +166,8 @@ if [ "$mode" = "sync" ]; then
     res="$(sync_one "$sf" "$sr")" || any_fail=1
     results+=("$res")
   else
-    while IFS= read -r gitdir; do
-      [ -n "$gitdir" ] || continue
+    for gitdir in "$PROJECTS_ROOT"/*/*/*/.git; do
+      [ -d "$gitdir" ] || continue
       rel="${gitdir#"$PROJECTS_ROOT/"}"
       rel="${rel%/.git}"
       sf="${rel%%/*}"
@@ -160,7 +175,7 @@ if [ "$mode" = "sync" ]; then
       forge_ok "$sf" && repo_ok "$sr" || continue
       res="$(sync_one "$sf" "$sr")" || any_fail=1
       results+=("$res")
-    done < <(find "$PROJECTS_ROOT" -mindepth 4 -maxdepth 4 -name .git -type d 2>/dev/null | sort)
+    done
   fi
   if [ "$json_out" -eq 1 ]; then
     if [ "${#results[@]}" -eq 0 ]; then

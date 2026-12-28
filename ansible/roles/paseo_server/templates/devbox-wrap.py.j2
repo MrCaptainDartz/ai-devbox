@@ -16,7 +16,6 @@ import threading
 import urllib.parse
 
 ENDPOINT_KEY = {{ paseo_server_endpoint_key | to_json }}
-HOST_NODE_BIN = {{ (paseo_server_node_root ~ "/bin") | to_json }}
 SSH_HOST = {{ devbox_workspace_ssh_host | default("127.0.0.1") | to_json }}
 PASEO_PORT = {{ paseo_server_port | default(6767) }}
 BOTS_RELAY_PORT = {{ paseo_bots_relay_port | default(6769) if (paseo_bots_plugin_enabled | default(false)) else 0 }}
@@ -225,13 +224,24 @@ def add_file_to_tar(tar: tarfile.TarFile, path: str, arcname: str, sandbox_mode:
         tar.addfile(info, io.BytesIO(patched))
 
 
-def sync_temp_paths_to_guest(port: str, paths: list[str], sandbox_mode: str) -> None:
-    if not paths:
+def sync_guest_files(port: str, temp_paths: list[str], sandbox_mode: str, include_vibe_keyring: bool) -> None:
+    keyring_payload: bytes | None = None
+    if include_vibe_keyring and VIBE_KEYRING_PORT > 0 and os.path.isfile(VIBE_KEYRING_TOKEN_FILE):
+        try:
+            with open(VIBE_KEYRING_TOKEN_FILE, "r", encoding="utf-8") as fh:
+                token = fh.read().strip()
+            if token:
+                keyring_payload = json.dumps({"port": VIBE_KEYRING_PORT, "token": token}).encode("utf-8")
+        except OSError:
+            pass
+    if not temp_paths and keyring_payload is None:
         return
+
     tmp_roots = {r for p in ("/tmp", tempfile.gettempdir()) for r in (p, os.path.realpath(p))}
     buf = io.BytesIO()
+    keyring_tmp = f"run/.devbox-vibe-keyring.{os.getpid()}.tmp"
     with tarfile.open(fileobj=buf, mode="w") as tar:
-        for p in paths:
+        for p in temp_paths:
             arcname = p.lstrip("/")
             if os.path.isdir(p):
                 tar.add(p, arcname=arcname, recursive=False)
@@ -248,42 +258,37 @@ def sync_temp_paths_to_guest(port: str, paths: list[str], sandbox_mode: str) -> 
                 if parent and parent != "/" and parent not in tmp_roots:
                     tar.add(parent, arcname=parent.lstrip("/"), recursive=False)
                 add_file_to_tar(tar, p, arcname, sandbox_mode)
-    proc = subprocess.run(
-        base_ssh_cmd(port, tty=False) + ["--", "tar -xf - -C /"],
-        input=buf.getvalue(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=15,
-    )
-    if proc.returncode != 0:
-        die(f"failed to mirror temp files into sandbox: {proc.stderr.decode('utf-8', errors='replace').strip()}", proc.returncode)
+        if keyring_payload is not None:
+            info = tarfile.TarInfo(name=keyring_tmp)
+            info.size = len(keyring_payload)
+            info.mode = 0o600
+            tar.addfile(info, io.BytesIO(keyring_payload))
 
+    if keyring_payload is not None:
+        remote = f"umask 077 && trap 'rm -f /{keyring_tmp}' EXIT && tar -xf - --no-same-owner -C / && mv -f /{keyring_tmp} /run/devbox-vibe-keyring.json"
+    else:
+        remote = "tar -xf - --no-same-owner -C /"
 
-def sync_vibe_keyring_config(port: str) -> None:
-    # Atomically push keyring port + bearer token over stdin into guest tmpfs (0600, never in argv).
-    if VIBE_KEYRING_PORT <= 0 or not os.path.isfile(VIBE_KEYRING_TOKEN_FILE):
-        return
     try:
-        with open(VIBE_KEYRING_TOKEN_FILE, "r", encoding="utf-8") as fh:
-            token = fh.read().strip()
-    except OSError:
-        return
-    if not token:
-        return
-    payload = json.dumps({"port": VIBE_KEYRING_PORT, "token": token}).encode("utf-8")
-    remote = "umask 077 && tmp=$(mktemp /run/.devbox-vibe-keyring.XXXXXX) && trap 'rm -f \"$tmp\"' EXIT && cat > \"$tmp\" && mv -f \"$tmp\" /run/devbox-vibe-keyring.json"
-    try:
-        res = subprocess.run(
+        proc = subprocess.run(
             base_ssh_cmd(port, tty=False) + ["--", remote],
-            input=payload, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=10,
+            input=buf.getvalue(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=15,
         )
-        if res.returncode != 0:
-            err = res.stderr.decode("utf-8", errors="replace").strip()
-            sys.stderr.write(f"devbox-wrap: warning: vibe keyring sync exited {res.returncode}: {err}\n")
     except (subprocess.TimeoutExpired, OSError) as exc:
+        if temp_paths:
+            die(f"failed to mirror temp files into sandbox: {exc}", 1)
         sys.stderr.write(f"devbox-wrap: warning: failed to sync vibe keyring config: {exc}\n")
+        return
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        if temp_paths:
+            die(f"failed to mirror temp files into sandbox: {err}", proc.returncode)
+        sys.stderr.write(f"devbox-wrap: warning: vibe keyring sync exited {proc.returncode}: {err}\n")
 
 
 def rewrite_guest_command(mode: str, cmd: str, args: list[str], sessions_dir: str) -> tuple[str, list[str]]:
     new_cmd, new_args = cmd, list(args)
-    if cmd == "pi" or cmd.endswith("/pi") or cmd == HOST_NODE_BIN + "/pi":
+    if cmd == "pi" or cmd.endswith("/pi"):
         new_cmd = GUEST_PI_BIN
         if mode == "agent" and sessions_dir and sessions_dir != "-":
             has_session = any(
@@ -342,10 +347,8 @@ def patch_acp_jsonrpc_line(raw: bytes, sandbox_mode: str) -> bytes:
 def _kill_guest_by_tag(port: str, wrap_tag: str) -> None:
     # Last-resort cleanup (best-effort on env-inheriting children) when EOF does not terminate the guest agent.
     remote = (
-        'pids=""; for f in /proc/[0-9]*/environ; do '
-        'grep -qza "^DEVBOX_WRAP_TAG=' + wrap_tag + '$" "$f" 2>/dev/null || continue; '
-        'p=${f#/proc/}; p=${p%/environ}; [ "$p" = "$$" ] && continue; '
-        'pids="$pids $p"; done; '
+        'pids=$(grep -lzaFx "DEVBOX_WRAP_TAG=' + wrap_tag + '" /proc/[0-9]*/environ 2>/dev/null '
+        '| awk -F/ -v self="$$" \'$3 != self {print $3}\'); '
         '[ -n "$pids" ] || exit 0; '
         'kill -TERM $pids 2>/dev/null || true; sleep 0.3; '
         'kill -KILL $pids 2>/dev/null || true'
@@ -500,8 +503,10 @@ def main() -> None:
     if mode not in ("agent", "terminal", "command") or sandbox_mode not in ("worker", "full", "bot") or not port.isdigit():
         die(f"invalid arguments: mode={mode} sandbox_mode={raw_sandbox_mode} port={port}", 2)
 
-    if mode == "agent":
-        sync_temp_paths_to_guest(port, collect_host_temp_paths(args), sandbox_mode)
+    guest_cmd, guest_args = rewrite_guest_command(mode, cmd, args, sessions_dir)
+    temp_paths = collect_host_temp_paths(args) if mode == "agent" else []
+    need_vibe_keyring = VIBE_KEYRING_PORT > 0 and (guest_cmd in (GUEST_VIBE_BIN, GUEST_VIBE_ACP_BIN) or mode == "terminal")
+    sync_guest_files(port, temp_paths, sandbox_mode, need_vibe_keyring)
 
     # Record activity outside the guest-mounted sessions tree.
     if sessions_dir and sessions_dir != "-":
@@ -514,10 +519,6 @@ def main() -> None:
                 os.utime(marker, None)
             except OSError:
                 pass
-
-    guest_cmd, guest_args = rewrite_guest_command(mode, cmd, args, sessions_dir)
-    if VIBE_KEYRING_PORT > 0 and (guest_cmd in (GUEST_VIBE_BIN, GUEST_VIBE_ACP_BIN) or mode == "terminal"):
-        sync_vibe_keyring_config(port)
     env_assigns = [f"{k}={os.environ[k]}" for k in SAFE_ENV_KEYS if os.environ.get(k)]
     if no_ask:
         env_assigns.append("DEVBOX_NO_ASK_USER=1")

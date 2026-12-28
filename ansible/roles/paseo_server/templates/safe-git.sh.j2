@@ -210,12 +210,22 @@ def main() -> None:
         env_assigns = [f"{k}={abs_real(v, cur_dir)}" for k, v in (("GIT_DIR", env_git_dir), ("GIT_WORK_TREE", env_work_tree)) if v]
         remote_argv = (["env", "--"] + env_assigns if env_assigns else []) + ["git"] + norm_args
         remote_cmd = f"cd {shlex.quote(cwd)} && exec {' '.join(shlex.quote(t) for t in remote_argv)}"
+        ctl_dir = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or os.path.join(os.path.expanduser("~"), ".paseo"), "safe-git-ctl")
+        ctl_sock = os.path.join(ctl_dir, f"{rec.get('instance', 'sb')}-{rec['port']}.sock")
+        mux = []
+        try:
+            os.makedirs(ctl_dir, mode=0o700, exist_ok=True)
+            os.chmod(ctl_dir, 0o700)
+            if len(ctl_sock.encode()) < 100:
+                mux = ["-o", "ControlMaster=auto", "-o", "ControlPersist=60", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2", "-o", f"ControlPath={ctl_sock}"]
+        except OSError:
+            pass
         os.execvp("ssh", [
             "ssh", "-T", "-q", "-F", "/dev/null", "-a", "-x", "-i", ENDPOINT_KEY,
             "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes",
-            "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=no",
+            "-o", "ConnectTimeout=3", "-o", "StrictHostKeyChecking=no",
             "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR",
-            "-p", str(rec["port"]), f"root@{SSH_HOST}", "--", remote_cmd,
+            *mux, "-p", str(rec["port"]), f"root@{SSH_HOST}", "--", remote_cmd,
         ])
 
     if has_unsafe_cfg:

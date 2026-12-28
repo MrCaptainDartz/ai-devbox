@@ -6,6 +6,7 @@
     name: nftables
     state: present
     update_cache: true
+    cache_valid_time: 3600
   when: dev_egress_filter_enabled | default(true)
 
 # The agent uid is assigned by useradd and never fixed: it must be resolved here.

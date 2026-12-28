@@ -137,21 +137,23 @@
 
 - name: Download the msb runtime and its kernel library
   ansible.builtin.get_url:
-    url: "{{ item }}"
-    dest: "{{ devbox_msb_download_dir }}/"
+    url: "{{ devbox_msb_release_url }}/{{ item }}"
+    dest: "{{ devbox_msb_download_dir }}/{{ item }}"
     owner: root
     group: root
     mode: '0600'
   loop:
-    - "{{ devbox_msb_release_url }}/{{ devbox_msb_binary_asset }}"
-    - "{{ devbox_msb_release_url }}/{{ devbox_msb_libkrunfw_asset }}"
-    - "{{ devbox_msb_release_url }}/checksums.sha256"
+    - "{{ devbox_msb_binary_asset }}"
+    - "{{ devbox_msb_libkrunfw_asset }}"
+    - checksums.sha256
+  register: devbox_msb_downloads
 
 - name: Verify both artefacts against the published checksums
   ansible.builtin.command:
     cmd: sha256sum -c --ignore-missing checksums.sha256
     chdir: "{{ devbox_msb_download_dir }}"
   changed_when: false
+  when: devbox_msb_downloads is changed
 
 - name: Create the runtime directories
   ansible.builtin.file:
@@ -185,12 +187,6 @@
     owner: root
     group: root
     mode: '0644'
-
-- name: Put the sandbox account in the KVM group
-  ansible.builtin.user:
-    name: "{{ devbox_msb_dev_name }}"
-    groups: "{{ devbox_msb_kvm_group }}"
-    append: true
 
 # Back msb microVM RAM with 2 MiB host hugepages (msb does not call MADV_HUGEPAGE); compact instead of 4 KiB nested-NPT fallbacks.
 - name: Configure host Transparent Huge Pages for KVM microVMs
@@ -365,20 +361,26 @@
     mode: '0755'
   when: devbox_msb_enabled | default(false)
 
-- name: Deploy the idle worker auto-stop and Pi tool bridge scripts
+- name: Deploy the idle worker auto-stop script
   ansible.builtin.template:
-    src: "{{ item }}.j2"
-    dest: "/usr/local/bin/{{ item }}"
+    src: devbox-idle-stop.j2
+    dest: /usr/local/bin/devbox-idle-stop
     owner: root
     group: root
     mode: '0755'
-  loop:
-    - devbox-idle-stop
-    - devbox-pi-bridge
-  register: devbox_helper_scripts
   when: devbox_msb_enabled | default(false)
 
-- name: Deploy the workspace endpoint, idle-stop, and Pi bridge user units
+- name: Deploy the Pi tool bridge script
+  ansible.builtin.template:
+    src: devbox-pi-bridge.j2
+    dest: /usr/local/bin/devbox-pi-bridge
+    owner: root
+    group: root
+    mode: '0755'
+  register: devbox_pi_bridge_script
+  when: devbox_msb_enabled | default(false)
+
+- name: Deploy the workspace endpoint and idle-stop user units
   ansible.builtin.template:
     src: "{{ item }}.j2"
     dest: "{{ devbox_workspace_unit_dir }}/{{ item }}"
@@ -389,8 +391,17 @@
     - devbox-workspace@.service
     - devbox-idle-stop.service
     - devbox-idle-stop.timer
-    - devbox-pi-bridge.service
-  register: devbox_workspace_unit
+  register: devbox_workspace_units
+  when: devbox_msb_enabled | default(false)
+
+- name: Deploy the Pi bridge user unit
+  ansible.builtin.template:
+    src: devbox-pi-bridge.service.j2
+    dest: "{{ devbox_workspace_unit_dir }}/devbox-pi-bridge.service"
+    owner: "{{ devbox_msb_dev_name }}"
+    group: "{{ devbox_msb_dev_name }}"
+    mode: '0644'
+  register: devbox_pi_bridge_unit
   when: devbox_msb_enabled | default(false)
 
 - name: Read the sandbox account uid
@@ -400,24 +411,13 @@
   changed_when: false
   when: devbox_msb_enabled | default(false)
 
-- name: Reload the sandbox account's systemd manager
-  ansible.builtin.command:
-    cmd: "systemctl --user daemon-reload"
-  become: true
-  become_user: "{{ devbox_msb_dev_name }}"
-  environment:
-    XDG_RUNTIME_DIR: "/run/user/{{ devbox_dev_uid.stdout }}"
-  changed_when: true
-  when:
-    - devbox_msb_enabled | default(false)
-    - devbox_workspace_unit.changed | default(false)
-
 - name: Enable or disable the idle worker auto-stop timer
   ansible.builtin.systemd_service:
     name: devbox-idle-stop.timer
     scope: user
     enabled: "{{ (devbox_workspace_idle_stop_hours | default(4) | int) > 0 }}"
     state: "{{ 'started' if (devbox_workspace_idle_stop_hours | default(4) | int) > 0 else 'stopped' }}"
+    daemon_reload: "{{ (devbox_workspace_units.changed | default(false)) or (devbox_pi_bridge_unit.changed | default(false)) }}"
   become: true
   become_user: "{{ devbox_msb_dev_name }}"
   environment:
@@ -431,7 +431,7 @@
     name: devbox-pi-bridge.service
     scope: user
     enabled: "{{ pi_bridge_needed | bool }}"
-    state: "{{ 'restarted' if ((pi_bridge_needed | bool) and ((devbox_helper_scripts.changed | default(false)) or (devbox_workspace_unit.changed | default(false)))) else ('started' if (pi_bridge_needed | bool) else 'stopped') }}"
+    state: "{{ 'restarted' if ((pi_bridge_needed | bool) and ((devbox_pi_bridge_script.changed | default(false)) or (devbox_pi_bridge_unit.changed | default(false)))) else ('started' if (pi_bridge_needed | bool) else 'stopped') }}"
   become: true
   become_user: "{{ devbox_msb_dev_name }}"
   environment:

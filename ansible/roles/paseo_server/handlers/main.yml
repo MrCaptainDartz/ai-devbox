@@ -1,13 +1,10 @@
 ---
-- name: Reload systemd daemon
-  ansible.builtin.systemd_service:
-    daemon_reload: true
-
 - name: Restart Paseo server
   ansible.builtin.systemd_service:
     name: "{{ paseo_server_service_name }}"
     state: restarted
     daemon_reload: true
+  register: paseo_server_restarted
   when: paseo_server_enabled | default(false)
 
 - name: Reload Paseo config
@@ -30,7 +27,9 @@
         ) || systemctl restart {{ paseo_server_service_name | quote }}
       fi
     executable: /bin/bash
-  when: paseo_server_enabled | default(false)
+  when:
+    - paseo_server_enabled | default(false)
+    - not (paseo_server_restarted.changed | default(false))
 
 - name: Reload paseo-msb plugin
   ansible.builtin.shell:
@@ -48,4 +47,6 @@
           || systemctl restart {{ paseo_server_service_name | quote }}
       fi
     executable: /bin/bash
-  when: paseo_server_enabled | default(false)
+  when:
+    - paseo_server_enabled | default(false)
+    - not (paseo_server_restarted.changed | default(false))

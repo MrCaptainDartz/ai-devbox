@@ -67,7 +67,6 @@
         {{ sandbox_user_helper }} create *, \
         {{ sandbox_user_helper }} archive *, \
         {{ sandbox_user_helper }} destroy *, \
-        {{ sandbox_user_helper }} suspend *, \
         {{ sandbox_user_helper }} resume *, \
         {{ sandbox_user_helper }} import *, \
         {{ sandbox_user_helper }} cleanup-import *, \

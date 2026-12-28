@@ -376,16 +376,6 @@ function SandboxProfileField({ theme, layout }: PluginNewWorkspaceItemProps) {
   const yellow = c.statusWarning ?? c.accent;
   const visual = options.find((option) => option.value === value) ?? options[0];
 
-  const staleProfile = explicit !== undefined && explicit !== null && explicit !== value;
-  const staleLan = !LAN_ENABLED && nw.metadata["paseo-msb.lanAllow"] !== undefined && nw.metadata["paseo-msb.lanAllow"] !== null;
-  useEffect(() => {
-    if (!staleProfile && !staleLan) return;
-    void nw.setMetadata({
-      ...(staleProfile ? { "paseo-msb.profile": null } : {}),
-      ...(staleLan ? { "paseo-msb.lanAllow": null } : {}),
-    }).catch(() => {});
-  }, [nw.setMetadata, staleProfile, staleLan]);
-
   const selectProfile = async (next: SandboxProfile) => {
     if (saving) return;
     setSaving(true);
@@ -657,15 +647,7 @@ function MemoryLimitField({ theme, layout }: PluginNewWorkspaceItemProps) {
   const validRaw = typeof raw === "number" && WORKER_MEMORY_PRESETS_GB.includes(raw) ? raw : undefined;
   const value = validRaw ?? WORKER_MEMORY_DEFAULT_GB;
   const custom = value !== WORKER_MEMORY_DEFAULT_GB;
-  const hidden = profile === "bot" || WORKER_MEMORY_PRESETS_GB.length <= 1;
-  const stale = raw !== undefined && raw !== null && (hidden || validRaw === undefined);
-
-  useEffect(() => {
-    if (!stale) return;
-    void nw.setMetadata({ "paseo-msb.memoryGb": null }).catch(() => {});
-  }, [nw.setMetadata, stale]);
-
-  if (hidden) return null;
+  if (profile === "bot" || WORKER_MEMORY_PRESETS_GB.length <= 1) return null;
 
   const yellow = c.statusWarning ?? c.accent;
   const selectMemory = async (gb: number) => {
@@ -732,7 +714,24 @@ function MemoryLimitField({ theme, layout }: PluginNewWorkspaceItemProps) {
 
 // Group sandbox controls in one row so mobile displays labeled tiles side by side instead of stacked thin bars.
 function SandboxControlsField(props: PluginNewWorkspaceItemProps) {
+  const nw = useNewWorkspace();
   const isMobile = props.layout.compact || props.layout.platform !== "web";
+  const explicit = nw.metadata["paseo-msb.profile"];
+  const profile = resolveSelectedProfile(nw.project?.name, Boolean(nw.project), explicit);
+  const rawMem = nw.metadata["paseo-msb.memoryGb"];
+  const staleProfile = explicit !== undefined && explicit !== null && explicit !== profile;
+  const staleLan = !LAN_ENABLED && nw.metadata["paseo-msb.lanAllow"] !== undefined && nw.metadata["paseo-msb.lanAllow"] !== null;
+  const staleMem = rawMem !== undefined && rawMem !== null && (profile === "bot" || WORKER_MEMORY_PRESETS_GB.length <= 1 || typeof rawMem !== "number" || !WORKER_MEMORY_PRESETS_GB.includes(rawMem));
+
+  useEffect(() => {
+    if (!staleProfile && !staleLan && !staleMem) return;
+    void nw.setMetadata({
+      ...(staleProfile ? { "paseo-msb.profile": null } : {}),
+      ...(staleLan ? { "paseo-msb.lanAllow": null } : {}),
+      ...(staleMem ? { "paseo-msb.memoryGb": null } : {}),
+    }).catch(() => {});
+  }, [nw.setMetadata, staleProfile, staleLan, staleMem]);
+
   return (
     <View style={{ flexDirection: "row", alignItems: isMobile ? "stretch" : "center", gap: isMobile ? 8 : 6 }}>
       <BranchNameField {...props} />
@@ -759,43 +758,35 @@ function AskQuestionsToggle() {
   );
 }
 
+const BADGE_SPECS: Record<string, { icon: string; label: string; tone: "info" | "warning" | "muted" | "danger"; a11y: string }> = {
+  "bot:lan": { icon: "Bot", label: "BOT · LAN", tone: "warning", a11y: "Bot microVM with LAN access" },
+  bot: { icon: "Bot", label: "BOT", tone: "info", a11y: "Bot microVM" },
+  "full:lan": { icon: "ShieldAlert", label: "FULL · LAN", tone: "warning", a11y: "Full Access microVM with LAN access" },
+  full: { icon: "ShieldAlert", label: "FULL", tone: "warning", a11y: "Full Access microVM" },
+  "worker:lan": { icon: "Network", label: "WORKER · LAN", tone: "warning", a11y: "Worker microVM with LAN access" },
+  worker: { icon: "Shield", label: "WORKER", tone: "muted", a11y: "Worker microVM" },
+  host: { icon: "AlertTriangle", label: "HOST", tone: "danger", a11y: "Unisolated host workspace (blocked)" },
+};
+
 function SandboxProfileBadge({ workspaceId }: PluginWorkspaceRowBadgeItemProps) {
-  const directory = useWorkspace(workspaceId, (workspace) => workspace.directory);
-  const metaMode = useWorkspace(workspaceId, (workspace) => {
+  const key = useWorkspace(workspaceId, (workspace) => {
+    const directory = workspace.directory;
+    if (!directory) return null;
     const msb = workspace.metadata?.["paseo-msb"];
-    return msb && typeof msb === "object" && !Array.isArray(msb) && typeof (msb as { mode?: unknown }).mode === "string"
-      ? (msb as { mode: string }).mode
-      : null;
+    const obj = msb && typeof msb === "object" && !Array.isArray(msb) ? (msb as { mode?: unknown; lanAllow?: unknown }) : null;
+    const mode = typeof obj?.mode === "string" ? obj.mode : null;
+    const hasLan = Array.isArray(obj?.lanAllow) && obj.lanAllow.length > 0;
+    if (mode === "bot" || isBotPath(directory)) return hasLan ? "bot:lan" : "bot";
+    if (mode === "full") return hasLan ? "full:lan" : "full";
+    if (mode === "worker") return hasLan ? "worker:lan" : "worker";
+    if (directory.startsWith(WORK_PREFIX)) {
+      const slug = workSlug(directory);
+      return slug.startsWith("wfull") ? "full" : slug.startsWith("wlan") ? "worker:lan" : "worker";
+    }
+    return "host";
   });
-  const hasLan = useWorkspace(workspaceId, (workspace) => {
-    const msb = workspace.metadata?.["paseo-msb"];
-    if (!msb || typeof msb !== "object" || Array.isArray(msb)) return false;
-    const lan = (msb as { lanAllow?: unknown }).lanAllow;
-    return Array.isArray(lan) && lan.length > 0;
-  });
-  if (!directory) return null;
-  if (metaMode === "bot" || isBotPath(directory)) {
-    return hasLan
-      ? <WorkspaceRowBadge icon="Bot" label="BOT · LAN" tone="warning" accessibilityLabel="Bot microVM with LAN access" />
-      : <WorkspaceRowBadge icon="Bot" label="BOT" tone="info" accessibilityLabel="Bot microVM" />;
-  }
-  if (metaMode === "full") {
-    return hasLan
-      ? <WorkspaceRowBadge icon="ShieldAlert" label="FULL · LAN" tone="warning" accessibilityLabel="Full Access microVM with LAN access" />
-      : <WorkspaceRowBadge icon="ShieldAlert" label="FULL" tone="warning" accessibilityLabel="Full Access microVM" />;
-  }
-  if (metaMode === "worker" && hasLan) {
-    return <WorkspaceRowBadge icon="Network" label="WORKER · LAN" tone="warning" accessibilityLabel="Worker microVM with LAN access" />;
-  }
-  if (metaMode === "worker") return <WorkspaceRowBadge icon="Shield" label="WORKER" tone="muted" accessibilityLabel="Worker microVM" />;
-  if (directory.startsWith(WORK_PREFIX)) {
-    const slug = workSlug(directory);
-    if (slug.startsWith("wfull")) return <WorkspaceRowBadge icon="ShieldAlert" label="FULL" tone="warning" accessibilityLabel="Full Access microVM" />;
-    return slug.startsWith("wlan")
-      ? <WorkspaceRowBadge icon="Network" label="WORKER · LAN" tone="warning" accessibilityLabel="Worker microVM with LAN access" />
-      : <WorkspaceRowBadge icon="Shield" label="WORKER" tone="muted" accessibilityLabel="Worker microVM" />;
-  }
-  return <WorkspaceRowBadge icon="AlertTriangle" label="HOST" tone="danger" accessibilityLabel="Unisolated host workspace (blocked)" />;
+  const spec = key ? BADGE_SPECS[key] : null;
+  return spec ? <WorkspaceRowBadge icon={spec.icon} label={spec.label} tone={spec.tone} accessibilityLabel={spec.a11y} /> : null;
 }
 
 function LanApprovalFooter({ agentId, host, theme }: PluginChatFooterItemProps) {
@@ -1047,10 +1038,9 @@ function ProjectsScreen({ theme, host, layout }: PluginScreenProps) {
   const [target, setTarget] = useState("");
   const [importError, setImportError] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
-  const [syncingId, setSyncingId] = useState<string | null>(null);
 
   const queryKey = ["devbox-projects", host.id];
-  const query = useQuery({ queryKey, queryFn: () => listProjects({}) });
+  const query = useQuery({ queryKey, queryFn: () => listProjects({}), staleTime: 15_000 });
 
   const forges = query.data?.forges ?? [];
   const projects = query.data?.projects ?? [];
@@ -1092,9 +1082,8 @@ function ProjectsScreen({ theme, host, layout }: PluginScreenProps) {
   });
 
   const syncMut = useMutation({
-    mutationFn: (project?: string) => { setSyncingId(project ?? "__all__"); return syncProjects(project ? { project } : {}); },
+    mutationFn: (project?: string) => syncProjects(project ? { project } : {}),
     onSuccess: ({ results }) => {
-      setSyncingId(null);
       const failed = results.filter((r) => !r.ok);
       if (failed.length > 0) toast.error(failed.map((r) => `${r.project}: ${r.error ?? "sync failed"}`).join(" · "));
       else if (results.length === 1) toast.show(`Synced ${results[0].project} (${results[0].sha ?? "ok"})`, { variant: "success" });
@@ -1102,7 +1091,7 @@ function ProjectsScreen({ theme, host, layout }: PluginScreenProps) {
       else toast.show("No projects to sync", { variant: "info" });
       void queryClient.invalidateQueries({ queryKey });
     },
-    onError: (err) => { setSyncingId(null); toast.error(errMsg(err)); },
+    onError: (err) => toast.error(errMsg(err)),
   });
 
   const deleteMut = useMutation({
@@ -1146,7 +1135,7 @@ function ProjectsScreen({ theme, host, layout }: PluginScreenProps) {
           </View>
 
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: layout.compact ? "flex-end" : "flex-start", gap: 8 }}>
-            <PillButton c={c} icon="RefreshCw" label={syncingId === "__all__" ? "Syncing…" : "Sync all"} variant="outline" disabled={busy || projects.length === 0} onPress={() => syncMut.mutate(undefined)} />
+            <PillButton c={c} icon="RefreshCw" label={syncMut.isPending && syncMut.variables === undefined ? "Syncing…" : "Sync all"} variant="outline" disabled={busy || projects.length === 0} onPress={() => syncMut.mutate(undefined)} />
             <PillButton c={c} icon="Plus" label="Import project" variant="surface" disabled={busy} onPress={openImportModal} />
           </View>
         </View>
@@ -1204,7 +1193,7 @@ function ProjectsScreen({ theme, host, layout }: PluginScreenProps) {
                       <Text style={{ color: isDeclaredForge ? c.statusSuccess : c.foregroundMuted, fontSize: 12, fontWeight: "500" }}>{forgeLabel(p.forge)}</Text>
                     </View>
                     <PillButton c={c} icon="Copy" variant="outline" accessibilityLabel={`Copy /projects/${p.id}`} onPress={() => void handleCopyBotPath(p.id)} />
-                    <PillButton c={c} icon="RefreshCw" label={syncingId === p.id ? "Syncing…" : "Sync"} variant="surface" size="xs" disabled={busy} onPress={() => syncMut.mutate(p.id)} />
+                    <PillButton c={c} icon="RefreshCw" label={syncMut.isPending && syncMut.variables === p.id ? "Syncing…" : "Sync"} variant="surface" size="xs" disabled={busy} onPress={() => syncMut.mutate(p.id)} />
                     <PillButton c={c} icon="Trash2" variant="outline" accessibilityLabel={`Delete ${p.id}`} disabled={busy} onPress={() => setDeleteTarget(p.id)} />
                   </View>
                 </View>

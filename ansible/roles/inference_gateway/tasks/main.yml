@@ -67,6 +67,7 @@
   ansible.builtin.command:
     cmd: "sh -c 'umask 027 && uv venv --python {{ inference_gateway_python }} {{ inference_gateway_venv_dir }}'"
     creates: "{{ inference_gateway_venv_dir }}/bin/python"
+  register: inference_gateway_venv
   environment:
     PATH: "/usr/local/bin:{{ ansible_facts['env']['PATH'] | default('/usr/bin:/bin') }}"
     # Otherwise uv installs the interpreter under /root, out of the gateway user's reach.
@@ -82,7 +83,8 @@
 
 - name: Install the pinned gateway version
   ansible.builtin.command:
-    cmd: "sh -c 'umask 027 && uv pip install --python {{ inference_gateway_venv_dir }}/bin/python \"litellm[proxy]=={{ inference_gateway_version }}\"'"
+    cmd: "sh -c 'umask 027 && uv pip install --no-cache --python {{ inference_gateway_venv_dir }}/bin/python \"litellm[proxy]=={{ inference_gateway_version }}\"'"
+  register: inference_gateway_pip
   environment:
     PATH: "/usr/local/bin:{{ ansible_facts['env']['PATH'] | default('/usr/bin:/bin') }}"
   when:
@@ -110,7 +112,9 @@
     owner: root
     group: "{{ inference_gateway_user }}"
     recurse: true
-  when: inference_gateway_enabled | default(true)
+  when:
+    - inference_gateway_enabled | default(true)
+    - (inference_gateway_venv.changed | default(false)) or (inference_gateway_pip.changed | default(false))
 
 - name: Deploy the gateway configuration
   ansible.builtin.template:

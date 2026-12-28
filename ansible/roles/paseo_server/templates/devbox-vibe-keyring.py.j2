@@ -119,16 +119,22 @@ def save_store(data: dict) -> None:
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    timeout = 10
+
     def log_message(self, fmt, *args):
         pass
 
     def _send(self, code: int, body: bytes = b"") -> None:
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        if body:
-            self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+        except OSError:
+            pass
 
     def _check_oidc_auth(self) -> bool:
         if self.path != "/oidc":
@@ -161,8 +167,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send(413 if length > MAX_BODY_BYTES else 400)
             return
         try:
-            raw = self.rfile.read(length).decode("utf-8", errors="strict")
-        except UnicodeDecodeError:
+            raw_bytes = self.rfile.read(length)
+            raw = raw_bytes.decode("utf-8", errors="strict") if len(raw_bytes) == length else None
+        except (TimeoutError, UnicodeDecodeError, OSError):
+            self._send(400)
+            return
+        if raw is None:
             self._send(400)
             return
         candidate = parse_valid_token(raw, check_bounds=True)
@@ -190,5 +200,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send(204)
 
 
+class Server(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 if __name__ == "__main__":
-    http.server.ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+    Server((HOST, PORT), Handler).serve_forever()

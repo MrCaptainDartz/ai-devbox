@@ -23,10 +23,10 @@ RUN apt-get update -qq \
 
 # Latest Node 24 LTS (checksum-verified from official SHASUMS256.txt) and latest ast-grep.
 RUN set -eu; mkdir -p /tmp/node; cd /tmp/node; \
-    curl -fsSL -o SHASUMS256.txt "https://nodejs.org/dist/latest-v24.x/SHASUMS256.txt"; \
+    curl -fsSL --retry 3 -o SHASUMS256.txt "https://nodejs.org/dist/latest-v24.x/SHASUMS256.txt"; \
     grep "linux-x64\.tar\.xz\$" SHASUMS256.txt > node.sum; \
     node_archive="$(awk '{print $2}' node.sum)"; \
-    curl -fsSL -o "$node_archive" "https://nodejs.org/dist/latest-v24.x/${node_archive}"; \
+    curl -fsSL --retry 3 -o "$node_archive" "https://nodejs.org/dist/latest-v24.x/${node_archive}"; \
     sha256sum -c --quiet node.sum; \
     tar -xJf "$node_archive" -C /usr/local --strip-components=1 --exclude CHANGELOG.md --exclude LICENSE; \
     cd /; rm -rf /tmp/node; \
@@ -37,7 +37,7 @@ RUN set -eu; mkdir -p /tmp/node; cd /tmp/node; \
 
 # Latest verification & IaC toolchain (resolved from GitHub releases/latest + official checksums).
 RUN set -eu; cd /tmp; \
-    gh_ver() { curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$1/releases/latest" | sed 's|.*/v||'; }; \
+    gh_ver() { curl -fsSLI --retry 3 -o /dev/null -w '%{url_effective}' "https://github.com/$1/releases/latest" | sed 's|.*/v||'; }; \
     fetch_gh() { \
       repo="$1"; asset_tpl="$2"; sums_tpl="$3"; out="$4"; \
       v="$(gh_ver "$repo")"; \
@@ -65,28 +65,11 @@ RUN set -eu; cd /tmp; \
     ln -sf /opt/ansible-lint/bin/ansible-lint /usr/local/bin/ansible-lint; \
     ln -sf /opt/ansible-lint/bin/ansible-playbook /usr/local/bin/ansible-playbook
 
-# Latest coding agents (selected via build-args INSTALL_PI / INSTALL_AGY / INSTALL_VIBE).
-ARG INSTALL_PI=1
+# Latest coding agents (separate layers so config edits do not invalidate heavy tool downloads).
+RUN : > /etc/devbox-agents
+
 ARG INSTALL_AGY=0
-ARG INSTALL_VIBE=0
-# settings.json is templated by Ansible into /var/lib/devbox/images/workspace/src (reused by devbox-image-refresh).
-COPY settings.json /tmp/settings.json
-COPY devbox_vibe_keyring.py /tmp/devbox_vibe_keyring.py
 RUN set -eu; \
-    : > /etc/devbox-agents; \
-    if [ "${INSTALL_PI}" = "1" ]; then \
-      npm install --global --no-audit --no-fund "@earendil-works/pi-coding-agent@latest"; \
-      jq -r '.packages[]' /tmp/settings.json | while read -r pkg; do pi install "$pkg"; done; \
-      mkdir -p /opt/pi-ask-user; \
-      npm install --prefix /opt/pi-ask-user --omit=peer --no-audit --no-fund "@juicesharp/rpiv-ask-user-question@latest" "@juicesharp/rpiv-i18n@latest"; \
-      npm cache clean --force; \
-      mv /usr/local/bin/pi /usr/local/bin/pi-real; \
-      printf '#!/bin/sh\ncase "${1:-}" in install|remove|update|list|config|--version|-v|--help|-h) exec /usr/local/bin/pi-real "$@" ;; esac\nif [ "${DEVBOX_NO_ASK_USER:-0}" != "1" ] && [ -d /opt/pi-ask-user/node_modules/@juicesharp/rpiv-ask-user-question ]; then\n  exec /usr/local/bin/pi-real --extension /opt/pi-ask-user/node_modules/@juicesharp/rpiv-ask-user-question "$@"\nfi\nexec /usr/local/bin/pi-real "$@"\n' > /usr/local/bin/pi; \
-      chmod 0755 /usr/local/bin/pi; \
-      install -D -m 0600 /tmp/settings.json /root/.pi/agent/settings.json; \
-      (printf '{"type":"get_commands"}\n'; sleep 5) | timeout 60 /usr/local/bin/pi --mode rpc --no-session >/dev/null 2>&1 || true; \
-      echo pi >> /etc/devbox-agents; \
-    fi; \
     if [ "${INSTALL_AGY}" = "1" ]; then \
       manifest="$(curl -fsSL --retry 3 "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json")"; \
       agy_url="$(printf '%s' "$manifest" | jq -r '.url // empty')"; \
@@ -100,9 +83,12 @@ RUN set -eu; \
       mkdir -p /root/.gemini/antigravity-cli; \
       chmod 700 /root/.gemini /root/.gemini/antigravity-cli; \
       echo antigravity >> /etc/devbox-agents; \
-    fi; \
+    fi
+
+ARG INSTALL_VIBE=0
+RUN set -eu; \
     if [ "${INSTALL_VIBE}" = "1" ]; then \
-      uv_ver="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/astral-sh/uv/releases/latest" | sed 's|.*/tag/v\?||')"; \
+      uv_ver="$(curl -fsSLI --retry 3 -o /dev/null -w '%{url_effective}' "https://github.com/astral-sh/uv/releases/latest" | sed 's|.*/tag/v\?||')"; \
       uv_asset="uv-x86_64-unknown-linux-gnu.tar.gz"; \
       uv_base="https://github.com/astral-sh/uv/releases/download/${uv_ver}"; \
       curl -fsSL --retry 3 -o "/tmp/${uv_asset}" "${uv_base}/${uv_asset}"; \
@@ -113,9 +99,6 @@ RUN set -eu; \
       UV_TOOL_DIR=/opt/vibe-tools UV_TOOL_BIN_DIR=/usr/local/bin UV_PYTHON_INSTALL_DIR=/opt/vibe-python \
         /usr/local/bin/uv tool install --python 3.14 --compile-bytecode --quiet mistral-vibe; \
       /usr/local/bin/uv cache clean; \
-      vibe_site="$(/opt/vibe-tools/mistral-vibe/bin/python -c 'import site; print(site.getsitepackages()[0])')"; \
-      install -D -m 0644 /tmp/devbox_vibe_keyring.py "${vibe_site}/devbox_vibe_keyring.py"; \
-      /opt/vibe-tools/mistral-vibe/bin/python -m compileall -q "${vibe_site}/devbox_vibe_keyring.py"; \
       mkdir -p /root/.config/python_keyring /root/.vibe; \
       chmod 700 /root/.vibe; \
       printf '[backend]\ndefault-keyring=devbox_vibe_keyring.DevboxVibeKeyring\n' > /root/.config/python_keyring/keyringrc.cfg; \
@@ -123,8 +106,36 @@ RUN set -eu; \
       printf 'theme = "auto"\n' > /root/.vibe/config.toml; \
       chmod 600 /root/.vibe/auth_mechanism.json /root/.vibe/config.toml; \
       echo mistral-vibe >> /etc/devbox-agents; \
+    fi
+
+ARG INSTALL_PI=1
+# settings.json is templated by Ansible into /var/lib/devbox/images/workspace/src (reused by devbox-image-refresh).
+COPY settings.json /tmp/settings.json
+RUN set -eu; \
+    if [ "${INSTALL_PI}" = "1" ]; then \
+      npm install --global --no-audit --no-fund "@earendil-works/pi-coding-agent@latest"; \
+      pkgs="$(jq -r '.packages[]' /tmp/settings.json)"; \
+      for pkg in $pkgs; do pi install "$pkg"; done; \
+      mkdir -p /opt/pi-ask-user; \
+      npm install --prefix /opt/pi-ask-user --omit=peer --no-audit --no-fund "@juicesharp/rpiv-ask-user-question@latest" "@juicesharp/rpiv-i18n@latest"; \
+      npm cache clean --force; \
+      mv /usr/local/bin/pi /usr/local/bin/pi-real; \
+      printf '#!/bin/sh\ncase "${1:-}" in install|remove|update|list|config|--version|-v|--help|-h) exec /usr/local/bin/pi-real "$@" ;; esac\nif [ "${DEVBOX_NO_ASK_USER:-0}" != "1" ] && [ -d /opt/pi-ask-user/node_modules/@juicesharp/rpiv-ask-user-question ]; then\n  exec /usr/local/bin/pi-real --extension /opt/pi-ask-user/node_modules/@juicesharp/rpiv-ask-user-question "$@"\nfi\nexec /usr/local/bin/pi-real "$@"\n' > /usr/local/bin/pi; \
+      chmod 0755 /usr/local/bin/pi; \
+      install -D -m 0600 /tmp/settings.json /root/.pi/agent/settings.json; \
+      (printf '{"type":"get_commands"}\n'; sleep 5) | timeout 60 /usr/local/bin/pi --mode rpc --no-session >/dev/null 2>&1 || true; \
+      echo pi >> /etc/devbox-agents; \
     fi; \
-    rm -f /tmp/settings.json /tmp/devbox_vibe_keyring.py
+    rm -f /tmp/settings.json
+
+COPY devbox_vibe_keyring.py /tmp/devbox_vibe_keyring.py
+RUN set -eu; \
+    if [ "${INSTALL_VIBE}" = "1" ]; then \
+      vibe_site="$(/opt/vibe-tools/mistral-vibe/bin/python -c 'import site; print(site.getsitepackages()[0])')"; \
+      install -D -m 0644 /tmp/devbox_vibe_keyring.py "${vibe_site}/devbox_vibe_keyring.py"; \
+      /opt/vibe-tools/mistral-vibe/bin/python -m compileall -q "${vibe_site}/devbox_vibe_keyring.py"; \
+    fi; \
+    rm -f /tmp/devbox_vibe_keyring.py
 
 # Pi models.json is mounted read-only from /etc/devbox/pi-models.json at microVM creation.
 COPY devbox-warmup.sh /usr/local/bin/devbox-warmup

@@ -107,7 +107,7 @@ trap rollback EXIT
 usage() {
   cat >&2 <<'USAGE'
 usage: devbox-workspace create [--mode <worker|full|bot>] [--memory-gb <GB>] [--lan-allow <rule>]... (--scratch | [--bot-name <slug>] --forge <name|public|none> (--repo <owner/name> | --url <https-url>) [--branch <name>] [--sha <commit>]) --instance <slug>
-       devbox-workspace archive|destroy|suspend|resume <instance>
+       devbox-workspace archive|destroy|resume <instance>
        devbox-workspace import --forge <name> --repo <owner/name> | cleanup-import <slug>
        devbox-workspace ls [--json] | prune [--apply] | doctor | exec <instance> -- <cmd...>
 USAGE
@@ -213,14 +213,19 @@ PY
 
 forge_exists() { forge_name_ok "$1" && { [ -r "$TOKEN_DIR/$1.token" ] || [ -n "$(forge_detail "$1" 2)" ]; }; }
 forge_detail() { awk -v want="$1" -v col="$2" '$1 == want { print $col; exit }' /etc/devbox/forges.detail 2>/dev/null; }
-find_instance() { instance_ok "$1" && find "$ROOT" -mindepth 3 -maxdepth 3 -type d -name "$1" ! -path "$IMPORTS_DIR/*" -print -quit 2>/dev/null || true; }
+find_instance() {
+  instance_ok "$1" || return 0
+  local d
+  for d in "$ROOT"/*/*/"$1"; do
+    if [ -d "$d" ] && [[ "$d" != "$IMPORTS_DIR/"* ]]; then
+      printf '%s' "$d"
+      return 0
+    fi
+  done
+}
 meta_get() { jq -r "$1" "$2/meta.json"; }
 # Keep idle activity markers outside the guest-mounted sessions tree.
-ensure_activity_dir() {
-  install -d -g "$SHARED_GROUP" -m 3770 "$1/.devbox/activity"
-  rm -f "$1/.devbox/sessions/.paseo_active" 2>/dev/null || true
-}
-port_free() { [ -z "$(ss -H -ltn "sport = :$1" 2>/dev/null)" ]; }
+ensure_activity_dir() { install -d -g "$SHARED_GROUP" -m 3770 "$1/.devbox/activity"; }
 
 # Wait until msb ssh serve and guest sshd emit an SSH banner on loopback.
 wait_ssh_ready() {
@@ -248,18 +253,17 @@ collect_metas() {
 }
 
 pick_port() {
-  local p used_ports=""
+  local p used_ports="" bound_ports=""
   local -a metas=()
   [ "$SPAN" -gt 0 ] || die "SSH port range is empty (base=$BASE, span=$SPAN)" 4
   collect_metas metas
   if [ -n "${metas[0]:-}" ]; then
     used_ports="$(jq -rs '[.[].port | select(type == "number") | tostring] | join("\n")' "${metas[@]}" 2>/dev/null 8>&- || true)"
   fi
+  bound_ports="$(ss -H -ltn 2>/dev/null 8>&- | awk '{ n=split($4,a,":"); print a[n] }' || true)"
   for ((p = BASE; p < BASE + SPAN; p++)); do
-    if [ -n "$used_ports" ] && grep -Fxq "$p" <<<"$used_ports"; then
-      continue
-    fi
-    port_free "$p" || continue
+    [[ $'\n'"$used_ports"$'\n' == *$'\n'"$p"$'\n'* ]] && continue
+    [[ $'\n'"$bound_ports"$'\n' == *$'\n'"$p"$'\n'* ]] && continue
     printf '%s' "$p"; return 0
   done
   die "no free SSH port in $BASE-$((BASE + SPAN - 1))" 4
@@ -268,30 +272,22 @@ pick_port() {
 # Copy Antigravity OAuth tokens, onboarding marker, and workspace settings into the microVM.
 sync_agy_auth() {
   [ "$AGY_ENABLED" = "1" ] || return 0
-  local instance="$1" workdir="$2"
+  local instance="$1" workdir="$2" f
   local -a files=()
-  local f
-  for f in "$AGY_AUTH_DIR"/antigravity-oauth-token*; do
-    [ -r "$f" ] && files+=("$(basename "$f")")
-  done
+  for f in "$AGY_AUTH_DIR"/antigravity-oauth-token*; do [ -r "$f" ] && files+=("$(basename "$f")"); done
   if [ -n "${files[0]:-}" ]; then
     tar -cf - -C "$AGY_AUTH_DIR" "${files[@]}" \
       | "$MSB" exec "$instance" -- sh -c \
-        'set -e; d=/root/.gemini/antigravity-cli; mkdir -p "$d" && chmod 700 /root/.gemini "$d" && tar -xf - --no-same-owner -C "$d" && { [ -f "$d/antigravity-oauth-token" ] || [ ! -f "$d/antigravity-oauth-token-unified" ] || cp "$d/antigravity-oauth-token-unified" "$d/antigravity-oauth-token"; } && chmod 600 "$d"/antigravity-oauth-token*' >&2 \
+        'set -e; d=/root/.gemini/antigravity-cli; mkdir -p "$d" && chmod 700 /root/.gemini "$d" && tar -xf - --no-same-owner -C "$d" && { [ -f "$d/antigravity-oauth-token" ] || [ ! -f "$d/antigravity-oauth-token-unified" ] || cp "$d/antigravity-oauth-token-unified" "$d/antigravity-oauth-token"; } && chmod 600 "$d"/antigravity-oauth-token*' >&2 8>&- \
       || say "warning: failed to sync Antigravity credentials into $instance"
   else
     say "warning: $AGY_AUTH_DIR has no credentials — run 'sudo devbox-agy-login' on the host"
   fi
-  local base_settings='{}'
-  [ -r "$AGY_AUTH_DIR/settings.json" ] && base_settings="$(jq -c 'if type=="object" then del(.trustedWorkspaces) else {} end' "$AGY_AUTH_DIR/settings.json" 2>/dev/null || echo '{}')"
   local settings_json
-  settings_json="$(jq -cn --argjson base "$base_settings" --arg dir "$workdir" '
-    $base
-    | .trustedWorkspaces = ((.trustedWorkspaces // []) + ["/workspace", $dir] | map(select(length > 0)) | unique)
-  ')"
+  settings_json="$(jq -cn --arg dir "$workdir" --argjson base "$([ -r "$AGY_AUTH_DIR/settings.json" ] && jq -c 'if type=="object" then del(.trustedWorkspaces) else {} end' "$AGY_AUTH_DIR/settings.json" 2>/dev/null || echo '{}')" '$base | .trustedWorkspaces = ((.trustedWorkspaces // []) + ["/workspace", $dir] | map(select(length > 0)) | unique)')"
   printf '%s\n' "$settings_json" \
     | "$MSB" exec "$instance" -- sh -c \
-      'set -e; d=/root/.gemini/antigravity-cli; mkdir -p "$d/cache" && chmod 700 /root/.gemini "$d" "$d/cache"; [ -f "$d/cache/onboarding.json" ] || { printf "%s\n" "{\"consumerOnboardingComplete\":true,\"enterpriseOnboardingComplete\":false,\"onboardingComplete\":true}" > "$d/cache/onboarding.json" && chmod 600 "$d/cache/onboarding.json"; }; patch="$(cat)"; cur="{}"; [ -s "$d/settings.json" ] && cur="$(cat "$d/settings.json")"; jq -n --argjson cur "$cur" --argjson p "$patch" "(\$cur * \$p) | .trustedWorkspaces = (((\$cur.trustedWorkspaces // []) + (\$p.trustedWorkspaces // [])) | unique) | if \$p.permissions.deny then .permissions.deny = (((\$cur.permissions.deny // []) + \$p.permissions.deny) | unique) else . end" > "$d/settings.json.tmp" && chmod 600 "$d/settings.json.tmp" && mv -f "$d/settings.json.tmp" "$d/settings.json"' >&2 \
+      'set -e; d=/root/.gemini/antigravity-cli; mkdir -p "$d/cache" && chmod 700 /root/.gemini "$d" "$d/cache"; [ -f "$d/cache/onboarding.json" ] || { printf "%s\n" "{\"consumerOnboardingComplete\":true,\"enterpriseOnboardingComplete\":false,\"onboardingComplete\":true}" > "$d/cache/onboarding.json" && chmod 600 "$d/cache/onboarding.json"; }; patch="$(cat)"; cur="$(jq -c "if type==\"object\" then . else {} end" "$d/settings.json" 2>/dev/null || echo "{}")"; jq -n --argjson cur "$cur" --argjson p "$patch" "(\$cur * \$p) | .trustedWorkspaces = (((\$cur.trustedWorkspaces // []) + (\$p.trustedWorkspaces // [])) | unique) | if \$p.permissions.deny then .permissions.deny = (((\$cur.permissions.deny // []) + \$p.permissions.deny) | unique) else . end" > "$d/settings.json.tmp" && chmod 600 "$d/settings.json.tmp" && mv -f "$d/settings.json.tmp" "$d/settings.json"' >&2 8>&- \
     || say "warning: failed to write Antigravity settings in $instance"
 }
 
@@ -314,21 +310,14 @@ run_msb_vm() {
 }
 
 json_connection() {
-  local dir="$1"
-  jq -n \
-    --arg instance "$(meta_get .instance "$dir")" --arg mode "$(meta_get '.mode // "worker"' "$dir")" \
-    --arg forge "$(meta_get .forge "$dir")" --arg repo "$(meta_get .repo "$dir")" \
-    --arg url "$(meta_get '.url // ""' "$dir")" --arg branch "$(meta_get .branch "$dir")" \
-    --arg port "$(meta_get .port "$dir")" --arg root "$(meta_get .projectRoot "$dir")" \
-    --arg sessions "$(meta_get .sessionsDir "$dir")" --arg key "$(meta_get .keyFile "$dir")" \
-    --argjson lan "$(jq -c '.lanAllow // []' "$dir/meta.json")" \
-    --argjson mem "$(jq -c '.memoryMb // null' "$dir/meta.json")" \
-    '{instance: $instance, mode: $mode, forge: $forge, repo: $repo, url: $url, branch: $branch,
-      projectRoot: $root, sessionsDir: $sessions,
-      connection: {type: "ssh", host: {{ devbox_workspace_ssh_host | to_json }}, port: ($port | tonumber),
-                   username: "root", identityFile: $key, identitiesOnly: true}}
-     + (if ($lan | length) > 0 then {lanAllow: $lan} else {} end)
-     + (if $mem != null then {memoryMb: $mem} else {} end)'
+  jq --arg host {{ devbox_workspace_ssh_host | to_json }} '
+    {instance: .instance, mode: (.mode // "worker"), forge: .forge, repo: .repo,
+     url: (.url // ""), branch: .branch, projectRoot: .projectRoot, sessionsDir: .sessionsDir,
+     connection: {type: "ssh", host: $host, port: (.port | tonumber),
+                  username: "root", identityFile: .keyFile, identitiesOnly: true}}
+    + (if ((.lanAllow // []) | length) > 0 then {lanAllow: .lanAllow} else {} end)
+    + (if .memoryMb != null then {memoryMb: .memoryMb} else {} end)
+  ' "$1/meta.json"
 }
 
 checkout_branch() {
@@ -488,7 +477,7 @@ cmd_create() {
         --argjson lan "$lan_allow_json" \
         '{repo: $repo, mode: $mode, forge: $forge, url: $url, branch: $branch, sha: "", instance: $instance,
           port: ($port | tonumber), projectRoot: $root, sessionsDir: $sessions, keyFile: $key, dir: $dir,
-          created: $created, image: $image, imageDigest: "pending", creating: true, creatorPid: ($pid | tonumber)}
+          created: $created, image: $image, creating: true, creatorPid: ($pid | tonumber)}
          + (if ($tree_dir | length) > 0 then {treeDir: $tree_dir} else {} end)
          + (if ($lan | length) > 0 then {lanAllow: $lan} else {} end)' \
     > "$dir/meta.json.tmp" && mv -f "$dir/meta.json.tmp" "$dir/meta.json"
@@ -628,7 +617,8 @@ CONF
   run_msb_vm "$forge" "$instance" "${msb_cmd[@]}" >&2 || die "msb create failed" 3
   MADE_SANDBOX="$instance"
 
-  # Background dockerd warmup keeps create well under Paseo's 30 s hook timeout.
+  # Start SSH endpoint immediately so msb ssh serve initializes in parallel with guest setup.
+  systemctl --user start "devbox-workspace@$instance" >&2 || { journalctl --user -u "devbox-workspace@$instance" -n 20 >&2 || true; die "SSH endpoint failed to start" 3; }
   local post_cmd='rmdir /workspace 2>/dev/null || true; ln -sfn "$1" /workspace'
   if [ "$mode" = "worker" ] || [ "$mode" = "full" ]; then
     post_cmd="$post_cmd; nohup /usr/local/bin/devbox-warmup >/var/log/devbox-warmup.log 2>&1 </dev/null &"
@@ -636,22 +626,9 @@ CONF
   "$MSB" exec "$instance" -- sh -c "$post_cmd" _ "$guest_root" </dev/null >&2 || say "warning: post-boot setup failed in $instance"
   sync_agy_auth "$instance" "$guest_root"
 
-  local image_digest
-  image_digest="$("$MSB" image inspect "$IMAGE" 2>/dev/null | awk '$1 == "Digest:" { d = $2 } END { print d }' || true)"
-  jq -n --arg repo "$repo" --arg mode "$mode" --arg forge "$forge" --arg url "$url" --arg branch "$branch" \
-        --arg sha "$sha" --arg instance "$instance" --arg port "$port" \
-        --arg root "$guest_root" --arg sessions "$sessions" --arg key "$ENDPOINT_KEY" --arg dir "$dir" \
-        --arg tree_dir "$tree_dir" --arg image "$IMAGE" --arg image_digest "${image_digest:-unknown}" \
-        --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg mem_mb "$mem_mb" \
-        --argjson lan "$lan_allow_json" \
-        '{repo: $repo, mode: $mode, forge: $forge, url: $url, branch: $branch, sha: $sha, instance: $instance,
-          port: ($port | tonumber), memoryMb: ($mem_mb | tonumber), projectRoot: $root, sessionsDir: $sessions,
-          keyFile: $key, dir: $dir, created: $created, image: $image, imageDigest: $image_digest}
-         + (if ($tree_dir | length) > 0 then {treeDir: $tree_dir} else {} end)
-         + (if ($lan | length) > 0 then {lanAllow: $lan} else {} end)' \
-    > "$dir/meta.json.tmp" && mv -f "$dir/meta.json.tmp" "$dir/meta.json"
+  meta_update "$dir" --arg sha "$sha" --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg mem_mb "$mem_mb" \
+    'del(.creating, .creatorPid) + {sha: $sha, memoryMb: ($mem_mb | tonumber), created: $created}'
 
-  systemctl --user start "devbox-workspace@$instance" >&2 || { journalctl --user -u "devbox-workspace@$instance" -n 20 >&2 || true; die "SSH endpoint failed to start" 3; }
   wait_ssh_ready "$instance" "$port" || { journalctl --user -u "devbox-workspace@$instance" -n 20 >&2 || true; die "SSH endpoint is not ready" 3; }
   ROLLBACK=0
   json_connection "$dir"
@@ -907,14 +884,6 @@ cmd_archive() {
   exec 8>&-
 }
 
-cmd_suspend() {
-  local instance="${1:-}"; [ -n "$instance" ] || usage
-  instance_ok "$instance" || die "instance must match [a-z0-9][a-z0-9-]*" 2
-  "$MSB" pause "$instance" >&2 || true
-  systemctl --user stop "devbox-workspace@$instance" >/dev/null 2>&1 || true
-  say "$instance suspended"
-}
-
 cmd_resume() {
   local instance="${1:-}"; [ -n "$instance" ] || usage
   instance_ok "$instance" || die "instance must match [a-z0-9][a-z0-9-]*" 2
@@ -929,13 +898,15 @@ cmd_resume() {
   cur_state="$("$MSB" list 2>/dev/null 8>&- | awk -v n="$instance" '$1 == n { print $3 }' || true)"
   [[ "$cur_state" == "running" || "$cur_state" == "paused" ]] || assert_host_mem
 
-  local forge was_archived prev_archived_at repo pub
-  forge="$(meta_get .forge "$dir")"
-  was_archived="$(meta_get '.archived // false' "$dir" 2>/dev/null || echo false)"
-  prev_archived_at="$(meta_get '.archivedAt // ""' "$dir" 2>/dev/null || true)"
+  local -a rmeta=()
+  mapfile -t rmeta < <(
+    jq -r '.forge // "", (.archived // false | tostring), .archivedAt // "", .repo // "", .mode // "worker", .projectRoot // "", (.port // "" | tostring)' "$dir/meta.json"
+  )
+  local forge="${rmeta[0]:-}" was_archived="${rmeta[1]:-false}" prev_archived_at="${rmeta[2]:-}"
+  local repo="${rmeta[3]:-}" rmode="${rmeta[4]:-worker}" rroot="${rmeta[5]:-}" rport="${rmeta[6]:-}" pub=""
+  [ -n "$forge" ] && [[ "$rport" =~ ^[0-9]+$ ]] || { exec 8>&-; die "corrupt meta.json for $instance" 3; }
   if [ "$was_archived" = "true" ]; then
     if [ "$forge" != "public" ] && [ "$forge" != "none" ]; then
-      repo="$(meta_get .repo "$dir")"
       pub="$dir/.devbox/id_ecdsa.pub"
       [ -f "$pub" ] || pub="$dir/.devbox/id_ed25519.pub"
       [ -f "$pub" ] || { exec 8>&-; die "missing relay public key for archived instance $instance" 3; }
@@ -958,16 +929,17 @@ cmd_resume() {
     ssh_action="restart"
     run_msb_vm "$forge" "$instance" "$MSB" start "$instance" >&2 8>&- || true
   fi
-  list_out="$("$MSB" list 2>/dev/null 8>&- || true)"
-  [ "$(printf '%s\n' "$list_out" | awk -v n="$instance" '$1 == n { print $3 }')" = "running" ] \
-    || die "microVM $instance is not running" 3
-  local rmode rroot; rmode="$(meta_get '.mode // "worker"' "$dir")"; rroot="$(meta_get '.projectRoot // ""' "$dir")"
+  if [ "$cur_state" != "running" ]; then
+    list_out="$("$MSB" list 2>/dev/null 8>&- || true)"
+    [ "$(printf '%s\n' "$list_out" | awk -v n="$instance" '$1 == n { print $3 }')" = "running" ] \
+      || die "microVM $instance is not running" 3
+  fi
+  systemctl --user "$ssh_action" "devbox-workspace@$instance" >&2 8>&- || die "SSH endpoint failed to start for $instance" 3
   if [ "$rmode" = "worker" ] || [ "$rmode" = "full" ]; then
     run_msb_with_forge "$forge" "$MSB" exec "$instance" -- sh -c 'nohup /usr/local/bin/devbox-warmup >/var/log/devbox-warmup.log 2>&1 </dev/null &' </dev/null >&2 8>&- || true
   fi
-  sync_agy_auth "$instance" "$rroot" 8>&-
-  systemctl --user "$ssh_action" "devbox-workspace@$instance" >&2 8>&- || die "SSH endpoint failed to start for $instance" 3
-  wait_ssh_ready "$instance" "$(meta_get .port "$dir")" 8>&- || die "SSH endpoint did not become ready for $instance" 3
+  sync_agy_auth "$instance" "$rroot"
+  wait_ssh_ready "$instance" "$rport" 8>&- || die "SSH endpoint did not become ready for $instance" 3
   touch "$dir/.devbox/last_active" 2>/dev/null || true
   ROLLBACK=0
   RESTORE_INST=""
@@ -984,20 +956,11 @@ cmd_ls() {
     return 0
   fi
   msb_table="$("$MSB" list 2>/dev/null || true)"
+  local st_map='($tbl | split("\n") | map(split(" ") | map(select(length > 0))) | map(select(length >= 3 and .[0] != "NAME") | {key: .[0], value: .[2]}) | from_entries) as $st'
   if [ "$json" = "--json" ]; then
-    jq -cs --arg tbl "$msb_table" '
-      ($tbl | split("\n") | map(split(" ") | map(select(length > 0)))
-       | map(select(length >= 3 and .[0] != "NAME") | {key: .[0], value: .[2]}) | from_entries) as $st
-      | map(select(.creating // false | not) | . + {state: ($st[.instance] // "missing")})
-    ' "${metas[@]}"
+    jq -cs --arg tbl "$msb_table" "$st_map"' | map(select(.creating // false | not) | . + {state: ($st[.instance] // "missing")})' "${metas[@]}"
   else
-    jq -rs --arg tbl "$msb_table" '
-      ($tbl | split("\n") | map(split(" ") | map(select(length > 0)))
-       | map(select(length >= 3 and .[0] != "NAME") | {key: .[0], value: .[2]}) | from_entries) as $st
-      | .[] | select(.creating // false | not)
-      | (($st[.instance] // "missing") + (if (.archived // false) then "(archived)" else "" end)) as $s
-      | [.instance, (.mode // "worker"), .forge, .repo, .branch, (.port | tostring), $s] | join("\t")
-    ' "${metas[@]}"
+    jq -rs --arg tbl "$msb_table" "$st_map"' | .[] | select(.creating // false | not) | (($st[.instance] // "missing") + (if (.archived // false) then "(archived)" else "" end)) as $s | [.instance, (.mode // "worker"), .forge, .repo, .branch, (.port | tostring), $s] | join("\t")' "${metas[@]}"
   fi
 }
 
@@ -1081,7 +1044,6 @@ case "${1:-}" in
   create)         shift; cmd_create "$@" ;;
   archive)        shift; cmd_archive "$@" ;;
   destroy)        shift; cmd_destroy "$@" ;;
-  suspend)        shift; cmd_suspend "$@" ;;
   resume)         shift; cmd_resume "$@" ;;
   import)         shift; cmd_import "$@" ;;
   cleanup-import) shift; cmd_cleanup_import "$@" ;;

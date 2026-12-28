@@ -29,6 +29,8 @@ Environment=FILEDROP_ALLOWED_ROOTS={{ ([paseo_workspace_mount_dir, paseo_server_
 EnvironmentFile={{ paseo_server_config_dir }}/daemon.env
 WorkingDirectory={{ paseo_server_user_home }}
 ExecStart={{ paseo_server_bin }} daemon run
+# Send SIGTERM to the main Paseo process first so it can stop devbox-wrap cleanly before cgroup SIGKILL.
+KillMode=mixed
 Restart=always
 RestartSec=5
 

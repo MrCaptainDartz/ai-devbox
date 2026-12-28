@@ -5,6 +5,8 @@ import io
 import json
 import os
 import re
+import secrets
+import select
 import shlex
 import signal
 import subprocess
@@ -352,8 +354,34 @@ def _acquire_acp_init_lock(instance: str) -> int | None:
         return None
 
 
-def run_acp_ssh_bridge(ssh_argv: list[str], sandbox_mode: str, instance: str, wait_session: bool = True) -> None:
-    lock_fd = _acquire_acp_init_lock(instance)
+def _kill_guest_by_tag(port: str, wrap_tag: str) -> None:
+    # Last-resort cleanup (best-effort on env-inheriting children) when EOF does not terminate the guest agent.
+    remote = (
+        'pids=""; for f in /proc/[0-9]*/environ; do '
+        'grep -qza "^DEVBOX_WRAP_TAG=' + wrap_tag + '$" "$f" 2>/dev/null || continue; '
+        'p=${f#/proc/}; p=${p%/environ}; [ "$p" = "$$" ] && continue; '
+        'pids="$pids $p"; done; '
+        '[ -n "$pids" ] || exit 0; '
+        'kill -TERM $pids 2>/dev/null || true; sleep 0.3; '
+        'kill -KILL $pids 2>/dev/null || true'
+    )
+    try:
+        res = subprocess.run(
+            base_ssh_cmd(port, tty=False) + ["--", remote],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=4,
+        )
+        if res.returncode != 0:
+            err = res.stderr.decode("utf-8", errors="replace").strip()
+            sys.stderr.write(f"devbox-wrap: warning: guest cleanup exited {res.returncode}: {err}\n")
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        sys.stderr.write(f"devbox-wrap: warning: guest cleanup failed: {exc}\n")
+
+
+def run_agent_ssh_bridge(
+    ssh_argv: list[str], port: str, wrap_tag: str, is_acp: bool,
+    sandbox_mode: str, instance: str, wait_session: bool = True,
+) -> None:
+    lock_fd = _acquire_acp_init_lock(instance) if is_acp else None
     lock_mu = threading.Lock()
     timers: list[threading.Timer] = []
 
@@ -380,75 +408,162 @@ def run_acp_ssh_bridge(ssh_argv: list[str], sandbox_mode: str, instance: str, wa
         t.start()
 
     try:
-        proc = subprocess.Popen(ssh_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        # Isolate ssh in its own session so process-group signals hit devbox-wrap first and deliver clean stdin EOF to ssh.
+        proc = subprocess.Popen(
+            ssh_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE if is_acp else None,
+            bufsize=0, start_new_session=True,
+        )
     except Exception:
         _release_lock()
         raise
-    if proc.stdin is None or proc.stdout is None:
+    if proc.stdin is None or (is_acp and proc.stdout is None):
         _release_lock()
-        die("failed to open stdio pipes for ACP SSH bridge", 1)
+        die("failed to open stdio pipes for agent SSH bridge", 1)
     ssh_stdin, ssh_stdout = proc.stdin, proc.stdout
-    abort_rc: list[int] = []
+    ssh_stdin_fd = ssh_stdin.fileno()
+    os.set_blocking(ssh_stdin_fd, False)
+    stdin_mu = threading.Lock()
+    stdin_closed = False
+    killed_guest = False
+    shutdown_rc: list[int] = []
     saw_session_req = False
-    _schedule_release(20.0, lambda: True)
+    if is_acp:
+        _schedule_release(20.0, lambda: True)
 
-    def _forward_signal(signum: int, _frame: object) -> None:
-        if proc.poll() is None:
-            proc.send_signal(signum)
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_w, False)
 
-    signal.signal(signal.SIGTERM, _forward_signal)
-    signal.signal(signal.SIGINT, _forward_signal)
-
-    # Pump stdin in a daemon thread so the main thread exits immediately if ssh terminates.
-    def _pump_stdin() -> None:
-        nonlocal saw_session_req
-        try:
-            for line in sys.stdin.buffer:
-                if b'"session/new"' in line or b'"session/load"' in line:
-                    saw_session_req = True
-                out = patch_acp_jsonrpc_line(line, sandbox_mode)
-                try:
-                    ssh_stdin.write(out)
-                    ssh_stdin.flush()
-                except BrokenPipeError:
-                    break
-        except _AcpBridgeError as exc:
-            sys.stderr.write(f"devbox-wrap: {exc}\n")
-            abort_rc.append(1)
-            if proc.poll() is None:
-                proc.terminate()
-        finally:
+    def _close_ssh_stdin() -> None:
+        nonlocal stdin_closed
+        with stdin_mu:
+            if stdin_closed:
+                return
+            stdin_closed = True
             try:
                 ssh_stdin.close()
             except OSError:
                 pass
 
-    threading.Thread(target=_pump_stdin, daemon=True).start()
-    first_line = True
-    try:
-        for line in ssh_stdout:
-            if first_line:
-                first_line = False
-                if not wait_session:
-                    _release_lock()
-                else:
-                    # Release shortly after `initialize` if the client does not follow up with session/new|load.
-                    _schedule_release(1.0, lambda: not saw_session_req)
-            if wait_session and b'"sessionId"' in line:
-                _release_lock()
+    def _write_ssh_stdin(data: bytes) -> bool:
+        view = memoryview(data)
+        while view and not stdin_closed:
             try:
-                sys.stdout.buffer.write(line)
-                sys.stdout.buffer.flush()
-            except BrokenPipeError:
-                break
-    finally:
-        _release_lock()
+                if select.select([wake_r], [ssh_stdin_fd], [])[0]:
+                    return False
+            except (OSError, ValueError):
+                return False
+            with stdin_mu:
+                if stdin_closed:
+                    return False
+                try:
+                    written = os.write(ssh_stdin_fd, view)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    return False
+                if written <= 0:
+                    return False
+                view = view[written:]
+        return not view
+
+    def _ensure_guest_killed() -> None:
+        nonlocal killed_guest
+        if not killed_guest:
+            killed_guest = True
+            _kill_guest_by_tag(port, wrap_tag)
+
+    def _trigger_shutdown(signum: int = 0, _frame: object = None, code: int | None = None) -> None:
+        if not shutdown_rc:
+            shutdown_rc.append(code if code is not None else (128 + signum if signum else 1))
         try:
-            ssh_stdout.close()
+            os.write(wake_w, b"x")
         except OSError:
             pass
+
+    def _shutdown_watcher() -> None:
+        try:
+            # Leave byte unread in wake_r so all select() waiters stay woken without busy-looping.
+            select.select([wake_r], [], [])
+        except (OSError, ValueError):
+            return
+        # Close ssh stdin first so OpenSSH sends SSH_MSG_CHANNEL_EOF and msb ssh serve closes guest stdin.
+        _close_ssh_stdin()
+        try:
+            rc_wait = proc.wait(timeout=1.5)
+            if rc_wait >= 0 and rc_wait != 255:
+                return
+        except subprocess.TimeoutExpired:
+            pass
+        _ensure_guest_killed()
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.0)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+
+    signal.signal(signal.SIGTERM, _trigger_shutdown)
+    signal.signal(signal.SIGINT, _trigger_shutdown)
+    watcher = threading.Thread(target=_shutdown_watcher, daemon=True)
+    watcher.start()
+
+    # Pump stdin in a daemon thread; normal stdin EOF waits for remote exit (half-closed streams), forced cleanup runs on signal/error.
+    def _pump_stdin() -> None:
+        nonlocal saw_session_req
+        try:
+            if is_acp:
+                for line in sys.stdin.buffer:
+                    if b'"session/new"' in line or b'"session/load"' in line:
+                        saw_session_req = True
+                    if not _write_ssh_stdin(patch_acp_jsonrpc_line(line, sandbox_mode)):
+                        break
+            else:
+                while chunk := os.read(0, 65536):
+                    if not _write_ssh_stdin(chunk):
+                        break
+        except _AcpBridgeError as exc:
+            sys.stderr.write(f"devbox-wrap: {exc}\n")
+            _trigger_shutdown(code=1)
+        except OSError:
+            pass
+        finally:
+            _close_ssh_stdin()
+
+    threading.Thread(target=_pump_stdin, daemon=True).start()
+    if is_acp and ssh_stdout is not None:
+        first_line = True
+        reader = io.BufferedReader(ssh_stdout)
+        try:
+            for line in reader:
+                if first_line:
+                    first_line = False
+                    if not wait_session:
+                        _release_lock()
+                    else:
+                        # Release shortly after `initialize` if the client does not follow up with session/new|load.
+                        _schedule_release(1.0, lambda: not saw_session_req)
+                if wait_session and b'"sessionId"' in line:
+                    _release_lock()
+                try:
+                    sys.stdout.buffer.write(line)
+                    sys.stdout.buffer.flush()
+                except BrokenPipeError:
+                    break
+        finally:
+            _release_lock()
+            try:
+                reader.close()
+            except OSError:
+                pass
     rc = proc.wait()
-    exit_code = abort_rc[0] if abort_rc else (128 + (-rc) if rc < 0 else rc)
+    if shutdown_rc:
+        watcher.join(timeout=6.0)
+    if rc < 0 or rc == 255:
+        _ensure_guest_killed()
+    exit_code = shutdown_rc[0] if shutdown_rc else (128 + (-rc) if rc < 0 else rc)
     sys.stdout.flush()
     sys.stderr.flush()
     # Exit directly after proc.wait() + flush to avoid Python 3.14 daemon-thread _enter_buffered_busy on stdin.
@@ -487,15 +602,18 @@ def main() -> None:
     env_assigns = [f"{k}={os.environ[k]}" for k in SAFE_ENV_KEYS if os.environ.get(k)]
     if no_ask:
         env_assigns.append("DEVBOX_NO_ASK_USER=1")
+    wrap_tag = secrets.token_hex(12) if mode == "agent" else ""
+    if wrap_tag:
+        env_assigns.append(f"DEVBOX_WRAP_TAG={wrap_tag}")
     remote_argv = (["env", "--"] + env_assigns if env_assigns else []) + [guest_cmd] + guest_args
     remote_shell = f"cd {shlex.quote(cwd)} && exec {' '.join(shlex.quote(t) for t in remote_argv)}"
 
     # Quote script once so OpenSSH concatenating argv does not split `sh -lc <script>`.
     ssh_argv = base_ssh_cmd(port, tty=(mode == "terminal")) + ["--", f"sh -lc {shlex.quote(remote_shell)}"]
     is_acp = (guest_cmd == GUEST_AGY_BIN and any(a in ("acp", "--acp") for a in guest_args)) or guest_cmd == GUEST_VIBE_ACP_BIN
-    if mode == "agent" and is_acp:
+    if mode == "agent":
         # `agy acp` spawns its backend during session/new; `vibe-acp` does its heavy imports before `initialize`.
-        run_acp_ssh_bridge(ssh_argv, sandbox_mode, instance, wait_session=(guest_cmd == GUEST_AGY_BIN))
+        run_agent_ssh_bridge(ssh_argv, port, wrap_tag, is_acp, sandbox_mode, instance, wait_session=(guest_cmd == GUEST_AGY_BIN))
     os.execvp("ssh", ssh_argv)
 
 

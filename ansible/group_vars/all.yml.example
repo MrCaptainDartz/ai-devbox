@@ -36,6 +36,9 @@ paseo_extra_plugins: []
 #  - id: paseo-doc-viewer
 #    source: "git:nkwib/paseo-doc-viewer"
 #    ref: "v0.8.1"
+#  - id: filedrop
+#    source: "git:longphamdev/filedrop-plugin"
+#    ref: "c78bd63859159e5166248877f0294a86072a3185"  # v1.0.3 (audited commit)
 paseo_server_hostnames:
   - "devbox.local"
 

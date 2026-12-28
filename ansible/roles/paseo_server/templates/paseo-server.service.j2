@@ -22,6 +22,7 @@ Environment=PASEO_HOME={{ paseo_server_user_home }}/.paseo
 Environment=PASEO_LISTEN={{ paseo_server_listen_list }}
 Environment=PASEO_WEB_UI_ENABLED=true
 Environment=PASEO_RELAY_ENABLED=false
+Environment=FILEDROP_ALLOWED_ROOTS={{ ([paseo_workspace_mount_dir, paseo_server_user_home ~ '/.paseo/workspaces'] + ([paseo_bots_root] if (paseo_bots_plugin_enabled | default(false)) else []) + ([paseo_server_bot_root] if (paseo_native_bot_enabled | default(true)) else [])) | join(':') }}
 EnvironmentFile={{ paseo_server_config_dir }}/daemon.env
 WorkingDirectory={{ paseo_server_user_home }}
 ExecStart={{ paseo_server_bin }} daemon run

@@ -61,7 +61,7 @@ devbox_workspace_idle_stop_hours: 4
 # devbox_workspace_root_disk_gb: 32
 # devbox_workspace_docker_disk_gb: 32
 # devbox_workspace_min_free_disk_gb: 15
-# devbox_workspace_min_free_mem_mb: 2048
+# devbox_workspace_min_free_mem_mb: 3072
 # devbox_workspace_max_archived: 40
 # devbox_workspace_min_archived: 4
 devbox_git_user_name: "Devbox Agent"

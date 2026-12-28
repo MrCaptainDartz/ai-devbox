@@ -735,3 +735,24 @@
   when:
     - paseo_server_enabled | default(false)
     - devbox_msb_enabled | default(false)
+
+- name: Check host Transparent Huge Pages policy for microVMs
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      [ -f /etc/tmpfiles.d/devbox-thp.conf ]
+      grep -q '\[always\]' /sys/kernel/mm/transparent_hugepage/enabled
+      grep -q '\[always\]' /sys/kernel/mm/transparent_hugepage/defrag
+      grep -qx '60' /proc/sys/vm/compaction_proactiveness
+  register: audit_host_thp
+  changed_when: false
+  failed_when: false
+  when: devbox_msb_enabled | default(false)
+
+- name: Assert host Transparent Huge Pages policy is active for microVMs
+  ansible.builtin.assert:
+    that:
+      - audit_host_thp.rc == 0
+    fail_msg: "Host THP is not configured for KVM microVMs (expected enabled=[always], defrag=[always], compaction_proactiveness=60, /etc/tmpfiles.d/devbox-thp.conf)."
+  when: devbox_msb_enabled | default(false)

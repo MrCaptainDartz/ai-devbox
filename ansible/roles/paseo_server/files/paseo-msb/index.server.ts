@@ -244,45 +244,53 @@ function isTcpReachable(port: number, timeoutMs = 400): Promise<boolean> {
   });
 }
 
-async function refreshSandboxState(): Promise<StateMap> {
-  const startedAt = Date.now();
-  try {
-    const list = JSON.parse(await runHelper(["ls", "--json"], 10_000)) as Array<
-      Partial<SandboxRecord> & { instance: string; port: number; projectRoot: string; forge: string; repo: string; branch: string; created?: string }
-    >;
-    const next: StateMap = {};
-    for (const item of list) {
-      if (!item.projectRoot) continue;
-      const resolvedMode: SandboxMode =
-        item.mode === "bot" || item.projectRoot.includes("/_bot/") ? "bot"
-          : item.mode === "full" || item.instance.startsWith("wfull") ? "full"
-            : "worker";
-      next[item.projectRoot] = {
-        instance: item.instance,
-        mode: resolvedMode,
-        port: item.port,
-        projectRoot: item.projectRoot,
-        sessionsDir: item.sessionsDir ?? `${dirname(item.projectRoot)}/.devbox/sessions`,
-        forge: item.forge,
-        repo: item.repo,
-        ...(item.url ? { url: item.url } : {}),
-        branch: item.branch,
-        ...(typeof item.memoryMb === "number" && item.memoryMb > 0 ? { memoryMb: item.memoryMb } : {}),
-        ...(Array.isArray(item.lanAllow) && item.lanAllow.length > 0 ? { lanAllow: item.lanAllow } : {}),
-        ...(item.state ? { state: item.state } : {}),
-        ...(item.archived ? { archived: true } : {}),
-        createdAt: item.created ?? new Date().toISOString(),
-      };
+let refreshInFlight: Promise<StateMap> | null = null;
+
+async function refreshSandboxState(fresh = false): Promise<StateMap> {
+  if (refreshInFlight && !fresh) return refreshInFlight;
+  while (refreshInFlight) await refreshInFlight.catch(() => undefined);
+  const run = (async () => {
+    const startedAt = Date.now();
+    try {
+      const list = JSON.parse(await runHelper(["ls", "--json"], 10_000)) as Array<
+        Partial<SandboxRecord> & { instance: string; port: number; projectRoot: string; forge: string; repo: string; branch: string; created?: string }
+      >;
+      const next: StateMap = {};
+      for (const item of list) {
+        if (!item.projectRoot) continue;
+        const resolvedMode: SandboxMode =
+          item.mode === "bot" || item.projectRoot.includes("/_bot/") ? "bot"
+            : item.mode === "full" || item.instance.startsWith("wfull") ? "full"
+              : "worker";
+        next[item.projectRoot] = {
+          instance: item.instance,
+          mode: resolvedMode,
+          port: item.port,
+          projectRoot: item.projectRoot,
+          sessionsDir: item.sessionsDir ?? `${dirname(item.projectRoot)}/.devbox/sessions`,
+          forge: item.forge,
+          repo: item.repo,
+          ...(item.url ? { url: item.url } : {}),
+          branch: item.branch,
+          ...(typeof item.memoryMb === "number" && item.memoryMb > 0 ? { memoryMb: item.memoryMb } : {}),
+          ...(Array.isArray(item.lanAllow) && item.lanAllow.length > 0 ? { lanAllow: item.lanAllow } : {}),
+          ...(item.state ? { state: item.state } : {}),
+          ...(item.archived ? { archived: true } : {}),
+          createdAt: item.created ?? new Date().toISOString(),
+        };
+      }
+      // Preserve sandboxes created concurrently while `ls --json` was in flight.
+      for (const [key, existing] of Object.entries(readState())) {
+        if (!next[key] && Date.parse(existing.createdAt) >= startedAt - 2_000) next[key] = existing;
+      }
+      writeState(next);
+      return next;
+    } catch {
+      return readState();
     }
-    // Preserve sandboxes created concurrently while `ls --json` was in flight.
-    for (const [key, existing] of Object.entries(readState())) {
-      if (!next[key] && Date.parse(existing.createdAt) >= startedAt - 2_000) next[key] = existing;
-    }
-    writeState(next);
-    return next;
-  } catch {
-    return readState();
-  }
+  })();
+  refreshInFlight = run;
+  return run.finally(() => { if (refreshInFlight === run) refreshInFlight = null; });
 }
 
 async function resolveSandbox(cwd: string | null | undefined): Promise<SandboxRecord | null> {
@@ -332,55 +340,6 @@ const guestCwdFor = (record: SandboxRecord, cwd: string): string => {
   if (realCwd.startsWith(`${realRoot}/`)) return `${record.projectRoot}${realCwd.slice(realRoot.length)}`;
   return cwd;
 };
-
-// Pre-warm Vibe Python/EPT pages and first-session caches within the remaining hook budget (< 30 s).
-async function warmupVibeAcp(record: SandboxRecord, hookStartedAt: number): Promise<void> {
-  if (!VIBE_ENABLED) return;
-  const budgetMs = Math.min(14_000, 26_000 - (Date.now() - hookStartedAt));
-  if (budgetMs < 4_000) return;
-  await new Promise<void>((done) => {
-    let settled = false, sentSession = false, buf = "";
-    let grace: ReturnType<typeof setTimeout> | null = null;
-    const finish = (kill = true) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (grace) clearTimeout(grace);
-      if (kill) { try { proc.kill("SIGTERM"); } catch {} }
-      done();
-    };
-    const proc = spawn(WRAP_BIN, ["agent", record.mode, record.instance, String(record.port), record.projectRoot, "-", "vibe-acp"], {
-      stdio: ["pipe", "pipe", "ignore"],
-    });
-    const timer = setTimeout(() => finish(true), budgetMs);
-    proc.once("error", () => finish(true));
-    proc.once("exit", () => finish(false));
-    proc.stdin.on("error", () => finish(true));
-    const send = (obj: Record<string, unknown>) => {
-      if (!settled && !proc.stdin.destroyed) { try { proc.stdin.write(`${JSON.stringify(obj)}\n`); } catch { finish(true); } }
-    };
-    proc.stdout.on("data", (chunk: Buffer) => {
-      buf += chunk.toString("utf8");
-      for (let nl; (nl = buf.indexOf("\n")) !== -1; ) {
-        const line = buf.slice(0, nl).trim();
-        buf = buf.slice(nl + 1);
-        if (!line) continue;
-        let id: number | undefined;
-        try { id = (JSON.parse(line) as { id?: number }).id; } catch {}
-        if (!sentSession && id === 1) {
-          sentSession = true;
-          send({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: record.projectRoot, mcpServers: [] } });
-        } else if (id === 2) {
-          try { proc.stdin.end(); } catch {}
-          // Let vibe-acp exit cleanly on EOF before falling back to SIGTERM.
-          grace ??= setTimeout(() => finish(true), 500);
-          return;
-        }
-      }
-    });
-    send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "paseo-msb-warmup", version: "0" } } });
-  });
-}
 
 const buildWrap = (kind: "agent" | "terminal" | "command", record: SandboxRecord, cwd: string, disableAskQuestions = false): PluginLaunchWrap => {
   const wrapMode = record.mode;
@@ -642,7 +601,7 @@ async function runDeleteProject(project: string): Promise<{ deleted: string; pro
       .then(() => { destroyed += 1; })
       .catch((err) => destroyErrors.push(`${rec.instance}: ${errMsg(err)}`));
   }
-  if (destroyed > 0) await refreshSandboxState();
+  if (destroyed > 0) await refreshSandboxState(true);
   if (destroyErrors.length > 0) throw new Error(`Failed to destroy sandbox(es) before removing project: ${destroyErrors.join("; ")}`);
   const projectId = await findPaseoProjectIdByPath(target);
   if (projectId) await execFileAsync(PASEO_BIN, ["project", "delete", projectId, "--json"], { timeout: 45_000 });
@@ -743,7 +702,7 @@ async function reconcileDeletedPluginBots(isDisposed: () => boolean): Promise<vo
       }
       if (ok) console.log(`[paseo-msb] cleaned deleted plugin bot ${botId}`);
     }
-    if (destroyedAny && !isDisposed()) await refreshSandboxState();
+    if (destroyedAny && !isDisposed()) await refreshSandboxState(true);
   } catch (err) {
     console.error("[paseo-msb] deleted bot reconciliation failed:", errMsg(err));
   } finally {
@@ -961,7 +920,6 @@ export default function contribute(server: PluginServerContext) {
     server.handle(stopPreviewRpc, async (input) => ({ stopped: stopPreviewById(input.id) })),
 
     server.addHook("workspace.create.before", async ({ request }, { paseo }) => {
-      const hookStartedAt = Date.now();
       let sourcePath: string | null = null;
       let projectId: string | undefined;
       let requestedBranch: string | undefined;
@@ -1002,7 +960,6 @@ export default function contribute(server: PluginServerContext) {
         const state = readState();
         state[record.projectRoot] = record;
         writeState(state);
-        await warmupVibeAcp(record, hookStartedAt);
         // Path lies under ~/.paseo/workspaces -> _scratch so Paseo keeps projectId=null without managing host rm.
         return {
           ...request,
@@ -1153,7 +1110,6 @@ export default function contribute(server: PluginServerContext) {
       const state = readState();
       state[record.projectRoot] = record;
       writeState(state);
-      await warmupVibeAcp(record, hookStartedAt);
 
       return {
         ...request,
@@ -1223,7 +1179,7 @@ export default function contribute(server: PluginServerContext) {
       stopPreviewsForInstance(instance);
       try { await runHelper(["archive", instance], 25_000); }
       catch (err) { console.error(`[paseo-msb] failed to archive sandbox ${instance}:`, err); }
-      await refreshSandboxState();
+      await refreshSandboxState(true);
     }),
   ];
 

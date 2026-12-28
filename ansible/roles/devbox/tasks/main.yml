@@ -192,6 +192,36 @@
     groups: "{{ devbox_msb_kvm_group }}"
     append: true
 
+# Back msb microVM RAM with 2 MiB host hugepages (msb does not call MADV_HUGEPAGE); compact instead of 4 KiB nested-NPT fallbacks.
+- name: Configure host Transparent Huge Pages for KVM microVMs
+  ansible.builtin.copy:
+    content: |
+      w /sys/kernel/mm/transparent_hugepage/enabled - - - - always
+      w /sys/kernel/mm/transparent_hugepage/defrag - - - - always
+      w /proc/sys/vm/compaction_proactiveness - - - - 60
+    dest: /etc/tmpfiles.d/devbox-thp.conf
+    owner: root
+    group: root
+    mode: '0644'
+  when: devbox_msb_enabled | default(false)
+
+- name: Apply host Transparent Huge Pages configuration
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      [ -r /sys/kernel/mm/transparent_hugepage/enabled ] || exit 0
+      if grep -q '\[always\]' /sys/kernel/mm/transparent_hugepage/enabled \
+         && grep -q '\[always\]' /sys/kernel/mm/transparent_hugepage/defrag \
+         && grep -qx '60' /proc/sys/vm/compaction_proactiveness; then
+        exit 0
+      fi
+      systemd-tmpfiles --create /etc/tmpfiles.d/devbox-thp.conf
+      echo APPLIED
+  register: devbox_thp_apply
+  changed_when: "'APPLIED' in devbox_thp_apply.stdout"
+  when: devbox_msb_enabled | default(false)
+
 # Mount dedicated XFS reflink disk (matched by QEMU serial) at ~/.microsandbox before msb doctor and image load.
 - name: Locate the dedicated microsandbox disk by serial
   ansible.builtin.shell:

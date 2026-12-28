@@ -235,22 +235,32 @@ wait_ssh_ready() {
   return 1
 }
 
-pick_port() {
-  local p m in_use
-  [ "$SPAN" -gt 0 ] || die "SSH port range is empty (base=$BASE, span=$SPAN)" 4
-  for ((p = BASE; p < BASE + SPAN; p++)); do
-    port_free "$p" || continue
-    in_use=0
-    for m in "$ROOT"/*/*/*/meta.json; do
-      [ -e "$m" ] || continue
-      [[ "$m" == "$IMPORTS_DIR/"* ]] && continue
-      if jq -e --argjson p "$p" 'select(.port == $p)' "$m" >/dev/null 2>&1; then
-        in_use=1; break
-      fi
-    done
-    if [ "$in_use" -eq 0 ]; then
-      printf '%s' "$p"; return 0
+collect_metas() {
+  local -n _metas_out="$1"
+  _metas_out=()
+  local m
+  for m in "$ROOT"/*/*/*/meta.json; do
+    if [ -e "$m" ] && [[ "$m" != "$IMPORTS_DIR/"* ]]; then
+      _metas_out+=("$m")
     fi
+  done
+  return 0
+}
+
+pick_port() {
+  local p used_ports=""
+  local -a metas=()
+  [ "$SPAN" -gt 0 ] || die "SSH port range is empty (base=$BASE, span=$SPAN)" 4
+  collect_metas metas
+  if [ -n "${metas[0]:-}" ]; then
+    used_ports="$(jq -rs '[.[].port | select(type == "number") | tostring] | join("\n")' "${metas[@]}" 2>/dev/null 8>&- || true)"
+  fi
+  for ((p = BASE; p < BASE + SPAN; p++)); do
+    if [ -n "$used_ports" ] && grep -Fxq "$p" <<<"$used_ports"; then
+      continue
+    fi
+    port_free "$p" || continue
+    printf '%s' "$p"; return 0
   done
   die "no free SSH port in $BASE-$((BASE + SPAN - 1))" 4
 }
@@ -722,12 +732,9 @@ avail_disk_gb() {
 
 # Prints archived instances eligible for eviction (oldest first), keeping the $1 newest.
 archived_evictable() {
-  local keep="$1"
+  local keep="$1" out
   local -a metas=()
-  local m out
-  for m in "$ROOT"/*/*/*/meta.json; do
-    [ -e "$m" ] && [[ "$m" != "$IMPORTS_DIR/"* ]] && metas+=("$m")
-  done
+  collect_metas metas
   [ -n "${metas[0]:-}" ] || return 0
   if ! out="$(jq -rs --argjson keep "$keep" '
     map(select((.creating // false | not) and (.archived // false)))
@@ -743,14 +750,15 @@ archived_evictable() {
 # Caller must hold flock 8; demand-paged overcommit is intentional, guarded by MIN_FREE_MEM_MB + 1 GiB/creating.
 assert_host_mem() {
   [ "$MIN_FREE_MEM_MB" -gt 0 ] || return 0
-  local free_mb creating=0 m cpid
+  local free_mb creating=0 cpid
+  local -a metas=()
   free_mb="$(avail_mem_mb)"
-  for m in "$ROOT"/*/*/*/meta.json; do
-    [ -e "$m" ] && [[ "$m" != "$IMPORTS_DIR/"* ]] || continue
-    [ "$(jq -r '.creating // false' "$m" 2>/dev/null || echo false)" = "true" ] || continue
-    cpid="$(jq -r '.creatorPid // 0' "$m" 2>/dev/null || echo 0)"
-    [[ "$cpid" =~ ^[0-9]+$ ]] && [ "$cpid" -gt 0 ] && kill -0 "$cpid" 2>/dev/null && creating=$((creating + 1))
-  done
+  collect_metas metas
+  if [ -n "${metas[0]:-}" ]; then
+    while read -r cpid; do
+      [[ "$cpid" =~ ^[0-9]+$ ]] && [ "$cpid" -gt 0 ] && kill -0 "$cpid" 2>/dev/null && creating=$((creating + 1))
+    done < <(jq -rs '.[] | select(.creating // false) | (.creatorPid // 0)' "${metas[@]}" 2>/dev/null 8>&- || true)
+  fi
   local effective_mb=$(( ${free_mb:-0} - creating * 1024 ))
   if [ "$effective_mb" -lt "$MIN_FREE_MEM_MB" ]; then
     exec 8>&-
@@ -968,31 +976,29 @@ cmd_resume() {
 }
 
 cmd_ls() {
-  local json="${1:-}" first=1 msb_table meta dir state inst archived
-  [ "$json" = "--json" ] && printf '['
+  local json="${1:-}" msb_table
+  local -a metas=()
+  collect_metas metas
+  if [ -z "${metas[0]:-}" ]; then
+    [ "$json" = "--json" ] && printf '[]\n'
+    return 0
+  fi
   msb_table="$("$MSB" list 2>/dev/null || true)"
-  for meta in "$ROOT"/*/*/*/meta.json; do
-    [ -e "$meta" ] || continue
-    [[ "$meta" == "$IMPORTS_DIR/"* ]] && continue
-    dir="$(dirname "$meta")"
-    [ "$(meta_get '.creating // false' "$dir" 2>/dev/null || echo false)" = "true" ] && continue
-    inst="$(meta_get .instance "$dir")"
-    state="$(printf '%s\n' "$msb_table" | awk -v n="$inst" '$1 == n { print $3 }')"
-    state="${state:-missing}"
-    archived="$(meta_get '.archived // false' "$dir" 2>/dev/null || echo false)"
-    if [ "$json" = "--json" ]; then
-      [ "$first" = 1 ] || printf ','; first=0
-      jq -c --arg state "$state" '. + {state: $state}' "$meta"
-    else
-      [ "$archived" = "true" ] && state="${state}(archived)"
-      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-        "$inst" "$(meta_get '.mode // "worker"' "$dir")" "$(meta_get .forge "$dir")" \
-        "$(meta_get .repo "$dir")" "$(meta_get .branch "$dir")" "$(meta_get .port "$dir")" \
-        "$state"
-    fi
-  done
-  [ "$json" = "--json" ] && printf ']\n'
-  return 0
+  if [ "$json" = "--json" ]; then
+    jq -cs --arg tbl "$msb_table" '
+      ($tbl | split("\n") | map(split(" ") | map(select(length > 0)))
+       | map(select(length >= 3 and .[0] != "NAME") | {key: .[0], value: .[2]}) | from_entries) as $st
+      | map(select(.creating // false | not) | . + {state: ($st[.instance] // "missing")})
+    ' "${metas[@]}"
+  else
+    jq -rs --arg tbl "$msb_table" '
+      ($tbl | split("\n") | map(split(" ") | map(select(length > 0)))
+       | map(select(length >= 3 and .[0] != "NAME") | {key: .[0], value: .[2]}) | from_entries) as $st
+      | .[] | select(.creating // false | not)
+      | (($st[.instance] // "missing") + (if (.archived // false) then "(archived)" else "" end)) as $s
+      | [.instance, (.mode // "worker"), .forge, .repo, .branch, (.port | tostring), $s] | join("\t")
+    ' "${metas[@]}"
+  fi
 }
 
 cmd_prune() {

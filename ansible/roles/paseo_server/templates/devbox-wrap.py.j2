@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 # Paseo Launch-wrap bridge into a msb microVM over loopback SSH.
-import fcntl
 import io
 import json
 import os
@@ -340,20 +339,6 @@ def patch_acp_jsonrpc_line(raw: bytes, sandbox_mode: str) -> bytes:
     return out
 
 
-def _acquire_acp_init_lock(instance: str) -> int | None:
-    # Serialize `agy acp` startup (through session/new) per microVM to avoid KVM/ELF thrashing.
-    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
-    lock_dir = runtime_dir if os.path.isdir(runtime_dir) and os.access(runtime_dir, os.W_OK) else tempfile.gettempdir()
-    safe_inst = re.sub(r"[^A-Za-z0-9_.-]", "_", instance) or "default"
-    path = os.path.join(lock_dir, f"devbox-acp-init-{os.getuid()}-{safe_inst}.lock")
-    try:
-        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        return fd
-    except OSError:
-        return None
-
-
 def _kill_guest_by_tag(port: str, wrap_tag: str) -> None:
     # Last-resort cleanup (best-effort on env-inheriting children) when EOF does not terminate the guest agent.
     remote = (
@@ -378,57 +363,19 @@ def _kill_guest_by_tag(port: str, wrap_tag: str) -> None:
 
 
 def run_agent_ssh_bridge(
-    ssh_argv: list[str], port: str, wrap_tag: str, is_acp: bool,
-    sandbox_mode: str, instance: str, wait_session: bool = True,
+    ssh_argv: list[str], port: str, wrap_tag: str, is_acp: bool, sandbox_mode: str,
 ) -> None:
-    lock_fd = _acquire_acp_init_lock(instance) if is_acp else None
-    lock_mu = threading.Lock()
-    timers: list[threading.Timer] = []
-
-    def _release_lock() -> None:
-        nonlocal lock_fd
-        with lock_mu:
-            fd, lock_fd = lock_fd, None
-            pending, timers[:] = list(timers), []
-        for t in pending:
-            t.cancel()
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-
-    def _schedule_release(delay: float, cond) -> None:
-        t = threading.Timer(delay, lambda: _release_lock() if cond() else None)
-        t.daemon = True
-        with lock_mu:
-            if lock_fd is None:
-                return
-            timers.append(t)
-        t.start()
-
-    try:
-        # Isolate ssh in its own session so process-group signals hit devbox-wrap first and deliver clean stdin EOF to ssh.
-        proc = subprocess.Popen(
-            ssh_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE if is_acp else None,
-            bufsize=0, start_new_session=True,
-        )
-    except Exception:
-        _release_lock()
-        raise
-    if proc.stdin is None or (is_acp and proc.stdout is None):
-        _release_lock()
-        die("failed to open stdio pipes for agent SSH bridge", 1)
-    ssh_stdin, ssh_stdout = proc.stdin, proc.stdout
+    # Isolate ssh in its own session so process-group signals hit devbox-wrap first and deliver clean stdin EOF to ssh.
+    proc = subprocess.Popen(ssh_argv, stdin=subprocess.PIPE, bufsize=0, start_new_session=True)
+    if proc.stdin is None:
+        die("failed to open stdin pipe for agent SSH bridge", 1)
+    ssh_stdin = proc.stdin
     ssh_stdin_fd = ssh_stdin.fileno()
     os.set_blocking(ssh_stdin_fd, False)
     stdin_mu = threading.Lock()
     stdin_closed = False
     killed_guest = False
     shutdown_rc: list[int] = []
-    saw_session_req = False
-    if is_acp:
-        _schedule_release(20.0, lambda: True)
 
     wake_r, wake_w = os.pipe()
     os.set_blocking(wake_w, False)
@@ -512,12 +459,9 @@ def run_agent_ssh_bridge(
 
     # Pump stdin in a daemon thread; normal stdin EOF waits for remote exit (half-closed streams), forced cleanup runs on signal/error.
     def _pump_stdin() -> None:
-        nonlocal saw_session_req
         try:
             if is_acp:
                 for line in sys.stdin.buffer:
-                    if b'"session/new"' in line or b'"session/load"' in line:
-                        saw_session_req = True
                     if not _write_ssh_stdin(patch_acp_jsonrpc_line(line, sandbox_mode)):
                         break
             else:
@@ -533,31 +477,6 @@ def run_agent_ssh_bridge(
             _close_ssh_stdin()
 
     threading.Thread(target=_pump_stdin, daemon=True).start()
-    if is_acp and ssh_stdout is not None:
-        first_line = True
-        reader = io.BufferedReader(ssh_stdout)
-        try:
-            for line in reader:
-                if first_line:
-                    first_line = False
-                    if not wait_session:
-                        _release_lock()
-                    else:
-                        # Release shortly after `initialize` if the client does not follow up with session/new|load.
-                        _schedule_release(1.0, lambda: not saw_session_req)
-                if wait_session and b'"sessionId"' in line:
-                    _release_lock()
-                try:
-                    sys.stdout.buffer.write(line)
-                    sys.stdout.buffer.flush()
-                except BrokenPipeError:
-                    break
-        finally:
-            _release_lock()
-            try:
-                reader.close()
-            except OSError:
-                pass
     rc = proc.wait()
     if shutdown_rc:
         watcher.join(timeout=6.0)
@@ -574,7 +493,7 @@ def main() -> None:
     if len(sys.argv) < 8:
         die("usage: devbox-wrap <agent|terminal|command> <worker|full|bot>[+noask] <instance> <port> <cwd> <sessions_dir> <cmd> [args...]", 2)
 
-    mode, raw_sandbox_mode, instance, port, cwd, sessions_dir, cmd = sys.argv[1:8]
+    mode, raw_sandbox_mode, _instance, port, cwd, sessions_dir, cmd = sys.argv[1:8]
     args = sys.argv[8:]
     no_ask = raw_sandbox_mode.endswith("+noask")
     sandbox_mode = raw_sandbox_mode[:-6] if no_ask else raw_sandbox_mode
@@ -612,8 +531,7 @@ def main() -> None:
     ssh_argv = base_ssh_cmd(port, tty=(mode == "terminal")) + ["--", f"sh -lc {shlex.quote(remote_shell)}"]
     is_acp = (guest_cmd == GUEST_AGY_BIN and any(a in ("acp", "--acp") for a in guest_args)) or guest_cmd == GUEST_VIBE_ACP_BIN
     if mode == "agent":
-        # `agy acp` spawns its backend during session/new; `vibe-acp` does its heavy imports before `initialize`.
-        run_agent_ssh_bridge(ssh_argv, port, wrap_tag, is_acp, sandbox_mode, instance, wait_session=(guest_cmd == GUEST_AGY_BIN))
+        run_agent_ssh_bridge(ssh_argv, port, wrap_tag, is_acp, sandbox_mode)
     os.execvp("ssh", ssh_argv)
 
 

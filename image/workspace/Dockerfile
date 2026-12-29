@@ -103,7 +103,7 @@ RUN set -eu; \
       chmod 700 /root/.vibe; \
       printf '[backend]\ndefault-keyring=devbox_vibe_keyring.DevboxVibeKeyring\n' > /root/.config/python_keyring/keyringrc.cfg; \
       printf '{"version": 1, "mechanism": "oidc", "source": "explicit", "ignore_shell_api_key": true}\n' > /root/.vibe/auth_mechanism.json; \
-      printf 'theme = "auto"\n' > /root/.vibe/config.toml; \
+      printf 'theme = "auto"\nenable_telemetry = false\n' > /root/.vibe/config.toml; \
       chmod 600 /root/.vibe/auth_mechanism.json /root/.vibe/config.toml; \
       echo mistral-vibe >> /etc/devbox-agents; \
     fi

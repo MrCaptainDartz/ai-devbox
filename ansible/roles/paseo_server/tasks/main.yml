@@ -667,6 +667,20 @@
     - paseo_server_enabled | default(false)
     - "'mistral-vibe' in (devbox_agents | default(['pi']))"
 
+- name: Disable Mistral Vibe telemetry in host config.toml
+  ansible.builtin.lineinfile:
+    path: "{{ paseo_server_user_home }}/.vibe/config.toml"
+    regexp: '^\s*enable_telemetry\s*='
+    line: 'enable_telemetry = false'
+    insertbefore: BOF
+    create: true
+    owner: "{{ paseo_server_user }}"
+    group: "{{ paseo_server_user }}"
+    mode: '0600'
+  when:
+    - paseo_server_enabled | default(false)
+    - "'mistral-vibe' in (devbox_agents | default(['pi']))"
+
 - name: Deploy host-side Pi models catalog from inference_gateway_models
   ansible.builtin.template:
     src: pi-models.json.j2

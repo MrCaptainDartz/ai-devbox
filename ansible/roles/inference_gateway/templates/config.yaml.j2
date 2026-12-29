@@ -52,9 +52,18 @@ litellm_settings:
 {% endif %}
 
 general_settings:
-  # Loopback-only proxy (127.0.0.1:4000) with no admin DB so limited risk
+  # Loopback-only proxy (127.0.0.1:4000) with no admin DB; restrict surface to inference, health, and web_search.
   dangerously_permit_weak_or_unset_master_key: true
+  allowed_routes:
+    - "/v1/chat/completions"
+    - "/chat/completions"
+    - "/v1/responses"
+    - "/responses"
+    - "/v1/models"
+    - "/models"
+    - "/health/liveliness"
 {% if ollama_enabled | default(true) %}
+    - "/api/web_search"
   # Expose local Ollama's experimental web_search endpoint without opening port 11434 to microVMs.
   pass_through_endpoints:
     - path: "/api/web_search"

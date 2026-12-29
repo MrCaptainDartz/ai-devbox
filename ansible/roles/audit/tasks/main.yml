@@ -515,9 +515,12 @@
   ansible.builtin.assert:
     that:
       - >-
-        audit_gateway_admin.stdout_lines | select('match', '^(GET|POST)\\|(metrics|(key|user|model)/.*|health/test_connection) 2[0-9][0-9]$') | list | length == 0
+        audit_gateway_admin.stdout_lines
+        | select('match', '^(GET|POST)\|(metrics|(key|user|model)/.*|health/test_connection) ')
+        | reject('search', ' (401|403)$')
+        | list | length == 0
     fail_msg: >-
-      An administration route answered the agent with a 2xx:
+      An administration route was not denied (expected 401/403):
       {{ audit_gateway_admin.stdout_lines }}.
   when: inference_gateway_enabled | default(true)
 

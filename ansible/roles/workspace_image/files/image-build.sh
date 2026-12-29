@@ -24,7 +24,8 @@ flock 9
 
 excl=""
 cleanup() {
-  rm -f "$TAR" "${MANIFEST}.tmp" "${excl:-}"
+  rm -f "$TAR" "${MANIFEST}.tmp"
+  [ -z "$excl" ] || rm -f "$excl"
 }
 trap cleanup EXIT
 

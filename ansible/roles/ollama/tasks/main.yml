@@ -46,6 +46,7 @@
       ansible.builtin.command: /var/cache/ollama/install.sh
       environment: "{{ {'OLLAMA_VERSION': (ollama_latest_version.stdout | trim)} if ((ollama_latest_version.stdout | trim) | length > 0) else {} }}"
       changed_when: true
+      notify: Restart Ollama service
 
 - name: Create Ollama systemd drop-in override directory
   ansible.builtin.file:

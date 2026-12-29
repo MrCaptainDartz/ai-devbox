@@ -1,7 +1,0 @@
----
-
-- name: Reload agent egress ruleset
-  ansible.builtin.systemd_service:
-    name: "{{ dev_egress_service_name }}"
-    state: restarted
-    daemon_reload: true

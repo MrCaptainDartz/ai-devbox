@@ -11,7 +11,6 @@ ssh_allow_tcp_forwarding: false
 dev_egress_filter_enabled: true
 dev_egress_loopback_extra_ports: []
 
-paseo_server_enabled: true
 paseo_server_port: 6767
 # Optional CIDRs allowed to reach Paseo directly over VPN/LAN (e.g. mobile over WireGuard); empty = SSH-only loopback.
 paseo_server_direct_cidrs: []
@@ -43,7 +42,6 @@ paseo_extra_plugins: []
 paseo_server_hostnames:
   - "devbox.local"
 
-devbox_msb_enabled: true
 devbox_msb_version: "0.8.7"
 # Coding agents installed on the host + workspace image (supported: pi, antigravity, mistral-vibe).
 devbox_agents:

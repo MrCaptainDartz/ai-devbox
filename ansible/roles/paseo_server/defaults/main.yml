@@ -1,5 +1,4 @@
 ---
-paseo_server_enabled: false
 paseo_server_user: "{{ dev_name }}"
 paseo_server_user_home: "/home/{{ paseo_server_user }}"
 paseo_server_port: 6767

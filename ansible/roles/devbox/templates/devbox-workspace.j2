@@ -28,9 +28,9 @@ MAX_ARCHIVED={{ devbox_workspace_max_archived | int }}
 MIN_ARCHIVED={{ devbox_workspace_min_archived | int }}
 LAN_ENABLED={{ '1' if (devbox_workspace_lan_enabled | default(true)) else '0' }}
 PASEO_PORT={{ paseo_server_port | default(6767) }}
-PASEO_BOTS_ENABLED={{ '1' if (paseo_server_enabled | default(false) and paseo_bots_plugin_enabled | default(false)) else '0' }}
+PASEO_BOTS_ENABLED={{ '1' if (paseo_bots_plugin_enabled | default(false)) else '0' }}
 BOTS_RELAY_PORT={{ paseo_bots_relay_port | int }}
-PI_BRIDGE_PORT={{ paseo_pi_bridge_port | default(6768) | int if (paseo_server_enabled | default(false) and ('pi' in (devbox_agents | default(['pi'])))) else 0 }}
+PI_BRIDGE_PORT={{ paseo_pi_bridge_port | default(6768) | int if ('pi' in (devbox_agents | default(['pi']))) else 0 }}
 PASEO_BOTS_MOUNT_DIR={{ paseo_bots_mount_dir | quote }}
 PASEO_BOTS_ROOT={{ paseo_bots_root | quote }}
 PASEO_BOTS_SKILLS_MOUNT_DIR={{ paseo_bots_skills_mount_dir | quote }}
@@ -44,7 +44,7 @@ TOKEN_DIR=/etc/devbox
 PI_ENABLED={{ '1' if ('pi' in (devbox_agents | default(['pi']))) else '0' }}
 AGY_ENABLED={{ '1' if ('antigravity' in (devbox_agents | default(['pi']))) else '0' }}
 VIBE_ENABLED={{ '1' if ('mistral-vibe' in (devbox_agents | default(['pi']))) else '0' }}
-VIBE_KEYRING_PORT={{ paseo_vibe_keyring_port | default(6770) | int if ((paseo_server_enabled | default(false)) and ('mistral-vibe' in (devbox_agents | default(['pi'])))) else 0 }}
+VIBE_KEYRING_PORT={{ paseo_vibe_keyring_port | default(6770) | int if ('mistral-vibe' in (devbox_agents | default(['pi']))) else 0 }}
 PI_MODELS_FILE=/etc/devbox/pi-models.json
 PI_WEB_SEARCH_FILE=/etc/devbox/pi-web-search.json
 AGY_AUTH_DIR={{ devbox_agy_auth_dir | quote }}
@@ -199,7 +199,29 @@ print(json.dumps(out))
 PY
 }
 
-# Reject public URLs resolving to private/loopback/CGNAT IPs since devbox runs outside dev_egress.
+# Return 0 if any given hostname resolves to a private/RFC1918/internal IP (needs msb --no-dns-rebind-protection).
+hosts_resolve_private() {
+  python3 - "$@" <<'PY'
+import ipaddress, socket, sys
+cgnat = ipaddress.ip_network("100.64.0.0/10")
+for h in sys.argv[1:]:
+    if not h:
+        continue
+    try:
+        infos = socket.getaddrinfo(h, None, type=socket.SOCK_STREAM)
+    except OSError:
+        continue
+    for *_, sockaddr in infos:
+        ip = ipaddress.ip_address(sockaddr[0])
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if ip.is_private or ip.is_loopback or ip.is_link_local or (isinstance(ip, ipaddress.IPv4Address) and ip in cgnat):
+            sys.exit(0)
+sys.exit(1)
+PY
+}
+
+# Reject public URLs resolving to private/loopback/CGNAT IPs since devbox runs outside egress filtering.
 assert_public_url_safe() {
   python3 - "$1" <<'PY' || die "refused public URL resolving to an internal or invalid address: $1" 2
 import ipaddress, socket, sys
@@ -536,7 +558,7 @@ cmd_create() {
   else
     local key="$sb/id_ecdsa"
     ssh-keygen -q -t ecdsa -b 384 -N '' -C "devbox-session:$instance" -f "$key"
-    sudo -n "$RELAY_KEY_HELPER" add "$instance" "$forge" "$repo.git" "$key.pub" >&2 || die "could not register session key" 3
+    sudo -n "$RELAY_KEY_HELPER" add "$instance" "$forge" "$repo.git" < "$key.pub" >&2 || die "could not register session key" 3
     MADE_SESSION="$instance"
 
     local ssh_cmd="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RELAY_KNOWN_HOSTS -p $RELAY_PORT"
@@ -566,13 +588,16 @@ CONF
     [ -n "$fhost" ] || die "forge '$forge' has no host in /etc/devbox/forges.detail" 3
     rules="$rules,allow@host:tcp:$RELAY_PORT,allow@$fhost:tcp:443"
     secret_hosts="$fhost${fapi_hosts:+,$fapi_hosts}"
+    local -a forge_dns_hosts=("$fhost")
     if [ -n "$fapi_hosts" ]; then
       local -a api_hosts=()
       IFS=',' read -r -a api_hosts <<< "$fapi_hosts"
-      for api_host in "${api_hosts[@]}"; do [ -n "$api_host" ] && rules="$rules,allow@$api_host:tcp:443"; done
+      for api_host in "${api_hosts[@]}"; do
+        [ -n "$api_host" ] && rules="$rules,allow@$api_host:tcp:443" && forge_dns_hosts+=("$api_host")
+      done
     fi
-    # Internal forge hostnames need private DNS answers for their RFC1918 addresses.
-    no_rebind=1
+    # Enable private DNS answers only when a declared forge host actually resolves to an internal address.
+    hosts_resolve_private "${forge_dns_hosts[@]}" && no_rebind=1 || true
     # --tls-intercept blocks QUIC/HTTP3 on intercepted ports by default so HTTPS falls back to TCP for token substitution.
     if [ -r "$TOKEN_DIR/$forge.token" ]; then
       secret_args+=(--tls-intercept --secret "FORGE_TOKEN:passthrough=$HOST_ALIAS@$secret_hosts" --secret-violation-action block-and-log)
@@ -679,7 +704,7 @@ cmd_import() {
   chmod 0750 "$IMPORTS_DIR" "$staging"
 
   ssh-keygen -q -t ecdsa -b 384 -N '' -C "devbox-import:$slug" -f "$key"
-  sudo -n "$RELAY_KEY_HELPER" add "$slug" "$forge" "$repo.git" "$key.pub" >&2 || die "could not register import key" 3
+  sudo -n "$RELAY_KEY_HELPER" add --readonly "$slug" "$forge" "$repo.git" < "$key.pub" >&2 || die "could not register import key" 3
   MADE_SESSION="$slug"
 
   local ssh_cmd="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RELAY_KNOWN_HOSTS -o ConnectTimeout=15 -p $RELAY_PORT"
@@ -938,7 +963,7 @@ cmd_resume() {
       pub="$dir/.devbox/id_ecdsa.pub"
       [ -f "$pub" ] || pub="$dir/.devbox/id_ed25519.pub"
       [ -f "$pub" ] || { exec 8>&-; die "missing relay public key for archived instance $instance" 3; }
-      sudo -n "$RELAY_KEY_HELPER" add "$instance" "$forge" "$repo.git" "$pub" >&2 8>&- \
+      sudo -n "$RELAY_KEY_HELPER" add "$instance" "$forge" "$repo.git" < "$pub" >&2 8>&- \
         || { exec 8>&-; die "could not re-register relay key for $instance" 3; }
     fi
     ROLLBACK=1
@@ -1054,6 +1079,12 @@ cmd_doctor() {
   local images_out
   images_out="$("$MSB" images 2>/dev/null || true)"
   printf '%s\n' "$images_out" | grep -Fq "$IMAGE" && say "  $IMAGE present" || say "  $IMAGE missing"
+  say "kernel:"
+  if [ -f /var/run/reboot-required ]; then
+    say "  WARNING: reboot required (/var/run/reboot-required present, pending security/kernel update)"
+  else
+    say "  up to date (no pending reboot)"
+  fi
   exit "$rc"
 }
 

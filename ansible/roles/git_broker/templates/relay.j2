@@ -13,6 +13,7 @@ refuse() {
 
 forge=""
 repo=""
+readonly=0
 
 # Parse `<this script> -c '<forced command>'` from sshd with globbing disabled.
 if [ "${1:-}" = "-c" ] && [ "${raw%% *}" = "$self" ]; then
@@ -23,6 +24,7 @@ if [ "${1:-}" = "-c" ] && [ "${raw%% *}" = "$self" ]; then
     case "$1" in
       --forge) forge="${2:-}"; shift 2 || refuse "missing value for --forge" ;;
       --repo) repo="${2:-}"; shift 2 || refuse "missing value for --repo" ;;
+      --readonly) readonly=1; shift ;;
       *) refuse "unknown forced-command option: $1" ;;
     esac
   done
@@ -41,7 +43,11 @@ set -- $cmd
 verb="${1:-}"
 path="${2:-}"
 case "$verb" in
-  git-upload-pack|git-receive-pack) [ "$#" -eq 2 ] || refuse "arity" ;;
+  git-upload-pack) [ "$#" -eq 2 ] || refuse "arity" ;;
+  git-receive-pack)
+    [ "$readonly" = 0 ] || refuse "push disabled on readonly session"
+    [ "$#" -eq 2 ] || refuse "arity"
+    ;;
   git-lfs-authenticate) [ "$#" -eq 3 ] || refuse "arity" ;;
   *) refuse "verb $verb" ;;
 esac
@@ -54,7 +60,8 @@ canonical() { local p="${1#\'}"; p="${p%\'}"; p="${p#/}"; printf '%s' "${p%.git}
 # Return LFS HTTPS endpoint with a placeholder token substituted by msb outside the guest.
 if [ "$verb" = "git-lfs-authenticate" ]; then
   case "${3:-}" in
-    download|upload) ;;
+    download) ;;
+    upload) [ "$readonly" = 0 ] || refuse "lfs upload disabled on readonly session" ;;
     *) refuse "lfs operation ${3:-none}" ;;
   esac
   case "$forge" in

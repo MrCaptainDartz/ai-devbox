@@ -23,7 +23,6 @@
     owner: root
     group: root
     mode: '0600'
-  when: paseo_server_enabled | default(false)
   notify: Restart SSH service
 
 - name: Deploy kernel sysctl security hardening parameters
@@ -34,12 +33,7 @@
     group: root
     mode: '0644'
   when: security_hardening_sysctl_enabled | default(true)
-
-- name: Apply sysctl security parameters
-  ansible.builtin.command:
-    cmd: sysctl --system
-  changed_when: false
-  when: security_hardening_sysctl_enabled | default(true)
+  notify: Reload sysctl
 
 - name: Lock root user account password
   ansible.builtin.user:
@@ -50,24 +44,6 @@
   ansible.builtin.template:
     src: 99-disable-coredumps.conf.j2
     dest: /etc/security/limits.d/99-disable-coredumps.conf
-    owner: root
-    group: root
-    mode: '0644'
-  when: security_hardening_coredumps_disabled | default(true)
-
-- name: Create systemd coredump configuration directory
-  ansible.builtin.file:
-    path: /etc/systemd/coredump.conf.d
-    state: directory
-    mode: '0755'
-    owner: root
-    group: root
-  when: security_hardening_coredumps_disabled | default(true)
-
-- name: Disable systemd core dumps storage
-  ansible.builtin.template:
-    src: coredump.conf.j2
-    dest: /etc/systemd/coredump.conf.d/disable.conf
     owner: root
     group: root
     mode: '0644'
@@ -141,20 +117,3 @@
     group: root
     mode: '0644'
   notify: Restart Journald service
-
-- name: Install AppArmor packages
-  ansible.builtin.apt:
-    name:
-      - apparmor
-      - apparmor-utils
-    state: present
-    update_cache: true
-    cache_valid_time: 3600
-  when: security_hardening_apparmor_enabled | default(true)
-
-- name: Ensure AppArmor service is enabled and started
-  ansible.builtin.systemd_service:
-    name: apparmor
-    state: started
-    enabled: true
-  when: security_hardening_apparmor_enabled | default(true)

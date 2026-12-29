@@ -9,7 +9,6 @@ LOCK="{{ git_broker_config_dir }}/.authorized_keys.lock"
 RELAY="{{ git_broker_relay }}"
 BROKER_USER="{{ git_broker_user }}"
 MARKER="devbox:"
-WORK_ROOT="{{ devbox_workspace_root | default('/home/' ~ git_broker_sandbox_user ~ '/work') }}"
 {% raw %}
 CLEANUP_FILES=()
 trap 'exit 143' TERM
@@ -20,7 +19,7 @@ die() { echo "devbox-relay-key: $*" >&2; exit 1; }
 
 [ "$(id -u)" -eq 0 ] || die "this helper writes another account's keys: run it as root"
 
-usage() { echo "usage: devbox-relay-key (add <instance> <forge> <repo> <pubkey-file> | rm <instance> | list)" >&2; exit 2; }
+usage() { echo "usage: devbox-relay-key (add [--readonly] <instance> <forge> <repo> < pubkey | rm <instance> | list)" >&2; exit 2; }
 
 # Strict character sets prevent escaping out of sshd's command="..." option.
 instance_ok() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; }
@@ -63,48 +62,55 @@ PY
 
 case "${1:-}" in
   add)
-    [ "$#" -eq 5 ] || usage
-    instance="$2"; forge="$3"; repo="$4"; pubkey="$5"
+    shift
+    readonly=0
+    if [ "${1:-}" = "--readonly" ]; then
+      readonly=1
+      shift
+    fi
+    [ "$#" -eq 3 ] || usage
+    instance="$1"; forge="$2"; repo="$3"
     instance_ok "$instance" || die "instance must match [a-z0-9][a-z0-9-]*"
     forge_ok "$forge" || die "forge '$forge' is not declared in $FORGES"
     repo_ok "$repo" || die "repo must be owner/name (letters, digits, '.', '_', '-')"
-    [ -f "$pubkey" ] && [ ! -L "$pubkey" ] && [ -r "$pubkey" ] || die "pubkey must be a readable regular file"
-    [[ "$(realpath -- "$pubkey")" == "$WORK_ROOT/"* ]] || die "pubkey must reside under $WORK_ROOT"
 
-    # Copy a single size-bounded line into a root-owned temp file before parsing/validating.
+    # Read a single size-bounded public key line from stdin before parsing/validating.
     pub_tmp="$(mktemp /tmp/devbox-relay-pub.XXXXXX)"
     CLEANUP_FILES+=("$pub_tmp")
-    head -c 4096 -- "$pubkey" | head -n 1 > "$pub_tmp"
-    read -r key_type key_b64 _rest <"$pub_tmp" || die "$pubkey is not a public key"
+    head -c 4096 | head -n 1 > "$pub_tmp"
+    read -r key_type key_b64 _rest <"$pub_tmp" || die "stdin does not carry a public key"
     case "${key_type:-}" in
       ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|ssh-rsa|ssh-ed25519) ;;
       *) die "unsupported public key type" ;;
     esac
     [[ "${key_b64:-}" =~ ^[A-Za-z0-9+/]+=*$ ]] || die "invalid public key encoding"
-    ssh-keygen -l -f "$pub_tmp" >/dev/null 2>&1 || die "$pubkey does not parse"
+    ssh-keygen -l -f "$pub_tmp" >/dev/null 2>&1 || die "public key does not parse"
 
     mkdir -p "$SESSIONS"
     chmod 0700 "$SESSIONS"
     exec 9>"$LOCK"; flock 9
 
     [ -e "$SESSIONS/$instance.json" ] && die "instance $instance is already registered"
-    python3 - "$SESSIONS/$instance.json" "$instance" "$forge" "$repo" "$key_type" "$key_b64" "${RELAY}" <<'PY'
+    python3 - "$SESSIONS/$instance.json" "$instance" "$forge" "$repo" "$key_type" "$key_b64" "${RELAY}" "$readonly" <<'PY'
 import json, sys, time
-path, instance, forge, repo, ktype, key, relay = sys.argv[1:8]
-json.dump({
+path, instance, forge, repo, ktype, key, relay, ro = sys.argv[1:9]
+cmd = f"{relay} --forge {forge} --repo {repo}" + (" --readonly" if ro == "1" else "")
+entry = {
     "instance": instance,
     "forge": forge,
     "repo": repo,
     "key_type": ktype,
     "key": key,
     "marker": f"devbox:{instance}",
-    "command": f"{relay} --forge {forge} --repo {repo}",
+    "command": cmd,
     "added": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-}, open(path, "w"), indent=2)
+}
+with open(path, "w", encoding="utf-8") as fh:
+    json.dump(entry, fh, indent=2)
 PY
     chmod 0600 "$SESSIONS/$instance.json"
     rebuild
-    echo "devbox-relay-key: $instance -> $forge:$repo"
+    echo "devbox-relay-key: $instance -> $forge:$repo$([ "$readonly" = 1 ] && printf ' (readonly)')"
     ;;
 
   rm)

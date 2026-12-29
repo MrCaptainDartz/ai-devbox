@@ -77,7 +77,7 @@ variable "vm_config" {
     msb_disk_size_gb      = optional(number, 120)
     msb_disk_datastore_id = optional(string)
     msb_disk_interface    = optional(string, "scsi1")
-    msb_disk_backup       = optional(bool, false)
+    msb_disk_backup       = optional(bool, true)
     machine_type      = optional(string, "q35")
     bios              = optional(string, "ovmf")
     vga_type          = optional(string, "virtio")

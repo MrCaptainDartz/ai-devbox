@@ -15,4 +15,3 @@ security_hardening_coredumps_disabled: true
 security_hardening_unattended_upgrades_enabled: true
 security_hardening_umask_enabled: true
 security_hardening_journald_limit: "500M"
-security_hardening_apparmor_enabled: true

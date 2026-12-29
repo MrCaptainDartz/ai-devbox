@@ -1,92 +1,130 @@
 ---
-- name: Install UFW
+# Unified host firewall and per-UID egress filter using native nftables (/etc/nftables.conf).
+
+- name: Install nftables
   ansible.builtin.apt:
-    name: ufw
+    name: nftables
     state: present
     update_cache: true
     cache_valid_time: 3600
 
-- name: Set UFW default incoming policy to deny
-  community.general.ufw:
-    direction: incoming
-    default: deny
-  notify: Reload UFW
+- name: Gather UIDs and resolver state for egress filtering
+  when: dev_egress_filter_enabled | default(true)
+  block:
+    - name: Look up passwd entries for egress-filtered accounts
+      ansible.builtin.getent:
+        database: passwd
 
-- name: Set UFW default outgoing policy to allow
-  community.general.ufw:
-    direction: outgoing
-    default: allow
-  notify: Reload UFW
+    - name: Resolve UIDs for paseo, infer-gateway, and ollama
+      ansible.builtin.set_fact:
+        firewall_paseo_uid: "{{ ansible_facts.getent_passwd[dev_egress_dev_name][1] | int }}"
+        firewall_infer_uid: "{{ (ansible_facts.getent_passwd[inference_gateway_user | default('infer-gateway')][1] | int) if (inference_gateway_enabled | default(true)) else -1 }}"
+        firewall_ollama_uid: "{{ (ansible_facts.getent_passwd[ollama_user | default('ollama')][1] | int) if (ollama_enabled | default(true)) else -1 }}"
 
-- name: Set UFW default routed policy to deny
-  community.general.ufw:
-    direction: routed
-    default: deny
-  notify: Reload UFW
+    - name: Read active host DNS resolvers from /etc/resolv.conf
+      ansible.builtin.command:
+        cmd: "awk '$1 == \"nameserver\" && ($2 ~ /^[0-9.]+$/ || $2 ~ /:/) {print $2}' /etc/resolv.conf"
+      register: firewall_resolv_conf
+      changed_when: false
 
-# Drop excess SSH packets with xt_recent before UFW's allow rule; --rcheck does not refresh timestamps.
-- name: Configure SSH rate limit in UFW before.rules (IPv4 and IPv6)
-  ansible.builtin.blockinfile:
-    path: "{{ item.path }}"
-    marker: "# {mark} ANSIBLE MANAGED SSH RATE LIMIT"
-    insertbefore: "^COMMIT$"
-    block: |
-      -A {{ item.chain }} -p tcp --dport 22 -m conntrack --ctstate NEW -m recent --name ssh-limit --rcheck --seconds {{ firewall_ssh_limit_seconds }} --hitcount {{ firewall_ssh_limit_hitcount }} -j DROP
-      -A {{ item.chain }} -p tcp --dport 22 -m conntrack --ctstate NEW -m recent --name ssh-limit --set
-  loop:
-    - { path: /etc/ufw/before.rules, chain: ufw-before-input }
-    - { path: /etc/ufw/before6.rules, chain: ufw6-before-input }
-  notify: Reload UFW
+    - name: Split resolver addresses by IP family
+      vars:
+        _raw: "{{ (dev_egress_resolvers | default([])) if (dev_egress_resolvers | default([]) | length > 0) else (firewall_resolv_conf.stdout_lines | default([])) }}"
+      ansible.builtin.set_fact:
+        firewall_resolvers_v4: "{{ _raw | select('match', '^[0-9.]+$') | unique | list }}"
+        firewall_resolvers_v6: "{{ _raw | select('search', ':') | unique | list }}"
 
-- name: Remove the UFW SSH limit rule
-  community.general.ufw:
-    rule: limit
-    port: '22'
-    proto: tcp
-    delete: true
-  notify: Reload UFW
+    - name: Read host ephemeral port range for Ollama local runners
+      ansible.builtin.slurp:
+        src: /proc/sys/net/ipv4/ip_local_port_range
+      register: firewall_ephemeral_raw
+      when: ollama_enabled | default(true)
 
-- name: Allow SSH on port 22 (rate-limited in before.rules/before6.rules)
-  community.general.ufw:
-    rule: allow
-    port: '22'
-    proto: tcp
-    comment: 'SSH (rate limited)'
-  notify: Reload UFW
+    - name: Format ephemeral port range for nftables
+      ansible.builtin.set_fact:
+        firewall_ephemeral_range: "{{ (firewall_ephemeral_raw.content | b64decode | trim).split() | join('-') }}"
+      when: ollama_enabled | default(true)
 
-- name: Allow direct Paseo access from declared VPN/LAN CIDRs
-  community.general.ufw:
-    rule: allow
-    port: "{{ paseo_server_port | default(6767) | string }}"
-    proto: tcp
-    from_ip: "{{ item }}"
-    comment: 'Paseo direct (VPN/LAN)'
-  loop: "{{ paseo_server_direct_cidrs | default([], true) }}"
-  when: paseo_server_enabled | default(false)
-  notify: Reload UFW
+    - name: Resolve declared inference gateway upstream and internal api_base targets
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -c
+          - |
+            import ipaddress, json, socket, sys
+            from urllib.parse import urlsplit
+            urls = json.loads(sys.argv[1])
+            internal_nets = [ipaddress.ip_network(n) for n in json.loads(sys.argv[2])]
+            lo_ports, v4, v6 = set(), set(), set()
+            for raw in urls:
+                if not raw:
+                    continue
+                u = urlsplit(raw)
+                host = (u.hostname or "").strip()
+                if not host:
+                    continue
+                port = u.port or (443 if u.scheme == "https" else 80)
+                if host in ("127.0.0.1", "localhost", "::1"):
+                    lo_ports.add(port)
+                    continue
+                try:
+                    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+                except OSError as exc:
+                    sys.stderr.write(f"failed to resolve inference target '{host}' ({raw}): {exc}\n")
+                    sys.exit(1)
+                for *_, sockaddr in infos:
+                    ip = ipaddress.ip_address(sockaddr[0])
+                    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+                        ip = ip.ipv4_mapped
+                    if ip.is_loopback:
+                        lo_ports.add(port)
+                    elif any(ip.version == n.version and ip in n for n in internal_nets):
+                        (v4 if ip.version == 4 else v6).add((str(ip), port))
+            print(json.dumps({
+                "loopback_ports": sorted(lo_ports),
+                "internal_v4": [{"ip": ip, "port": p} for ip, p in sorted(v4)],
+                "internal_v6": [{"ip": ip, "port": p} for ip, p in sorted(v6)],
+            }))
+          - "{{ ([inference_gateway_upstream_url | default('http://127.0.0.1:11434')] + (inference_gateway_models | default([]) | selectattr('api_base', 'defined') | map(attribute='api_base') | list)) | unique | to_json }}"
+          - "{{ (dev_egress_internal_ranges + dev_egress_internal_ranges6) | to_json }}"
+      register: firewall_infer_targets_cmd
+      changed_when: false
+      when: inference_gateway_enabled | default(true)
 
-- name: Read current UFW rules to prune removed Paseo CIDRs
+    - name: Parse resolved inference gateway egress targets
+      ansible.builtin.set_fact:
+        firewall_infer_targets: "{{ firewall_infer_targets_cmd.stdout | from_json }}"
+      when: inference_gateway_enabled | default(true)
+
+- name: Deploy unified nftables ruleset
+  ansible.builtin.template:
+    src: nftables.conf.j2
+    dest: "{{ firewall_ruleset_path }}"
+    owner: root
+    group: root
+    mode: '0644'
+    validate: "{{ firewall_nft_binary }} -c -f %s"
+  notify: Reload nftables
+
+- name: Enable and start nftables service
+  ansible.builtin.systemd_service:
+    name: nftables
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: Check that the unified devbox nftables table is loaded
   ansible.builtin.command:
-    cmd: ufw status
-  register: firewall_ufw_status
+    cmd: "{{ firewall_nft_binary }} list table inet devbox"
+  register: firewall_table_check
   changed_when: false
   failed_when: false
 
-- name: Revoke stale UFW allow rules for removed Paseo CIDRs
-  vars:
-    _p: "{{ paseo_server_port | default(6767) | string }}"
-    _want: "{{ (paseo_server_direct_cidrs | default([], true)) if (paseo_server_enabled | default(false)) else [] }}"
-    _have: "{{ firewall_ufw_status.stdout | default('') | regex_findall('(?m)^' ~ _p ~ '/tcp(?:\\s+\\(v6\\))?\\s+ALLOW\\s+(?:IN\\s+)?(\\S+)') | unique }}"
-  community.general.ufw:
-    rule: allow
-    port: "{{ _p }}"
-    proto: tcp
-    from_ip: "{{ 'any' if item == 'Anywhere' else item }}"
-    delete: true
-  loop: "{{ _have | difference(_want) }}"
-  notify: Reload UFW
+- name: Load unified nftables ruleset if table is not yet active
+  ansible.builtin.systemd_service:
+    name: nftables
+    state: reloaded
+  when: firewall_table_check.rc | default(1) != 0
 
-- name: Enable UFW firewall with logging
-  community.general.ufw:
-    state: enabled
-    logging: "on"
+- name: Apply updated nftables ruleset immediately
+  ansible.builtin.meta: flush_handlers

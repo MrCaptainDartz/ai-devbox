@@ -343,3 +343,15 @@
     git_broker_other_repo.rc | default(0) == 0
     or 'refused' not in (git_broker_other_repo.stderr | default(''))
   when: git_broker_enabled | default(false)
+
+- name: Check that a readonly session key refuses git-receive-pack
+  ansible.builtin.command:
+    cmd: "{{ git_broker_relay }} -c '{{ git_broker_relay }} --forge {{ (git_broker_forges | first).name }} --repo declared/repo.git --readonly'"
+  environment:
+    SSH_ORIGINAL_COMMAND: "git-receive-pack '/declared/repo.git'"
+  register: git_broker_ro_push
+  changed_when: false
+  failed_when: >-
+    git_broker_ro_push.rc | default(0) == 0
+    or 'refused' not in (git_broker_ro_push.stderr | default(''))
+  when: git_broker_enabled | default(false)

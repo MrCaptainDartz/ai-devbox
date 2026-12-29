@@ -1,5 +1,5 @@
 ---
-# Ansible collections required on the control node (timezone, ufw, etc.).
+# Ansible collections required on the control node (community.general: timezone; ansible.posix: mount).
 collections:
   - name: community.general
     version: ">=10.0.0"

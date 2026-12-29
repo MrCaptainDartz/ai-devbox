@@ -13,7 +13,6 @@
     cmd: "id -u {{ paseo_server_user }}"
   register: paseo_server_uid
   changed_when: false
-  when: paseo_server_enabled | default(false)
 
 - name: Create the download cache directory
   ansible.builtin.file:
@@ -22,7 +21,6 @@
     owner: root
     group: root
     mode: '0700'
-  when: paseo_server_enabled | default(false)
 
 - name: Download the pinned Node.js archive
   ansible.builtin.get_url:
@@ -32,7 +30,6 @@
     owner: root
     group: root
     mode: '0600'
-  when: paseo_server_enabled | default(false)
 
 - name: Create the Node.js install root
   ansible.builtin.file:
@@ -41,7 +38,6 @@
     owner: root
     group: root
     mode: '0755'
-  when: paseo_server_enabled | default(false)
 
 - name: Install or update Node.js in /opt/node
   ansible.builtin.shell:
@@ -67,7 +63,6 @@
       echo CHANGED
   register: paseo_node_install
   changed_when: "'CHANGED' in paseo_node_install.stdout"
-  when: paseo_server_enabled | default(false)
   notify: Restart Paseo server
 
 - name: Publish Node.js, npm, Paseo, and Pi on PATH
@@ -78,7 +73,6 @@
     mode: '0644'
     content: |
       export PATH="{{ paseo_server_node_root }}/bin:$PATH"
-  when: paseo_server_enabled | default(false)
 
 - name: Create Paseo user-owned npm prefix for in-app self-updates
   ansible.builtin.file:
@@ -87,7 +81,6 @@
     owner: "{{ paseo_server_user }}"
     group: "{{ paseo_server_user }}"
     mode: '0755'
-  when: paseo_server_enabled | default(false)
 
 - name: Check installed Paseo CLI version
   ansible.builtin.command:
@@ -97,7 +90,6 @@
   register: paseo_installed_version
   changed_when: false
   failed_when: false
-  when: paseo_server_enabled | default(false)
 
 # Installed once in a user-owned prefix so Paseo Desktop can self-update without re-running Ansible.
 - name: Install @getpaseo/cli into user-owned npm prefix
@@ -111,9 +103,7 @@
     HOME: "{{ paseo_server_user_home }}"
     NPM_CONFIG_PREFIX: "{{ paseo_server_npm_prefix }}"
     PATH: "{{ paseo_server_npm_prefix }}/bin:{{ paseo_server_node_root }}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-  when:
-    - paseo_server_enabled | default(false)
-    - paseo_installed_version.rc | default(1) != 0
+  when: paseo_installed_version.rc | default(1) != 0
   notify: Restart Paseo server
 
 - name: Check installed Pi CLI version
@@ -122,9 +112,7 @@
   register: paseo_pi_installed_version
   changed_when: false
   failed_when: false
-  when:
-    - paseo_server_enabled | default(false)
-    - "'pi' in (devbox_agents | default(['pi']))"
+  when: "'pi' in (devbox_agents | default(['pi']))"
 
 - name: Install @earendil-works/pi-coding-agent on host
   ansible.builtin.command:
@@ -135,7 +123,6 @@
     PATH: "{{ paseo_server_node_root }}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
   register: paseo_pi_install
   when:
-    - paseo_server_enabled | default(false)
     - "'pi' in (devbox_agents | default(['pi']))"
     - (paseo_pi_installed_version.rc | default(1) != 0) or (paseo_server_pi_version != 'latest' and paseo_server_pi_version not in (paseo_pi_installed_version.stdout | default('')))
   notify: Restart Paseo server
@@ -144,9 +131,7 @@
   ansible.builtin.command:
     cmd: "chmod -R a+rX {{ paseo_server_node_root }}"
   changed_when: false
-  when:
-    - paseo_server_enabled | default(false)
-    - (paseo_node_install.changed | default(false)) or (paseo_pi_install.changed | default(false))
+  when: (paseo_node_install.changed | default(false)) or (paseo_pi_install.changed | default(false))
 
 - name: Symlink node and npm into /usr/local/bin (paseo stays user-local to prevent paseo -> root privilege escalation)
   ansible.builtin.file:
@@ -157,7 +142,6 @@
   loop:
     - { name: node, src: "{{ paseo_server_node_root }}/bin/node" }
     - { name: npm, src: "{{ paseo_server_node_root }}/bin/npm" }
-  when: paseo_server_enabled | default(false)
 
 - name: Symlink pi into /usr/local/bin
   ansible.builtin.file:
@@ -165,9 +149,7 @@
     dest: /usr/local/bin/pi
     state: link
     force: true
-  when:
-    - paseo_server_enabled | default(false)
-    - "'pi' in (devbox_agents | default(['pi']))"
+  when: "'pi' in (devbox_agents | default(['pi']))"
 
 - name: Deploy official Antigravity CLI installer/updater on host
   ansible.builtin.copy:
@@ -176,9 +158,7 @@
     owner: root
     group: root
     mode: '0755'
-  when:
-    - paseo_server_enabled | default(false)
-    - "'antigravity' in (devbox_agents | default(['pi']))"
+  when: "'antigravity' in (devbox_agents | default(['pi']))"
 
 # Installed once when missing; nightly devbox-image-refresh handles rolling upgrades in lockstep with the image.
 - name: Install official Antigravity CLI on host when missing
@@ -187,9 +167,7 @@
     creates: "{{ paseo_server_agy_bin }}"
   register: paseo_agy_install
   changed_when: "'UPDATED' in (paseo_agy_install.stdout | default(''))"
-  when:
-    - paseo_server_enabled | default(false)
-    - "'antigravity' in (devbox_agents | default(['pi']))"
+  when: "'antigravity' in (devbox_agents | default(['pi']))"
   notify: Restart Paseo server
 
 - name: Deploy Mistral Vibe CLI installer/updater on host
@@ -199,9 +177,7 @@
     owner: root
     group: root
     mode: '0755'
-  when:
-    - paseo_server_enabled | default(false)
-    - "'mistral-vibe' in (devbox_agents | default(['pi']))"
+  when: "'mistral-vibe' in (devbox_agents | default(['pi']))"
 
 - name: Install Mistral Vibe CLI on host when missing
   ansible.builtin.command:
@@ -209,9 +185,7 @@
     creates: "{{ paseo_server_vibe_bin }}"
   register: paseo_vibe_install
   changed_when: "'UPDATED' in (paseo_vibe_install.stdout | default(''))"
-  when:
-    - paseo_server_enabled | default(false)
-    - "'mistral-vibe' in (devbox_agents | default(['pi']))"
+  when: "'mistral-vibe' in (devbox_agents | default(['pi']))"
   notify: Restart Paseo server
 
 - name: Ensure local output directory exists
@@ -221,9 +195,7 @@
     mode: '0700'
   delegate_to: localhost
   become: false
-  when:
-    - paseo_server_enabled | default(false)
-    - paseo_server_password | length == 0
+  when: paseo_server_password | length == 0
 
 - name: Check for an existing generated Paseo password
   ansible.builtin.stat:
@@ -231,9 +203,7 @@
   register: paseo_password_file_stat
   delegate_to: localhost
   become: false
-  when:
-    - paseo_server_enabled | default(false)
-    - paseo_server_password | length == 0
+  when: paseo_server_password | length == 0
 
 - name: Generate a persistent Paseo daemon password when absent
   ansible.builtin.shell:
@@ -241,7 +211,6 @@
   delegate_to: localhost
   become: false
   when:
-    - paseo_server_enabled | default(false)
     - paseo_server_password | length == 0
     - not (paseo_password_file_stat.stat.exists | default(false))
   changed_when: true
@@ -252,7 +221,6 @@
       {{ paseo_server_password if (paseo_server_password | length > 0)
          else (lookup('ansible.builtin.file', paseo_server_password_file) | trim) }}
   no_log: true
-  when: paseo_server_enabled | default(false)
 
 - name: Create Paseo configuration directory
   ansible.builtin.file:
@@ -261,7 +229,6 @@
     owner: root
     group: "{{ paseo_server_user }}"
     mode: '0750'
-  when: paseo_server_enabled | default(false)
 
 - name: Write Paseo daemon password environment file
   ansible.builtin.copy:
@@ -271,7 +238,6 @@
     group: "{{ paseo_server_user }}"
     mode: '0640'
   no_log: true
-  when: paseo_server_enabled | default(false)
   notify: Restart Paseo server
 
 - name: Publish non-secret forge host mapping for the paseo-msb plugin
@@ -286,7 +252,6 @@
     owner: root
     group: root
     mode: '0644'
-  when: paseo_server_enabled | default(false)
 
 - name: Create Paseo home and projects directories
   ansible.builtin.file:
@@ -298,7 +263,6 @@
   loop:
     - { path: "{{ paseo_server_user_home }}/.paseo", mode: '0700' }
     - { path: "{{ paseo_server_repos_root }}", group: "{{ sandbox_user_shared_group | default(paseo_server_user) }}", mode: '2750' }
-  when: paseo_server_enabled | default(false)
 
 - name: Create native bot project directory
   ansible.builtin.file:
@@ -307,9 +271,7 @@
     owner: "{{ paseo_server_user }}"
     group: "{{ paseo_server_user }}"
     mode: '0750'
-  when:
-    - paseo_server_enabled | default(false)
-    - paseo_native_bot_enabled | default(true)
+  when: paseo_native_bot_enabled | default(true)
 
 - name: Create private paseo-bots plugin-data parent directories
   ansible.builtin.file:
@@ -323,16 +285,11 @@
     - "{{ paseo_bots_data_dir }}"
     - "{{ paseo_bots_data_dir }}/shared"
     - "{{ paseo_bots_data_dir }}/library"
-  when:
-    - paseo_server_enabled | default(false)
-    - paseo_bots_plugin_enabled | default(false)
+  when: paseo_bots_plugin_enabled | default(false)
 
 - name: Look up Paseo and sandbox user IDs for idmap mounts
   ansible.builtin.getent:
     database: passwd
-  when:
-    - paseo_server_enabled | default(false)
-    - (devbox_msb_enabled | default(false)) or (paseo_bots_plugin_enabled | default(false))
 
 - name: Create idmap mountpoints for workspace trees and Pi sessions under Paseo
   ansible.builtin.file:
@@ -344,9 +301,6 @@
   loop:
     - "{{ paseo_workspace_mount_dir }}"
     - "{{ paseo_pi_sessions_mount_dir }}"
-  when:
-    - paseo_server_enabled | default(false)
-    - devbox_msb_enabled | default(false)
 
 - name: Deploy systemd idmap mount units for workspace trees and Pi sessions
   vars:
@@ -381,9 +335,6 @@
   loop_control:
     label: "{{ item.path }}"
   register: paseo_work_mount_units
-  when:
-    - paseo_server_enabled | default(false)
-    - devbox_msb_enabled | default(false)
 
 - name: Start and enable systemd idmap mount units for workspace trees and Pi sessions
   ansible.builtin.systemd_service:
@@ -394,39 +345,6 @@
   loop: "{{ paseo_work_mount_units.results | default([]) }}"
   loop_control:
     label: "{{ item.item.path }}"
-  when:
-    - paseo_server_enabled | default(false)
-    - devbox_msb_enabled | default(false)
-
-- name: Remove workspace and Pi sessions idmap mounts when sandboxes are disabled
-  ansible.builtin.shell:
-    executable: /bin/bash
-    cmd: |
-      set -euo pipefail
-      link={{ (paseo_server_user_home ~ '/.paseo/workspaces') | quote }}
-      work_path={{ paseo_workspace_mount_dir | quote }}
-      changed=0
-      if [ -L "$link" ] && [ "$(readlink "$link")" = "$work_path/_scratch" ]; then
-        rm -f "$link"
-        changed=1
-      fi
-      for path in {{ paseo_workspace_mount_dir | quote }} {{ paseo_pi_sessions_mount_dir | quote }}; do
-        unit="${path#/}"
-        unit="${unit//\//-}.mount"
-        if [ -f "/etc/systemd/system/$unit" ] || mountpoint -q "$path"; then
-          systemctl disable --now "$unit" 2>/dev/null || umount "$path" 2>/dev/null || true
-          if mountpoint -q "$path"; then
-            echo "Failed to unmount $path (stop Paseo first)." >&2
-            exit 1
-          fi
-          rm -f "/etc/systemd/system/$unit"
-          changed=1
-        fi
-      done
-      [ "$changed" = 1 ] && systemctl daemon-reload && echo CHANGED || true
-  register: paseo_work_mount_removed
-  changed_when: "'CHANGED' in paseo_work_mount_removed.stdout"
-  when: not (devbox_msb_enabled | default(false))
 
 # Point ~/.paseo/workspaces at the idmapped _scratch root so Paseo keeps projectless sandboxes under "No project".
 - name: Symlink Paseo managed workspaces root to devbox scratch root
@@ -447,9 +365,6 @@
   become_user: "{{ paseo_server_user }}"
   register: paseo_scratch_symlink
   changed_when: "'CHANGED' in paseo_scratch_symlink.stdout"
-  when:
-    - paseo_server_enabled | default(false)
-    - devbox_msb_enabled | default(false)
   notify: Restart Paseo server
 
 # Real dirs live outside ~/.paseo (which Paseo resets to 0700) and are idmap-mounted to devbox so 0600 files work both ways.
@@ -463,9 +378,7 @@
   loop:
     - "{{ paseo_bots_host_dir }}"
     - "{{ paseo_bots_skills_host_dir }}"
-  when:
-    - paseo_server_enabled | default(false)
-    - paseo_bots_plugin_enabled | default(false)
+  when: paseo_bots_plugin_enabled | default(false)
 
 - name: Symlink paseo-bots data directories to host directories
   ansible.builtin.shell:
@@ -493,9 +406,7 @@
   become_user: "{{ paseo_server_user }}"
   register: paseo_bots_symlink
   changed_when: "'CHANGED' in paseo_bots_symlink.stdout"
-  when:
-    - paseo_server_enabled | default(false)
-    - paseo_bots_plugin_enabled | default(false)
+  when: paseo_bots_plugin_enabled | default(false)
 
 - name: Ensure paseo-bots files are owned by Paseo without legacy ACLs for idmap mounting
   ansible.builtin.shell:
@@ -517,9 +428,7 @@
     - "{{ paseo_bots_skills_host_dir }}"
   register: paseo_bots_owner_fix
   changed_when: "'CHANGED' in paseo_bots_owner_fix.stdout"
-  when:
-    - paseo_server_enabled | default(false)
-    - paseo_bots_plugin_enabled | default(false)
+  when: paseo_bots_plugin_enabled | default(false)
 
 - name: Create idmap mountpoints for paseo-bots under the sandbox user
   ansible.builtin.file:
@@ -531,9 +440,7 @@
   loop:
     - "{{ paseo_bots_mount_dir }}"
     - "{{ paseo_bots_skills_mount_dir }}"
-  when:
-    - paseo_server_enabled | default(false)
-    - paseo_bots_plugin_enabled | default(false)
+  when: paseo_bots_plugin_enabled | default(false)
 
 - name: Deploy systemd idmap mount units for paseo-bots directories
   vars:
@@ -554,9 +461,7 @@
   loop_control:
     label: "{{ item.path }}"
   register: paseo_bots_mount_units
-  when:
-    - paseo_server_enabled | default(false)
-    - paseo_bots_plugin_enabled | default(false)
+  when: paseo_bots_plugin_enabled | default(false)
 
 - name: Start and enable systemd idmap mount units for paseo-bots
   ansible.builtin.systemd_service:
@@ -567,9 +472,7 @@
   loop: "{{ paseo_bots_mount_units.results | default([]) }}"
   loop_control:
     label: "{{ item.item.path }}"
-  when:
-    - paseo_server_enabled | default(false)
-    - paseo_bots_plugin_enabled | default(false)
+  when: paseo_bots_plugin_enabled | default(false)
 
 - name: Remove paseo-bots idmap mounts when the plugin is disabled
   ansible.builtin.shell:
@@ -623,9 +526,7 @@
   become_user: "{{ paseo_server_user }}"
   register: paseo_bots_state_pin
   changed_when: "'CHANGED' in paseo_bots_state_pin.stdout"
-  when:
-    - paseo_server_enabled | default(false)
-    - paseo_bots_plugin_enabled | default(false)
+  when: paseo_bots_plugin_enabled | default(false)
   notify: Restart Paseo server
 
 - name: Create host Pi config directories
@@ -638,9 +539,7 @@
   loop:
     - "{{ paseo_server_user_home }}/.pi"
     - "{{ paseo_server_user_home }}/.pi/agent"
-  when:
-    - paseo_server_enabled | default(false)
-    - "'pi' in (devbox_agents | default(['pi']))"
+  when: "'pi' in (devbox_agents | default(['pi']))"
 
 - name: Create host Antigravity config directories
   ansible.builtin.file:
@@ -652,9 +551,7 @@
   loop:
     - "{{ paseo_server_user_home }}/.gemini"
     - "{{ paseo_server_user_home }}/.gemini/antigravity-cli"
-  when:
-    - paseo_server_enabled | default(false)
-    - "'antigravity' in (devbox_agents | default(['pi']))"
+  when: "'antigravity' in (devbox_agents | default(['pi']))"
 
 - name: Create host Mistral Vibe config directory
   ansible.builtin.file:
@@ -663,9 +560,7 @@
     owner: "{{ paseo_server_user }}"
     group: "{{ paseo_server_user }}"
     mode: '0700'
-  when:
-    - paseo_server_enabled | default(false)
-    - "'mistral-vibe' in (devbox_agents | default(['pi']))"
+  when: "'mistral-vibe' in (devbox_agents | default(['pi']))"
 
 - name: Disable Mistral Vibe telemetry in host config.toml
   ansible.builtin.lineinfile:
@@ -677,9 +572,7 @@
     owner: "{{ paseo_server_user }}"
     group: "{{ paseo_server_user }}"
     mode: '0600'
-  when:
-    - paseo_server_enabled | default(false)
-    - "'mistral-vibe' in (devbox_agents | default(['pi']))"
+  when: "'mistral-vibe' in (devbox_agents | default(['pi']))"
 
 - name: Deploy host-side Pi models catalog from inference_gateway_models
   ansible.builtin.template:
@@ -690,9 +583,7 @@
     mode: '0600'
   vars:
     pi_models_base_url: "http://127.0.0.1:{{ inference_gateway_port | default(4000) }}/v1"
-  when:
-    - paseo_server_enabled | default(false)
-    - "'pi' in (devbox_agents | default(['pi']))"
+  when: "'pi' in (devbox_agents | default(['pi']))"
   notify: Restart Paseo server
 
 - name: Deploy host-side Pi gateway settings for catalog discovery
@@ -705,9 +596,7 @@
   vars:
     pi_settings_packages: []
     pi_settings_include_default_model: true
-  when:
-    - paseo_server_enabled | default(false)
-    - "'pi' in (devbox_agents | default(['pi']))"
+  when: "'pi' in (devbox_agents | default(['pi']))"
   notify: Restart Paseo server
 
 # Deep-merge Ansible-managed keys into config.json (Ansible wins; UI settings preserved).
@@ -743,7 +632,6 @@
   become_user: "{{ paseo_server_user }}"
   register: paseo_config_merge
   changed_when: "'CHANGED' in paseo_config_merge.stdout"
-  when: paseo_server_enabled | default(false)
   notify: Reload Paseo config
 
 - name: Deploy the devbox-wrap Launch-wrap executable
@@ -753,7 +641,6 @@
     owner: root
     group: root
     mode: '0755'
-  when: paseo_server_enabled | default(false)
 
 - name: Create the safe host-side wrapper directory for Paseo
   ansible.builtin.file:
@@ -762,7 +649,6 @@
     owner: root
     group: root
     mode: '0755'
-  when: paseo_server_enabled | default(false)
 
 - name: Deploy the safe host-side git wrapper for Paseo
   ansible.builtin.template:
@@ -771,7 +657,6 @@
     owner: root
     group: root
     mode: '0755'
-  when: paseo_server_enabled | default(false)
 
 - name: Deploy the devbox-import helper for adding new projects without holding forge keys
   ansible.builtin.template:
@@ -780,7 +665,6 @@
     owner: root
     group: root
     mode: '0755'
-  when: paseo_server_enabled | default(false)
 
 - name: Create the paseo-msb plugin directories
   ansible.builtin.file:
@@ -793,7 +677,6 @@
     - "{{ paseo_server_plugin_dir }}"
     - "{{ paseo_server_plugin_dir }}/server"
     - "{{ paseo_server_plugin_dir }}/shared"
-  when: paseo_server_enabled | default(false)
 
 - name: Deploy the paseo-msb plugin source files
   ansible.builtin.copy:
@@ -812,7 +695,6 @@
     - shared/previews.ts
     - index.client.tsx
     - index.server.ts
-  when: paseo_server_enabled | default(false)
   notify: Reload paseo-msb plugin
 
 - name: Deploy the generated paseo-msb plugin runtime configuration
@@ -825,7 +707,6 @@
   loop:
     - server/config.ts
     - shared/config.ts
-  when: paseo_server_enabled | default(false)
   notify: Reload paseo-msb plugin
 
 - name: Deploy read-only Ollama Cloud usage helper for Paseo
@@ -835,9 +716,7 @@
     owner: root
     group: root
     mode: '0755'
-  when:
-    - paseo_server_enabled | default(false)
-    - ollama_enabled | default(true)
+  when: ollama_enabled | default(true)
 
 # Narrow no-arg sudo rule so Paseo reads Ollama Cloud quotas without direct access to port 11434.
 - name: Allow Paseo to invoke the read-only Ollama Cloud usage helper
@@ -850,14 +729,10 @@
     group: root
     mode: '0440'
     validate: visudo -cf %s
-  when:
-    - paseo_server_enabled | default(false)
-    - ollama_enabled | default(true)
+  when: ollama_enabled | default(true)
 
 - name: Configure Mistral Vibe host login helper
-  when:
-    - paseo_server_enabled | default(false)
-    - "'mistral-vibe' in (devbox_agents | default(['pi']))"
+  when: "'mistral-vibe' in (devbox_agents | default(['pi']))"
   block:
     - name: Deploy one-time Mistral Vibe host login helper
       ansible.builtin.template:
@@ -897,10 +772,7 @@
             msg: "Mistral Vibe sign-in pending — run the command saved in {{ devbox_vibe_login_cmd_file }}"
 
 - name: Configure Mistral Vibe loopback keyring service for microVMs
-  when:
-    - paseo_server_enabled | default(false)
-    - devbox_msb_enabled | default(false)
-    - "'mistral-vibe' in (devbox_agents | default(['pi']))"
+  when: "'mistral-vibe' in (devbox_agents | default(['pi']))"
   block:
     # Loopback bearer token (0600 paseo:paseo) blocking unauthenticated host accounts on port 6770.
     - name: Generate Mistral Vibe keyring bearer token when absent or empty
@@ -954,7 +826,6 @@
     owner: root
     group: root
     mode: '0644'
-  when: paseo_server_enabled | default(false)
   notify: Restart Paseo server
 
 - name: Start and enable the Paseo daemon
@@ -963,18 +834,15 @@
     state: started
     enabled: true
     daemon_reload: true
-  when: paseo_server_enabled | default(false)
 
 - name: Flush handlers so health checks probe the configured daemon
   ansible.builtin.meta: flush_handlers
-  when: paseo_server_enabled | default(false)
 
 - name: Wait for Paseo daemon to listen on loopback
   ansible.builtin.wait_for:
     host: "127.0.0.1"
     port: "{{ paseo_server_port }}"
     timeout: 60
-  when: paseo_server_enabled | default(false)
 
 - name: Verify Paseo web UI answers on loopback
   ansible.builtin.command:
@@ -984,7 +852,6 @@
   retries: 6
   delay: 3
   until: paseo_web_probe.stdout in ['200', '302', '401']
-  when: paseo_server_enabled | default(false)
 
 - name: Install configured Paseo plugins when absent
   ansible.builtin.shell:
@@ -1013,16 +880,13 @@
     PATH: "{{ paseo_server_npm_prefix }}/bin:{{ paseo_server_node_root }}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
   register: paseo_plugins_install
   changed_when: "'CHANGED' in paseo_plugins_install.stdout"
-  when: paseo_server_enabled | default(false)
 
 - name: Wait for paseo-bots relay to listen on its fixed loopback port
   ansible.builtin.wait_for:
     host: "127.0.0.1"
     port: "{{ paseo_bots_relay_port }}"
     timeout: 30
-  when:
-    - paseo_server_enabled | default(false)
-    - paseo_bots_plugin_enabled | default(false)
+  when: paseo_bots_plugin_enabled | default(false)
 
 - name: Register enabled bot projects in Paseo when absent
   ansible.builtin.shell:
@@ -1051,9 +915,7 @@
     PASEO_HOME: "{{ paseo_server_user_home }}/.paseo"
   register: paseo_bot_projects_register
   changed_when: "'CHANGED' in paseo_bot_projects_register.stdout"
-  when:
-    - paseo_server_enabled | default(false)
-    - item.enabled | bool
+  when: item.enabled | bool
 
 - name: Report the Paseo SSH endpoint and password path
   ansible.builtin.debug:
@@ -1063,4 +925,3 @@
       - "Native bot project: {{ paseo_server_bot_root if (paseo_native_bot_enabled | default(true)) else 'disabled' }}"
       - "paseo-bots plugin: {{ ('enabled (bots dir: ' ~ paseo_bots_host_dir ~ ', relay: 127.0.0.1:' ~ (paseo_bots_relay_port | string) ~ ')') if (paseo_bots_plugin_enabled | default(false)) else 'disabled' }}"
       - "Projects directory (auto-sandboxed in worker microVMs): {{ paseo_server_repos_root }}"
-  when: paseo_server_enabled | default(false)

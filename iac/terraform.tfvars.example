@@ -41,7 +41,7 @@ ssh_public_key = "ssh-rsa AAAAB3NzaC1yc... myuser@myworkstation"
 #     # disk_discard          = "on"              # TRIM support
 #     # msb_disk_size_gb      = 120               # XFS reflink disk for microsandbox (0 = disabled)
 #     # msb_disk_datastore_id = null              # Defaults to disk_datastore_id ("local-lvm")
-#     # msb_disk_backup       = false             # MicroVMs are disposable/rebuildable
+#     # msb_disk_backup       = true              # Back up msb disk alongside OS disk so restored VMs stay bootable
 #     # machine_type      = "q35"                 # "q35" (PCIe/UEFI) or "pc"
 #     # bios              = "ovmf"                # "ovmf" (UEFI) or "seabios"
 #     # vga_type          = "virtio"              # "virtio", "qxl" (SPICE), "std", "serial0", "none"

@@ -1,0 +1,141 @@
+#!/usr/sbin/nft -f
+# Unified host firewall and per-UID egress filter (Ansible Managed).
+destroy table inet devbox
+
+table inet devbox {
+  set ssh_ratelimit4 {
+    type ipv4_addr
+    flags dynamic, timeout
+    timeout 1m
+  }
+
+  set ssh_ratelimit6 {
+    type ipv6_addr
+    flags dynamic, timeout
+    timeout 1m
+  }
+
+{% set direct_cidrs = paseo_server_direct_cidrs | default([], true) | unique | list %}
+{% if direct_cidrs | length > 0 %}
+  set paseo_direct_cidrs {
+    type ipv4_addr
+    flags interval
+    auto-merge
+    elements = { {{ direct_cidrs | join(', ') }} }
+  }
+{% endif %}
+
+{% if dev_egress_filter_enabled | default(true) %}
+  set internal_v4 {
+    type ipv4_addr
+    flags interval
+    auto-merge
+    elements = { {{ dev_egress_internal_ranges | join(', ') }} }
+  }
+
+  set internal_v6 {
+    type ipv6_addr
+    flags interval
+    auto-merge
+    elements = { {{ dev_egress_internal_ranges6 | join(', ') }} }
+  }
+{% endif %}
+
+  chain input {
+    type filter hook input priority 0; policy drop;
+
+    iifname "lo" accept
+    ct state invalid drop
+    ct state established,related accept
+
+    # Essential ICMP/ICMPv6 (ping, path MTU discovery, neighbor discovery).
+    ip protocol icmp icmp type { echo-request, destination-unreachable, time-exceeded, parameter-problem } limit rate 10/second accept
+    ip6 nexthdr icmpv6 icmpv6 type { echo-request, destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept
+
+    # SSH with per-source rate limit (IPv4 and IPv6).
+    tcp dport 22 ct state new add @ssh_ratelimit4 { ip saddr limit rate over {{ firewall_ssh_rate_limit }} burst {{ firewall_ssh_rate_burst }} packets } counter drop
+    tcp dport 22 ct state new add @ssh_ratelimit6 { ip6 saddr limit rate over {{ firewall_ssh_rate_limit }} burst {{ firewall_ssh_rate_burst }} packets } counter drop
+    tcp dport 22 ct state new accept
+
+{% if direct_cidrs | length > 0 %}
+    # Direct Paseo access strictly from declared VPN/LAN IPv4 CIDRs (/8../32).
+    ip saddr @paseo_direct_cidrs tcp dport {{ paseo_server_port | default(6767) | int }} ct state new accept
+{% endif %}
+
+    limit rate 5/minute burst 10 packets log prefix "nft-input-drop: "
+    counter drop
+  }
+
+  chain forward {
+    type filter hook forward priority 0; policy drop;
+  }
+
+  chain output {
+    type filter hook output priority 0; policy accept;
+{% if dev_egress_filter_enabled | default(true) %}
+{% set egress_uids = [firewall_paseo_uid | int]
+   + ([firewall_infer_uid | int] if (inference_gateway_enabled | default(true)) else [])
+   + ([firewall_ollama_uid | int] if (ollama_enabled | default(true)) else []) %}
+
+    # Admit replies to inbound connections without allowing new outbound SYN.
+    meta skuid { {{ egress_uids | join(', ') }} } ct state established,related accept
+
+    # Allow DNS strictly to active host resolvers; drop undeclared port 53.
+{% if firewall_resolvers_v4 | length > 0 %}
+    meta skuid { {{ egress_uids | join(', ') }} } ip daddr { {{ firewall_resolvers_v4 | join(', ') }} } meta l4proto { tcp, udp } th dport 53 accept
+{% endif %}
+{% if firewall_resolvers_v6 | length > 0 %}
+    meta skuid { {{ egress_uids | join(', ') }} } ip6 daddr { {{ firewall_resolvers_v6 | join(', ') }} } meta l4proto { tcp, udp } th dport 53 accept
+{% endif %}
+    meta skuid { {{ egress_uids | join(', ') }} } meta l4proto { tcp, udp } th dport 53 counter drop
+
+    # --- paseo: declared loopback doors only, no LAN ---
+{% set paseo_tcp = dev_egress_loopback_allowed_ports | map('string') | unique | list %}
+{% set paseo_udp = dev_egress_loopback_allowed_udp_ports | map('string') | unique | list %}
+{% if paseo_tcp | length > 0 %}
+    meta skuid {{ firewall_paseo_uid }} oifname "lo" tcp dport != { {{ paseo_tcp | join(', ') }} } limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets log prefix "{{ dev_egress_log_prefix }}" flags skuid
+    meta skuid {{ firewall_paseo_uid }} oifname "lo" tcp dport != { {{ paseo_tcp | join(', ') }} } counter drop
+{% else %}
+    meta skuid {{ firewall_paseo_uid }} oifname "lo" meta l4proto tcp counter drop
+{% endif %}
+{% if paseo_udp | length > 0 %}
+    meta skuid {{ firewall_paseo_uid }} oifname "lo" udp dport != { {{ paseo_udp | join(', ') }} } limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets log prefix "{{ dev_egress_log_prefix }}" flags skuid
+    meta skuid {{ firewall_paseo_uid }} oifname "lo" udp dport != { {{ paseo_udp | join(', ') }} } counter drop
+{% else %}
+    meta skuid {{ firewall_paseo_uid }} oifname "lo" meta l4proto udp counter drop
+{% endif %}
+    meta skuid {{ firewall_paseo_uid }} oifname "lo" meta l4proto != { tcp, udp } counter drop
+
+{% if inference_gateway_enabled | default(true) %}
+    # --- infer-gateway: upstream loopback and declared internal api_base targets only ---
+{% set infer_lo_tcp = firewall_infer_targets.loopback_ports | default([]) | map('string') | unique | list %}
+{% if infer_lo_tcp | length > 0 %}
+    meta skuid {{ firewall_infer_uid }} oifname "lo" tcp dport != { {{ infer_lo_tcp | join(', ') }} } limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets log prefix "{{ dev_egress_log_prefix }}" flags skuid
+    meta skuid {{ firewall_infer_uid }} oifname "lo" tcp dport != { {{ infer_lo_tcp | join(', ') }} } counter drop
+{% else %}
+    meta skuid {{ firewall_infer_uid }} oifname "lo" meta l4proto tcp counter drop
+{% endif %}
+    meta skuid {{ firewall_infer_uid }} oifname "lo" meta l4proto != tcp counter drop
+{% for ep in firewall_infer_targets.internal_v4 | default([]) %}
+    meta skuid {{ firewall_infer_uid }} ip daddr {{ ep.ip }} tcp dport {{ ep.port }} accept
+{% endfor %}
+{% for ep in firewall_infer_targets.internal_v6 | default([]) %}
+    meta skuid {{ firewall_infer_uid }} ip6 daddr {{ ep.ip }} tcp dport {{ ep.port }} accept
+{% endfor %}
+{% endif %}
+
+{% if ollama_enabled | default(true) %}
+    # --- ollama: loopback 11434 + ephemeral local runner ports only, no LAN ---
+    meta skuid {{ firewall_ollama_uid }} oifname "lo" tcp dport != { 11434, {{ firewall_ephemeral_range }} } limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets log prefix "{{ dev_egress_log_prefix }}" flags skuid
+    meta skuid {{ firewall_ollama_uid }} oifname "lo" tcp dport != { 11434, {{ firewall_ephemeral_range }} } counter drop
+    meta skuid {{ firewall_ollama_uid }} oifname "lo" meta l4proto != tcp counter drop
+{% endif %}
+
+    # Drop all remaining internal/RFC1918/link-local/multicast destinations for filtered accounts.
+    meta skuid { {{ egress_uids | join(', ') }} } ip daddr @internal_v4 limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets log prefix "{{ dev_egress_log_prefix }}" flags skuid
+    meta skuid { {{ egress_uids | join(', ') }} } ip daddr @internal_v4 counter drop
+    meta skuid { {{ egress_uids | join(', ') }} } ip6 daddr @internal_v6 limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets log prefix "{{ dev_egress_log_prefix }}" flags skuid
+    meta skuid { {{ egress_uids | join(', ') }} } ip6 daddr @internal_v6 counter drop
+{% endif %}
+  }
+}

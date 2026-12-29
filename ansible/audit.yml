@@ -4,7 +4,5 @@
   become: true
   gather_facts: false
   # Probes host hardening, egress isolation, and live microVM workspaces.
-  vars_files:
-    - roles/dev_egress/defaults/main.yml
   roles:
     - audit

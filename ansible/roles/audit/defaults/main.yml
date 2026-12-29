@@ -7,9 +7,9 @@ audit_msb_path: "{{ devbox_msb_binary | default('/opt/microsandbox/bin/msb') }}"
 audit_msb_libkrunfw: "{{ devbox_msb_libkrunfw | default('/opt/microsandbox/lib/libkrunfw-linux-x86_64.so') }}"
 audit_workspace_helper: "{{ devbox_workspace_helper | default('/usr/local/bin/devbox-workspace') }}"
 audit_relay_path: "{{ git_broker_relay | default('/opt/git-broker/bin/relay') }}"
-audit_inference_alias: "{{ (inference_gateway_models | default([{'alias': 'author'}], true) | first).alias | default('author') }}"
+audit_inference_alias: "{{ (inference_gateway_models | default([{'alias': 'fast-cloud'}], true) | first).alias | default('fast-cloud') }}"
 
-audit_public_expected_ports: "{{ ['22'] + ([paseo_server_port | default(6767) | string] if (paseo_server_enabled | default(false) and ((paseo_server_direct_cidrs | default([], true)) | length > 0)) else []) }}"
+audit_public_expected_ports: "{{ ['22'] + ([paseo_server_port | default(6767) | string] if ((paseo_server_direct_cidrs | default([], true)) | length > 0) else []) }}"
 
 audit_expected_ports: >-
   {{ (['53']
@@ -17,23 +17,21 @@ audit_expected_ports: >-
       + ([audit_upstream_port] if audit_upstream_host in ['127.0.0.1', 'localhost', '::1'] else [])
       + ([inference_gateway_port | default(4000)] if inference_gateway_enabled | default(true) else [])
       + ([git_broker_ssh_port | default(2222)] if git_broker_enabled | default(false) else [])
-      + ([paseo_server_port | default(6767)] if paseo_server_enabled | default(false) else [])
-      + ([paseo_bots_relay_port | default(6769)] if (paseo_server_enabled | default(false) and paseo_bots_plugin_enabled | default(false)) else [])
-      + ([paseo_pi_bridge_port | default(6768)] if (devbox_msb_enabled | default(false) and paseo_server_enabled | default(false) and ('pi' in (devbox_agents | default(['pi'])))) else [])
-      + ([paseo_vibe_keyring_port | default(6770)] if (devbox_msb_enabled | default(false) and paseo_server_enabled | default(false) and ('mistral-vibe' in (devbox_agents | default(['pi'])))) else [])
+      + [paseo_server_port | default(6767)]
+      + ([paseo_bots_relay_port | default(6769)] if (paseo_bots_plugin_enabled | default(false)) else [])
+      + ([paseo_pi_bridge_port | default(6768)] if ('pi' in (devbox_agents | default(['pi']))) else [])
+      + ([paseo_vibe_keyring_port | default(6770)] if ('mistral-vibe' in (devbox_agents | default(['pi']))) else [])
       + (range(devbox_workspace_ssh_port_base | default(2300) | int,
-                (devbox_workspace_ssh_port_base | default(2300) | int) + (devbox_workspace_ssh_port_span | default(100) | int))
-         | list if devbox_msb_enabled | default(false) else [])
+                (devbox_workspace_ssh_port_base | default(2300) | int) + (devbox_workspace_ssh_port_span | default(100) | int)) | list)
       + (range(devbox_workspace_preview_port_base | default(2400) | int,
-               (devbox_workspace_preview_port_base | default(2400) | int) + (devbox_workspace_preview_port_span | default(100) | int))
-         | list if devbox_msb_enabled | default(false) else [])
+               (devbox_workspace_preview_port_base | default(2400) | int) + (devbox_workspace_preview_port_span | default(100) | int)) | list)
       + (dev_egress_loopback_extra_ports | default([]))
       ) | map('string') | unique | list }}
 
 audit_units: >-
   {{ ([inference_gateway_service_name | default('inference-gateway')] if inference_gateway_enabled | default(true) else [])
      + ([git_broker_service_name | default('git-broker-ssh')] if git_broker_enabled | default(false) else [])
-     + (['devbox-vibe-keyring'] if (devbox_msb_enabled | default(false) and paseo_server_enabled | default(false) and ('mistral-vibe' in (devbox_agents | default(['pi'])))) else []) }}
+     + (['devbox-vibe-keyring'] if ('mistral-vibe' in (devbox_agents | default(['pi']))) else []) }}
 
 audit_secret_dirs: >-
   {{ [inference_gateway_config_dir | default('/etc/inference-gateway'),
@@ -45,12 +43,11 @@ audit_secret_dirs: >-
 audit_doors: >-
   {{ (([inference_gateway_port | default(4000)] if inference_gateway_enabled | default(true) else
       [inference_gateway_upstream_url | default('http://127.0.0.1:11434') | urlsplit('port') | default(11434, true)])
-     + ([paseo_server_port | default(6767)] if paseo_server_enabled | default(false) else [])
-     + ([paseo_bots_relay_port | default(6769)] if (paseo_server_enabled | default(false) and paseo_bots_plugin_enabled | default(false)) else [])
+     + [paseo_server_port | default(6767)]
+     + ([paseo_bots_relay_port | default(6769)] if (paseo_bots_plugin_enabled | default(false)) else [])
      + (dev_egress_loopback_extra_ports | default([]))) | map('string') | list }}
 
 audit_gateway_admin_probes:
-  - "GET/health/liveliness"
   - "GET/metrics"
   - "GET/key/info"
   - "POST/key/generate"
@@ -60,3 +57,18 @@ audit_gateway_admin_probes:
   - "POST/model/new"
   - "POST/model/delete"
   - "POST/health/test_connection"
+
+# Fallback internal ranges (role defaults precedence so group_vars/all.yml overrides win).
+dev_egress_internal_ranges:
+  - 10.0.0.0/8
+  - 172.16.0.0/12
+  - 192.168.0.0/16
+  - 100.64.0.0/10
+  - 169.254.0.0/16
+  - 224.0.0.0/4
+  - 255.255.255.255/32
+dev_egress_internal_ranges6:
+  - fe80::/10
+  - fc00::/7
+  - ff00::/8
+  - 64:ff9b::/96

@@ -5,19 +5,21 @@ OpenTofu + Ansible to provision a **Proxmox VE** VM as a 24/7 **AI development h
 - **No forge or gateway credentials inside agents.** Forge SSH keys, forge API tokens, and LiteLLM/Ollama provider keys stay in separate host accounts and are relayed or substituted outside the microVM. *(Optional subscription-bound CLIs — `antigravity` OAuth and `mistral-vibe` OIDC — share their user session into microVMs via `/etc/devbox/agy-auth` or `/run/devbox-vibe-keyring.json` + `devbox-vibe-keyring`; those subscription sessions are therefore readable inside microVMs and by `devbox`.)*
 - **One KVM microVM per workspace.** Every workspace gets its own Linux kernel, standalone Git clone, and Docker daemon.
 - **Always-on VM, thin client laptop & mobile.** Everything runs 24/7 on the VM; Paseo Desktop connects over SSH (`127.0.0.1:6767`), with optional CIDR-restricted direct access (`paseo_server_direct_cidrs`) for Paseo Mobile over VPN.
-- **Disposable by design.** No migration roles: `tofu destroy && tofu apply` + `ansible-playbook` rebuilds a clean Devbox from scratch.
 
 ---
 
 ## Architecture & Isolation
 
+The primary hard security boundary is **microVM → host** (KVM + `msb` per-workspace network rules + host-side secret substitution). On the host, separate service accounts keep raw credentials and `/dev/kvm` isolated from each other, and `nftables` restricts outbound egress per UID (`paseo`, `infer-gateway`, `ollama`). Because `paseo` orchestrates `devbox-workspace` and holds the loopback microVM SSH key, treat `paseo` (and any `paseo_extra_plugins`) as part of the operator trust boundary rather than an untrusted sandbox.
+
 | Account / Zone | Role | Holds | Cannot access |
 |---|---|---|---|
 | **Laptop (Paseo Desktop)** | Thin client (UI / CLI) | Operator SSH key + Paseo password | Working clones, forge keys, KVM |
-| **`paseo`** *(host)* | Paseo daemon + `paseo-msb` plugin + `devbox-vibe-keyring` (`127.0.0.1:6770`) | `PASEO_PASSWORD`, loopback microVM SSH key, optional Mistral Vibe OIDC + keyring bearer token (`0600`), narrow `sudo` for `devbox-workspace` | Forge keys/tokens, LLM API keys, `/dev/kvm`, LAN (`nftables` drop), `devbox-workspace exec` |
+| **`paseo`** *(host)* | Paseo daemon + `paseo-msb` plugin + `devbox-vibe-keyring` (`127.0.0.1:6770`) | `PASEO_PASSWORD`, loopback microVM SSH key, optional Mistral Vibe OIDC + keyring bearer token (`0600`), narrow `sudo` for `devbox-workspace` (no `exec`) | Raw forge keys/tokens, raw LLM API keys, `/dev/kvm`, direct host LAN (`nftables` drop) |
 | **`devbox`** *(host)* | Owns KVM microVMs (`msb`) & workspaces | `/dev/kvm`, `/etc/devbox/<forge>.token` (`0640`), optional `/etc/devbox/agy-auth` (`0640`), workspace clones | Forge SSH keys, LLM API keys (LiteLLM/Ollama), Paseo DB/password |
 | **`git-broker`** *(host)* | Loopback SSH Git relay (`127.0.0.1:2222`) | Forge machine-account SSH keys (`0700`) | Forge API tokens, microVMs, LLM keys |
-| **`infer-gateway`** *(host)* | Loopback LiteLLM proxy (`127.0.0.1:4000`) | LLM / Ollama `:cloud` credentials (`0700`) | Forge keys, microVMs, Paseo |
+| **`infer-gateway`** *(host)* | Loopback LiteLLM proxy (`127.0.0.1:4000`) | External LLM provider keys (`0700`); `nftables` limits egress to loopback upstream + declared `api_base` targets + public Internet | Forge keys, microVMs, Paseo, undeclared LAN |
+| **`ollama`** *(host, optional)* | Loopback Ollama daemon (`127.0.0.1:11434`) | Ollama `:cloud` credentials (`0700`); `nftables` blocks all LAN | Forge keys, microVMs, Paseo, LAN |
 | **`Worker` microVM** | Coding + Docker (`WORKER` / `WORKER · LAN`) | Ephemeral 1-repo relay SSH key, optional `$FORGE_TOKEN`, optional LAN rules | Real forge/LLM API keys, Paseo (`6767`/`6768`/`6769`), unapproved LAN, other repos |
 | **`Full Access` microVM** | Manual project/scratch work + delegation (`FULL` / `FULL · LAN`, UI-only) | Same as `Worker` + Paseo MCP (`6767`) & Pi bridge (`6768`) | Real forge/LLM API keys, `/projects:ro`, bots relay (`6769`), creating `Full Access`/`Bot` |
 | **`Bot` microVM** | 24/7 orchestrator (`BOT` / `BOT · LAN`, UI-only) | Persistent `/workspace`, `/projects:ro`, Paseo MCP, optional LAN rules | Git push keys, forge/LLM API keys, Docker, unapproved LAN, creating `Bot`/`Full Access` |
@@ -57,15 +59,17 @@ Proxmox VE VM (Ubuntu, cpu_type = host → /dev/kvm)
     ├── inventory/inventory.yml.example
     ├── templates/pi-models.json.j2 Shared Pi model catalog (host + read-only mount in guests)
     ├── templates/pi-settings.json.j2 Shared Pi settings & compaction thresholds (host + workspace image)
+    ├── templates/pi-web-search.json.j2 Shared Pi web search config (mounted read-only in guests)
     └── roles/
-        ├── base/hardening          system_timezone, essential_packages, security_hardening, firewall
-        ├── users & egress          dev_user, sandbox_user, dev_egress (nftables for `paseo`)
+        ├── base/hardening          system_timezone, essential_packages, security_hardening
+        ├── users                   dev_user, sandbox_user
+        ├── firewall                Unified native `nftables` host firewall + per-UID egress (`paseo`, `infer-gateway`, `ollama`)
         ├── inference               uv, ollama, inference_gateway (LiteLLM)
         ├── git_broker              Loopback SSH Git/LFS relay + forge host/API declarations
         ├── devbox                  `msb` runtime, `devbox-workspace`, `devbox-idle-stop` timer
         ├── workspace_image         Buildah image builder + daily refresh timer
         ├── paseo_server            Paseo daemon, `paseo-msb` plugin, `devbox-wrap`, `devbox-import`
-        └── audit                   Live probes for egress, listeners, hardening, and plugin state
+        └── audit                   Live probes for nftables, egress, listeners, microVMs, hardening, and plugins
 ```
 
 ---
@@ -109,17 +113,14 @@ ssh -t ubuntu@<vm> sudo devbox-agy-login
 ssh -t ubuntu@<vm> sudo devbox-vibe-login
 ```
 
-### Targeted Updates & Rebuild
+### Targeted Updates
 
 ```bash
 # Fast targeted updates
+ansible-playbook -i inventory/inventory.yml playbook.yml --tags firewall
 ansible-playbook -i inventory/inventory.yml playbook.yml --tags paseo
 ansible-playbook -i inventory/inventory.yml playbook.yml --tags devbox
 ansible-playbook -i inventory/inventory.yml playbook.yml --tags image -e workspace_image_mode=always
-
-# Full rebuild from scratch
-cd iac && tofu destroy -auto-approve && tofu apply -auto-approve
-cd ../ansible && ansible-playbook -i inventory/inventory.yml playbook.yml && ansible-playbook -i inventory/inventory.yml audit.yml
 ```
 
 `devbox-image-refresh.timer` also refreshes `devbox/workspace:1` daily at `04:00` for newly created sandboxes.

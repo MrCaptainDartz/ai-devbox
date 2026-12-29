@@ -1,5 +1,4 @@
 ---
-devbox_msb_enabled: true
 devbox_msb_version: "0.8.7"
 devbox_msb_release_url: "https://github.com/superradcompany/microsandbox/releases/download/v{{ devbox_msb_version }}"
 devbox_msb_binary_asset: msb-linux-x86_64

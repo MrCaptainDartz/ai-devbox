@@ -19,15 +19,6 @@
     password_expire_max: -1
     state: present
 
-- name: Ensure agent user home directory has correct ownership and permissions
-  ansible.builtin.file:
-    path: "/home/{{ dev_user_name }}"
-    owner: "{{ dev_user_name }}"
-    group: "{{ dev_user_name }}"
-    mode: '0750'
-    state: directory
-  when: not (devbox_msb_enabled | default(false))
-
 - name: Create .ansible/tmp directory for agent user
   ansible.builtin.file:
     path: "/home/{{ dev_user_name }}/.ansible/tmp"
@@ -83,12 +74,6 @@
     path: "/home/{{ dev_user_name }}/.bashrc"
     marker: "# {mark} ANSIBLE MANAGED BLOCK - Agent Environment"
     block: |
-      # D-Bus and XDG Runtime configuration for systemd user services
-      export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-      if [ -z "$DBUS_SESSION_BUS_ADDRESS" ]; then
-        export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus"
-      fi
-
       # User local binaries (including Paseo self-updated CLI prefix)
       export PATH="$HOME/.npm-global/bin:$HOME/.local/bin:$PATH"
     create: true

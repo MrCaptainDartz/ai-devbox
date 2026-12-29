@@ -3,9 +3,9 @@
   hosts: all
   become: true
   pre_tasks:
-    - name: Default the agent account name when the deployment did not set it
+    - name: Default the orchestrator account name when the deployment did not set it
       ansible.builtin.set_fact:
-        dev_name: "{{ dev_name | default('dev') }}"
+        dev_name: "{{ dev_name | default('paseo') }}"
       tags: [always]
 
     - name: Wait for cloud-init to finish its initial setup
@@ -90,9 +90,9 @@
 
     - name: Pre-flight check that Paseo auxiliary ports are valid and do not collide
       vars:
-        pi_bridge_needed: "{{ (devbox_msb_enabled | default(false)) and (paseo_server_enabled | default(false)) and ('pi' in (devbox_agents | default(['pi']))) }}"
-        bots_relay_needed: "{{ (paseo_server_enabled | default(false)) and (paseo_bots_plugin_enabled | default(false)) }}"
-        vibe_keyring_needed: "{{ (devbox_msb_enabled | default(false)) and (paseo_server_enabled | default(false)) and ('mistral-vibe' in (devbox_agents | default(['pi']))) }}"
+        pi_bridge_needed: "{{ 'pi' in (devbox_agents | default(['pi'])) }}"
+        bots_relay_needed: "{{ paseo_bots_plugin_enabled | default(false) }}"
+        vibe_keyring_needed: "{{ 'mistral-vibe' in (devbox_agents | default(['pi'])) }}"
         pi_bridge_port: "{{ paseo_pi_bridge_port | default(6768) | int }}"
         relay_port: "{{ paseo_bots_relay_port | default(6769) | int }}"
         vibe_keyring_port: "{{ paseo_vibe_keyring_port | default(6770) | int }}"
@@ -111,11 +111,10 @@
           - (active_aux_ports | map(attribute='port') | unique | list | length) == (active_aux_ports | length)
           - (not (inference_gateway_enabled | default(true))) or ((item.port | int) not in [inference_gateway_port | default(4000) | int, inference_gateway_upstream_url | default('http://127.0.0.1:11434') | urlsplit('port') | default(11434, true) | int])
           - (not (git_broker_enabled | default(false))) or ((item.port | int) != (git_broker_ssh_port | default(2222) | int))
-          - (not (devbox_msb_enabled | default(false))) or not ((ssh_base | int) <= (item.port | int) < (ssh_end | int))
-          - (not (devbox_msb_enabled | default(false))) or not ((preview_base | int) <= (item.port | int) < (preview_end | int))
+          - not ((ssh_base | int) <= (item.port | int) < (ssh_end | int))
+          - not ((preview_base | int) <= (item.port | int) < (preview_end | int))
         fail_msg: "{{ item.name }} ({{ item.port }}) must be in 1024..65535 and distinct from active service ports and SSH/preview ranges."
       loop: "{{ active_aux_ports }}"
-      when: paseo_server_enabled | default(false)
       tags: [always]
 
     - name: Pre-flight check that paseo_server_direct_cidrs entries are valid non-wildcard IPv4 CIDRs
@@ -126,7 +125,6 @@
           - not (item is match('^0\.'))
         fail_msg: "Invalid paseo_server_direct_cidrs entry '{{ item }}': must be an IPv4 CIDR (/8../32, never 0.0.0.0/0 or IPv6)."
       loop: "{{ paseo_server_direct_cidrs | default([], true) }}"
-      when: paseo_server_enabled | default(false)
       tags: [always]
 
     - name: Pre-flight check that paseo_extra_plugins entries are valid
@@ -141,7 +139,6 @@
           - (paseo_extra_plugins | default([], true) | select('mapping') | map(attribute='id', default='') | list | unique | length) == (paseo_extra_plugins | default([], true) | length)
         fail_msg: "Invalid paseo_extra_plugins entry {{ item }}: requires unique trimmed id (not paseo-msb/paseo-bots), trimmed source, and optional git ref."
       loop: "{{ paseo_extra_plugins | default([], true) }}"
-      when: paseo_server_enabled | default(false)
       tags: [always]
 
     - name: Check whether each forge's account key exists on the control node
@@ -219,13 +216,7 @@
       tags: [base, users]
     # Sandbox account owns /dev/kvm, msb, and forge tokens; must exist before git_broker/devbox.
     - role: sandbox_user
-      when: devbox_msb_enabled | default(false)
       tags: [base, users, devbox]
-    - role: firewall
-      tags: [firewall, security]
-    # Loaded before any agent-zone service starts.
-    - role: dev_egress
-      tags: [egress, security]
     - role: uv
       tags: [inference]
     - role: ollama
@@ -233,31 +224,31 @@
       tags: [inference, ollama]
     - role: inference_gateway
       tags: [inference, gateway]
+    # Runs after paseo/ollama/infer-gateway accounts exist so nftables filters all three UIDs.
+    - role: firewall
+      tags: [firewall, egress, security]
     - role: git_broker
       tags: [git_broker]
     # Deployed before workspace_image and paseo_server so msb and helper scripts exist first.
     - role: devbox
-      when: devbox_msb_enabled | default(false)
       tags: [devbox]
     - role: workspace_image
-      when: devbox_msb_enabled | default(false)
       tags: [image]
     - role: paseo_server
-      when: paseo_server_enabled | default(false)
       tags: [paseo]
   post_tasks:
-    - name: Remove Ollama Cloud usage helper and sudoers when Ollama or Paseo is disabled
+    - name: Remove Ollama Cloud usage helper and sudoers when Ollama is disabled
       ansible.builtin.file:
         path: "{{ item }}"
         state: absent
       loop:
         - /etc/sudoers.d/ollama-cloud-usage
         - "{{ ollama_usage_helper | default('/usr/local/bin/ollama-cloud-usage') }}"
-      when: not ((ollama_enabled | default(true)) and (paseo_server_enabled | default(false)))
+      when: not (ollama_enabled | default(true))
       tags: [ollama, inference, paseo]
 
     - name: Stop and remove Mistral Vibe keyring service when disabled
-      when: not ((devbox_msb_enabled | default(false)) and (paseo_server_enabled | default(false)) and ('mistral-vibe' in (devbox_agents | default(['pi']))))
+      when: "'mistral-vibe' not in (devbox_agents | default(['pi']))"
       tags: [devbox, paseo]
       block:
         - name: Check if Mistral Vibe keyring service unit is installed
@@ -287,11 +278,11 @@
             daemon_reload: true
           when: vibe_keyring_files_removed is changed
 
-    - name: Remove Mistral Vibe host login helper when Paseo or Mistral Vibe is disabled
+    - name: Remove Mistral Vibe host login helper when Mistral Vibe is disabled
       ansible.builtin.file:
         path: /usr/local/bin/devbox-vibe-login
         state: absent
-      when: not ((paseo_server_enabled | default(false)) and ('mistral-vibe' in (devbox_agents | default(['pi']))))
+      when: "'mistral-vibe' not in (devbox_agents | default(['pi']))"
       tags: [paseo]
 
     - name: Check if a reboot is required
@@ -306,12 +297,8 @@
         - reboot_required_file.stat.exists
         - system_reboot_on_kernel_update | default(true)
 
-    - name: VM Ready for AI Agent
+    - name: VM Ready for AI Devbox
       ansible.builtin.debug:
         msg:
           - "{{ inventory_hostname }} is ready!"
-          - "Connect to the VM with 'ssh {{ dev_name }}@{{ ansible_host }}'"
-          - >-
-            {{ 'Ollama is installed and ready. You can initialize your AI agent.'
-               if (ollama_enabled | default(true))
-               else 'Ollama installation was skipped. Your VM environment is ready for your AI agent.' }}
+          - "Connect Paseo Desktop to ssh://{{ dev_name }}@{{ ansible_host }} (password in {{ paseo_server_password_file | default('ansible/output/paseo-password.txt') }})."

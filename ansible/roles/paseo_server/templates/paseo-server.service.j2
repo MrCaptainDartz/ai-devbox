@@ -1,10 +1,10 @@
 [Unit]
 Description=Paseo ADE daemon ({{ paseo_server_service_name }})
 Documentation=https://paseo.sh/docs
-# Start behind dev-egress so no child process ever starts unfiltered.
+# Start behind nftables so no child process ever starts unfiltered.
 {% if dev_egress_filter_enabled | default(true) %}
-Requires=dev-egress.service
-After=network-online.target dev-egress.service inference-gateway.service user-runtime-dir@{{ paseo_server_uid.stdout }}.service
+Requires=nftables.service
+After=network-online.target nftables.service inference-gateway.service user-runtime-dir@{{ paseo_server_uid.stdout }}.service
 {% else %}
 After=network-online.target inference-gateway.service user-runtime-dir@{{ paseo_server_uid.stdout }}.service
 {% endif %}
@@ -22,7 +22,7 @@ Environment=PASEO_HOME={{ paseo_server_user_home }}/.paseo
 Environment=PASEO_LISTEN={{ paseo_server_listen_list }}
 Environment=PASEO_WEB_UI_ENABLED=true
 Environment=PASEO_RELAY_ENABLED=false
-{% if devbox_msb_enabled | default(false) and ('pi' in (devbox_agents | default(['pi']))) %}
+{% if 'pi' in (devbox_agents | default(['pi'])) %}
 Environment=PI_CODING_AGENT_SESSION_DIR={{ paseo_pi_sessions_mount_dir }}
 {% endif %}
 {% if 'mistral-vibe' in (devbox_agents | default(['pi'])) %}
@@ -40,9 +40,7 @@ RestartSec=5
 # NoNewPrivileges omitted intentionally so paseo-msb can invoke whitelisted sudo devbox-workspace.
 ProtectSystem=strict
 ReadWritePaths={{ paseo_server_user_home }} -/run/user/{{ paseo_server_uid.stdout }}
-{% if devbox_msb_enabled | default(false) %}
 ReadWritePaths=/home/{{ sandbox_user_name }} {{ paseo_workspace_mount_dir }}
-{% endif %}
 {% if git_broker_enabled | default(false) %}
 ReadWritePaths={{ git_broker_config_dir | default('/etc/git-broker') }}
 {% endif %}

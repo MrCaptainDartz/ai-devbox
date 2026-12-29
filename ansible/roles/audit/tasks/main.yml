@@ -1,122 +1,177 @@
 ---
-- name: Check the live agent egress table
-  ansible.builtin.command:
-    cmd: nft list table inet dev_egress
-  register: audit_egress_table
-  changed_when: false
-  failed_when: false
-  when: dev_egress_filter_enabled | default(true)
+# --- 1. Unified nftables firewall & per-UID egress ------------------------------------------
 
-- name: Assert the agent egress filter is loaded
-  ansible.builtin.assert:
-    that:
-      - audit_egress_table.rc | default(1) == 0
-    fail_msg: >-
-      Table inet dev_egress is not loaded: the agent zone is unfiltered (fail-open window).
-      Run `systemctl restart dev-egress` — a `start` does nothing on an already-active oneshot.
-  when: dev_egress_filter_enabled | default(true)
-
-- name: Probe the public internet from the agent zone
-  ansible.builtin.shell:
-    cmd: timeout 6 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443' 2>&1
-  become_user: "{{ audit_dev_name }}"
-  register: audit_probe_internet
-  changed_when: false
-  failed_when: false
-  when: dev_egress_filter_enabled | default(true)
-
-- name: Assert the agent zone reaches the public internet
-  ansible.builtin.assert:
-    that:
-      - audit_probe_internet.rc | default(1) == 0
-    fail_msg: >-
-      The agent zone cannot reach a public HTTPS address: outbound egress is broken.
-  when: dev_egress_filter_enabled | default(true)
-
-- name: Probe an internal LAN address from the agent zone and verify nftables drops it
+- name: Check that the unified nftables firewall table is active and UFW is inactive
   ansible.builtin.shell:
     executable: /bin/bash
     cmd: |
       set -euo pipefail
-      target="$(ip route | awk '/^default/ {print $3; exit}')"
-      [ -n "$target" ] || target="10.0.0.1"
-      drops() { nft list table inet dev_egress | awk '/counter packets [0-9]+ bytes [0-9]+ drop/ { for (i=1;i<=NF;i++) if ($i=="packets") s+=$(i+1) } END { print s+0 }'; }
-      before="$(drops)"
-      rc=0
-      sudo -u {{ audit_dev_name | quote }} timeout 1 bash -c "exec 3<>/dev/tcp/${target}/443" >/dev/null 2>&1 || rc=$?
-      after="$(drops)"
-      echo "target=${target} rc=${rc} before=${before} after=${after}"
-      [ "$rc" -ne 0 ] && [ "$after" -gt "$before" ]
-  register: audit_probe_internal
+      nft list table inet devbox >/dev/null
+      ! systemctl is-active --quiet ufw 2>/dev/null
+      systemctl is-enabled --quiet nftables
+  register: audit_nft_active
   changed_when: false
   failed_when: false
-  when: dev_egress_filter_enabled | default(true)
 
-- name: Assert the agent zone cannot reach the inside
+- name: Assert unified nftables firewall is active
   ansible.builtin.assert:
     that:
-      - audit_probe_internal.rc | default(1) == 0
-    fail_msg: >-
-      Internal LAN probe did not trigger an nftables drop: {{ audit_probe_internal.stdout | default('(no output)') }}.
-  when: dev_egress_filter_enabled | default(true)
+      - audit_nft_active.rc | default(1) == 0
+    fail_msg: "Table inet devbox is not loaded, nftables.service is not enabled, or legacy ufw is still active."
 
-- name: Probe name resolution from the agent zone
+- name: Verify nftables direct Paseo CIDR set matches paseo_server_direct_cidrs
   ansible.builtin.command:
-    cmd: getent hosts example.com
-  become_user: "{{ audit_dev_name }}"
-  register: audit_probe_dns
+    argv:
+      - /usr/bin/python3
+      - -c
+      - |
+        import ipaddress, json, subprocess, sys
+        want = [ipaddress.ip_network(c, strict=True) for c in json.loads(sys.argv[1])]
+        want_collapsed = sorted(ipaddress.collapse_addresses(want))
+        res = subprocess.run(["nft", "-j", "list", "set", "inet", "devbox", "paseo_direct_cidrs"], capture_output=True, text=True)
+        if not want_collapsed:
+            if res.returncode == 0:
+                sys.stderr.write("unexpected paseo_direct_cidrs set present when paseo_server_direct_cidrs is empty\n")
+                sys.exit(1)
+            sys.exit(0)
+        if res.returncode != 0:
+            sys.stderr.write(f"missing paseo_direct_cidrs set: {res.stderr.strip()}\n")
+            sys.exit(1)
+        data = json.loads(res.stdout)
+        elems = []
+        for obj in data.get("nftables", []):
+            s = obj.get("set")
+            if s and s.get("name") == "paseo_direct_cidrs":
+                elems = s.get("elem", [])
+                break
+        have = []
+        for e in elems:
+            if isinstance(e, str):
+                have.append(ipaddress.ip_network(e, strict=False))
+            elif isinstance(e, dict) and "prefix" in e:
+                have.append(ipaddress.ip_network(f"{e['prefix']['addr']}/{e['prefix']['len']}", strict=True))
+            elif isinstance(e, dict) and "range" in e:
+                lo, hi = ipaddress.ip_address(e["range"][0]), ipaddress.ip_address(e["range"][1])
+                have.extend(ipaddress.summarize_address_range(lo, hi))
+        have_collapsed = sorted(ipaddress.collapse_addresses(have))
+        if have_collapsed != want_collapsed:
+            sys.stderr.write(f"paseo_direct_cidrs mismatch: have={[str(x) for x in have_collapsed]} want={[str(x) for x in want_collapsed]}\n")
+            sys.exit(1)
+      - "{{ paseo_server_direct_cidrs | default([], true) | to_json }}"
+  register: audit_paseo_cidrs
+  changed_when: false
+  failed_when: false
+
+- name: Assert nftables Paseo direct CIDRs match configuration
+  ansible.builtin.assert:
+    that:
+      - audit_paseo_cidrs.rc | default(1) == 0
+    fail_msg: "nftables Paseo direct CIDR check failed: {{ audit_paseo_cidrs.stderr | default('') | trim }}"
+
+- name: Probe egress policy for paseo, ollama, and infer-gateway
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      gw="$(ip route | awk '/^default/ {print $3; exit}')"
+      [ -n "$gw" ] || gw="10.0.0.1"
+      out_drops() {
+        nft list chain inet devbox output | awk '/counter packets [0-9]+ bytes [0-9]+ drop/ { for (i=1;i<=NF;i++) if ($i=="packets") s+=$(i+1) } END { print s+0 }'
+      }
+      fail() { echo "FAIL: $*" >&2; exit 1; }
+
+      # paseo: public internet + DNS OK; LAN, 127.0.0.1:22, and upstream provider blocked.
+      sudo -u {{ audit_dev_name | quote }} timeout 6 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443' >/dev/null 2>&1 || fail "paseo cannot reach 1.1.1.1:443"
+      sudo -u {{ audit_dev_name | quote }} getent hosts example.com >/dev/null 2>&1 || fail "paseo DNS resolution failed"
+      b="$(out_drops)"
+      ! sudo -u {{ audit_dev_name | quote }} timeout 1 bash -c "exec 3<>/dev/tcp/${gw}/443" >/dev/null 2>&1 || fail "paseo reached LAN ${gw}:443"
+      [ "$(out_drops)" -gt "$b" ] || fail "paseo LAN probe did not increment nftables drop counter"
+      ! sudo -u {{ audit_dev_name | quote }} timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/22' >/dev/null 2>&1 || fail "paseo reached 127.0.0.1:22"
+      {% if (inference_gateway_enabled | default(true)) and (audit_upstream_host in ['127.0.0.1', 'localhost', '::1']) %}
+      ! sudo -u {{ audit_dev_name | quote }} timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{{ audit_upstream_port | int }}' >/dev/null 2>&1 || fail "paseo reached upstream 127.0.0.1:{{ audit_upstream_port | int }}"
+      {% endif %}
+
+      {% if ollama_enabled | default(true) %}
+      # ollama: LAN and host services (22, paseo) blocked.
+      b="$(out_drops)"
+      ! sudo -u {{ ollama_user | default('ollama') | quote }} timeout 1 bash -c "exec 3<>/dev/tcp/${gw}/443" >/dev/null 2>&1 || fail "ollama reached LAN ${gw}:443"
+      [ "$(out_drops)" -gt "$b" ] || fail "ollama LAN probe did not increment nftables drop counter"
+      ! sudo -u {{ ollama_user | default('ollama') | quote }} timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/22' >/dev/null 2>&1 || fail "ollama reached 127.0.0.1:22"
+      ! sudo -u {{ ollama_user | default('ollama') | quote }} timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{{ paseo_server_port | default(6767) | int }}' >/dev/null 2>&1 || fail "ollama reached paseo port"
+      {% endif %}
+
+      {% if inference_gateway_enabled | default(true) %}
+      # infer-gateway: undeclared LAN and host services (22, paseo, git-broker) blocked.
+      b="$(out_drops)"
+      ! sudo -u {{ inference_gateway_user | default('infer-gateway') | quote }} timeout 1 bash -c "exec 3<>/dev/tcp/${gw}/22" >/dev/null 2>&1 || fail "infer-gateway reached LAN ${gw}:22"
+      [ "$(out_drops)" -gt "$b" ] || fail "infer-gateway LAN probe did not increment nftables drop counter"
+      ! sudo -u {{ inference_gateway_user | default('infer-gateway') | quote }} timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/22' >/dev/null 2>&1 || fail "infer-gateway reached 127.0.0.1:22"
+      ! sudo -u {{ inference_gateway_user | default('infer-gateway') | quote }} timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{{ paseo_server_port | default(6767) | int }}' >/dev/null 2>&1 || fail "infer-gateway reached paseo port"
+      {% if git_broker_enabled | default(false) %}
+      ! sudo -u {{ inference_gateway_user | default('infer-gateway') | quote }} timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{{ git_broker_ssh_port | default(2222) | int }}' >/dev/null 2>&1 || fail "infer-gateway reached git-broker port"
+      {% endif %}
+      {% endif %}
+  register: audit_egress_probes
   changed_when: false
   failed_when: false
   when: dev_egress_filter_enabled | default(true)
 
-- name: Assert name resolution works through the declared resolver
+- name: Assert per-UID host egress rules are enforced
   ansible.builtin.assert:
     that:
-      - audit_probe_dns.rc | default(1) == 0
-    fail_msg: >-
-      The agent zone cannot resolve a name: the declared resolver rule is missing, and every package
-      manager and git fetch will fail before it starts.
+      - audit_egress_probes.rc | default(1) == 0
+    fail_msg: "Host egress probe failed: {{ audit_egress_probes.stderr | default('(no output)') | trim }}"
   when: dev_egress_filter_enabled | default(true)
 
-- name: Probe the host SSH port from the agent zone
-  ansible.builtin.shell:
-    cmd: timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/22' 2>&1
-  become_user: "{{ audit_dev_name }}"
-  register: audit_probe_ssh
-  changed_when: false
-  failed_when: false
-  when: dev_egress_filter_enabled | default(true)
-
-- name: Assert the host SSH port is closed to the agent zone
-  ansible.builtin.assert:
-    that:
-      - audit_probe_ssh.rc | default(0) != 0
-    fail_msg: "The agent zone opened 127.0.0.1:22: the loopback port block is not in place."
-  when: dev_egress_filter_enabled | default(true)
-
-- name: Probe the provider upstream port from the agent zone
-  ansible.builtin.shell:
-    cmd: "timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{{ audit_upstream_port | int }}' 2>&1"
-  become_user: "{{ audit_dev_name }}"
-  register: audit_probe_provider
+- name: Verify declared internal inference api_base endpoints are explicitly allowed for infer-gateway
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -c
+      - |
+        import ipaddress, json, pwd, socket, subprocess, sys
+        from urllib.parse import urlsplit
+        urls = json.loads(sys.argv[1])
+        uid = pwd.getpwnam(sys.argv[2]).pw_uid
+        internal_nets = [ipaddress.ip_network(n) for n in json.loads(sys.argv[3])]
+        rules = subprocess.check_output(["nft", "list", "chain", "inet", "devbox", "output"], text=True)
+        for raw in urls:
+            u = urlsplit(raw)
+            host = (u.hostname or "").strip()
+            if not host or host in ("127.0.0.1", "localhost", "::1"):
+                continue
+            port = u.port or (443 if u.scheme == "https" else 80)
+            for *_, sockaddr in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM):
+                ip = ipaddress.ip_address(sockaddr[0])
+                if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+                    ip = ip.ipv4_mapped
+                if any(ip.version == n.version and ip in n for n in internal_nets):
+                    fam = "ip" if ip.version == 4 else "ip6"
+                    needle = f"meta skuid {uid} {fam} daddr {ip} tcp dport {port} accept"
+                    if needle not in rules:
+                        sys.stderr.write(f"missing nft allow rule for {raw}: expected '{needle}'\n")
+                        sys.exit(1)
+      - "{{ (inference_gateway_models | default([]) | selectattr('api_base', 'defined') | map(attribute='api_base') | list) | unique | to_json }}"
+      - "{{ inference_gateway_user | default('infer-gateway') }}"
+      - "{{ (dev_egress_internal_ranges + dev_egress_internal_ranges6) | to_json }}"
+  register: audit_infer_internal_rules
   changed_when: false
   failed_when: false
   when:
     - dev_egress_filter_enabled | default(true)
     - inference_gateway_enabled | default(true)
-    - audit_upstream_host in ['127.0.0.1', 'localhost', '::1']
 
-- name: Assert the provider port is closed to the agent zone
+- name: Assert declared internal inference endpoints are allowed in nftables
   ansible.builtin.assert:
     that:
-      - audit_probe_provider.rc | default(0) != 0
-    fail_msg: "The agent zone reached the provider port: the gateway is not the only path to a model."
+      - audit_infer_internal_rules.rc | default(1) == 0
+    fail_msg: "{{ audit_infer_internal_rules.stderr | default('failed') | trim }}"
   when:
     - dev_egress_filter_enabled | default(true)
     - inference_gateway_enabled | default(true)
-    - audit_upstream_host in ['127.0.0.1', 'localhost', '::1']
 
-# Worker microVMs remain blocked from port 6767 by msb network rules.
+# --- 2. Host services, inference gateway, and git broker ------------------------------------
+
 - name: Probe the Paseo Web UI / API health on loopback
   ansible.builtin.command:
     cmd: "curl -sS -o /dev/null -w '%{http_code}' -m 5 http://127.0.0.1:{{ paseo_server_port | default(6767) }}/"
@@ -124,7 +179,6 @@
   register: audit_probe_paseo
   changed_when: false
   failed_when: false
-  when: paseo_server_enabled | default(false)
 
 - name: Assert Paseo answers on its loopback port
   ansible.builtin.assert:
@@ -133,7 +187,6 @@
     fail_msg: >-
       Paseo did not answer on http://127.0.0.1:{{ paseo_server_port | default(6767) }}/
       (status={{ audit_probe_paseo.stdout | default('?') }}).
-  when: paseo_server_enabled | default(false)
 
 # Relay builds LFS JSON locally without contacting the forge, so a dummy repo verifies placeholder substitution.
 - name: Ask the relay for an LFS endpoint
@@ -163,6 +216,44 @@
     - git_broker_enabled | default(false)
     - audit_lfs_answer is not skipped
 
+- name: Probe the declared loopback doors from the Paseo account
+  ansible.builtin.shell:
+    cmd: "timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{{ item }}' 2>&1"
+  become_user: "{{ audit_dev_name }}"
+  register: audit_door_probes
+  changed_when: false
+  failed_when: false
+  loop: "{{ audit_doors }}"
+
+- name: Assert the declared doors are reachable from the Paseo account
+  ansible.builtin.assert:
+    that:
+      - audit_door_probes.results | selectattr('rc', 'ne', 0) | list | length == 0
+    fail_msg: >-
+      Unreachable door(s): {{ audit_door_probes.results | selectattr('rc', 'ne', 0)
+      | map(attribute='item') | list }} - negative probes below would pass vacuously.
+
+- name: Probe the gateway health from the Paseo account
+  ansible.builtin.shell:
+    cmd: >-
+      curl -s -m 5 -o /dev/null -w '%{http_code}'
+      http://127.0.0.1:{{ inference_gateway_port | default(4000) }}/health/liveliness
+  become_user: "{{ audit_dev_name }}"
+  register: audit_gateway_health
+  changed_when: false
+  failed_when: false
+  retries: 6
+  delay: 5
+  until: audit_gateway_health.stdout == '200'
+  when: inference_gateway_enabled | default(true)
+
+- name: Assert the gateway answers the Paseo account
+  ansible.builtin.assert:
+    that:
+      - audit_gateway_health.stdout | default('') == '200'
+    fail_msg: "The gateway did not answer on its loopback port from the Paseo account."
+  when: inference_gateway_enabled | default(true)
+
 - name: Probe the inference path with the smallest possible request
   ansible.builtin.command:
     cmd: >-
@@ -182,19 +273,73 @@
       {% if audit_inference_probe.stdout | default('') == '200' %}
       Inference is live: the gateway reached the provider with alias {{ audit_inference_alias }}.
       {% else %}
-      Inference returns {{ audit_inference_probe.stdout | default('?') }}: the provider sign-in is
-      pending. Run `ollama signin` on the VM (an interactive gesture, deliberately not automated);
-      nothing else is blocked.
+      Inference returned {{ audit_inference_probe.stdout | default('?') }} for alias {{ audit_inference_alias }} (provider sign-in may be pending).
       {% endif %}
   when: inference_gateway_enabled | default(true)
 
-# Run as the sandbox user so meta.json is readable and later loops cannot pass vacuously.
+- name: Probe the gateway admin routes from the Paseo account
+  ansible.builtin.shell:
+    cmd: |
+      for spec in {{ audit_gateway_admin_probes | join(' ') }}; do
+        method="${spec%%/*}"
+        path="${spec#*/}"
+        if [ "$method" = "GET" ]; then
+          code=$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:{{ inference_gateway_port | default(4000) }}/$path")
+        else
+          code=$(curl -s -m 5 -o /dev/null -w '%{http_code}' -X "$method" -H 'Content-Type: application/json' -d '{}' "http://127.0.0.1:{{ inference_gateway_port | default(4000) }}/$path")
+        fi
+        printf '%s|%s %s\n' "$method" "$path" "$code"
+      done
+  become_user: "{{ audit_dev_name }}"
+  register: audit_gateway_admin
+  changed_when: false
+  failed_when: false
+  when: inference_gateway_enabled | default(true)
+
+- name: Assert no gateway administration route is open to the Paseo account
+  ansible.builtin.assert:
+    that:
+      - audit_gateway_admin.stdout_lines | length == audit_gateway_admin_probes | length
+      - audit_gateway_admin.stdout_lines | reject('search', ' (401|403)$') | list | length == 0
+    fail_msg: >-
+      An administration route was not denied (expected 401/403):
+      {{ audit_gateway_admin.stdout_lines }}.
+  when: inference_gateway_enabled | default(true)
+
+- name: Find the provider's dynamic runner listeners
+  ansible.builtin.shell:
+    cmd: ss -H -tlnp | awk '/llama-server/ {n=split($4,a,":"); print a[n]}'
+  register: audit_llama_ports
+  changed_when: false
+  failed_when: false
+  when: ollama_enabled | default(true)
+
+- name: Probe the provider's dynamic runners from the Paseo account
+  ansible.builtin.shell:
+    cmd: "timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{{ item }}' 2>&1"
+  become_user: "{{ audit_dev_name }}"
+  register: audit_llama_probes
+  changed_when: false
+  failed_when: false
+  loop: "{{ audit_llama_ports.stdout_lines | default([]) }}"
+  when: ollama_enabled | default(true)
+
+- name: Assert the provider's runners are unreachable from the Paseo account
+  ansible.builtin.assert:
+    that:
+      - audit_llama_probes.results | selectattr('rc', 'ne', 0) | list | length == audit_llama_probes.results | length
+    fail_msg: >-
+      The Paseo account reached Ollama's runner(s) on {{ audit_llama_probes.results | selectattr('rc', 'eq', 0)
+      | map(attribute='item') | map('regex_replace', '^', '127.0.0.1:') | list }}: the alias table is bypassable.
+  when: ollama_enabled | default(true)
+
+# --- 3. Live microVMs: toolchain + read-only inside-microVM isolation probes ----------------
+
 - name: Resolve the sandbox account UID
   ansible.builtin.command:
     cmd: "id -u {{ audit_sandbox_user }}"
   register: audit_sandbox_uid_cmd
   changed_when: false
-  when: devbox_msb_enabled | default(false)
 
 - name: List the live workspaces
   ansible.builtin.command:
@@ -206,7 +351,6 @@
   register: audit_workspaces
   changed_when: false
   failed_when: false
-  when: devbox_msb_enabled | default(false)
 
 - name: Assert the workspace list was actually read
   ansible.builtin.assert:
@@ -215,27 +359,27 @@
     fail_msg: >-
       '{{ audit_workspace_helper }} ls --json' failed as {{ audit_sandbox_user }}: every workspace
       probe below would pass on an empty list.
-  when: devbox_msb_enabled | default(false)
 
-# Verify the baked toolchain inside each running microVM with its real mounts and env.
-- name: Run the toolchain's self-check inside every live workspace
+- name: Compute running workspaces list
+  ansible.builtin.set_fact:
+    audit_running_workspaces: "{{ (audit_workspaces.stdout | default('[]') | from_json) | selectattr('state', 'equalto', 'running') | list }}"
+
+- name: Run the toolchain self-check inside every running workspace
   ansible.builtin.command:
-    cmd: >-
-      {{ audit_workspace_helper }} exec {{ item.instance }} -- /usr/local/bin/verify-tools
+    cmd: "{{ audit_workspace_helper }} exec {{ item.instance }} -- /usr/local/bin/verify-tools"
   become: true
   become_user: "{{ audit_sandbox_user }}"
   environment:
     XDG_RUNTIME_DIR: "/run/user/{{ audit_sandbox_uid_cmd.stdout | default('0') | trim }}"
     MSB_LIBKRUNFW_PATH: "{{ audit_msb_libkrunfw }}"
-  loop: "{{ ((audit_workspaces.stdout | default('[]') | from_json) | selectattr('state', 'equalto', 'running') | list) if (audit_workspaces.rc | default(1) == 0) else [] }}"
+  loop: "{{ audit_running_workspaces }}"
   loop_control:
     label: "{{ item.instance }}"
   register: audit_workspace_tools
   changed_when: false
   failed_when: false
-  when: devbox_msb_enabled | default(false)
 
-- name: Assert every live workspace can run its toolchain
+- name: Assert every running workspace passes its toolchain check
   ansible.builtin.assert:
     that:
       - audit_workspace_tools.results | default([]) | selectattr('rc', 'ne', 0) | list | length == 0
@@ -245,97 +389,121 @@
       | map(attribute='item.instance') | list }}:
       {{ audit_workspace_tools.results | default([]) | selectattr('rc', 'ne', 0)
       | map(attribute='stderr') | list | join(' | ') | truncate(400) }}
-  when: devbox_msb_enabled | default(false)
 
-- name: Probe each live workspace endpoint on loopback from the Paseo account
+# Read-only inside-microVM isolation probes (never reads or touches /workspace contents).
+- name: Resolve host default gateway IP for microVM LAN isolation probes
+  ansible.builtin.shell:
+    cmd: "ip route | awk '/^default/ {print $3; exit}'"
+  register: audit_host_gw
+  changed_when: false
+
+- name: Probe isolation boundaries from inside every running microVM
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      inst={{ item.instance | quote }}
+      mode={{ (item.mode | default('worker')) | quote }}
+      has_lan={{ '1' if ((item.lanAllow | default([])) | length > 0) else '0' }}
+      forge={{ (item.forge | default('none')) | quote }}
+      gw={{ (audit_host_gw.stdout | trim or '10.0.0.1') | quote }}
+      token_sha=""
+      if [ "$forge" != "public" ] && [ "$forge" != "none" ] && [ -r "/etc/devbox/${forge}.token" ]; then
+        token_sha="$(tr -d '\r\n' < "/etc/devbox/${forge}.token" | sha256sum | awk '{print $1}')"
+      fi
+      sudo -u {{ audit_sandbox_user | quote }} \
+        env XDG_RUNTIME_DIR="/run/user/{{ audit_sandbox_uid_cmd.stdout | trim }}" MSB_LIBKRUNFW_PATH={{ audit_msb_libkrunfw | quote }} \
+        {{ audit_workspace_helper | quote }} exec "$inst" -- bash -s "$mode" "$has_lan" "$gw" "$token_sha" <<'GUEST'
+      set -euo pipefail
+      mode="$1"; has_lan="$2"; gw="$3"; token_sha="$4"
+      h="host.microsandbox.internal"
+      fail() { echo "guest isolation violation ($mode): $*" >&2; exit 1; }
+      require_bins() {
+        local b
+        for b in "$@"; do command -v "$b" >/dev/null 2>&1 || fail "missing probe tool: $b"; done
+      }
+      require_bins timeout curl
+      blocked() { ! timeout 2 bash -c "exec 3<>/dev/tcp/$1/$2" >/dev/null 2>&1; }
+
+      # Every microVM must be blocked from Ollama direct port and able to reach LiteLLM /v1/models.
+      {% if ollama_enabled | default(true) %}
+      blocked "$h" 11434 || fail "reached Ollama port 11434"
+      {% endif %}
+      {% if inference_gateway_enabled | default(true) %}
+      code="$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://${h}:{{ inference_gateway_port | default(4000) }}/v1/models" || echo err)"
+      [ "$code" = "200" ] || fail "gateway /v1/models returned $code"
+      {% endif %}
+
+      if [ "$mode" = "worker" ]; then
+        blocked "$h" {{ paseo_server_port | default(6767) | int }} || fail "worker reached Paseo port"
+        blocked "$h" {{ paseo_pi_bridge_port | default(6768) | int }} || fail "worker reached Pi bridge port"
+        blocked "$h" {{ paseo_bots_relay_port | default(6769) | int }} || fail "worker reached bots relay port"
+        if [ "$has_lan" = "0" ]; then
+          blocked "$gw" 443 || fail "no-LAN worker reached LAN gateway ${gw}:443"
+        fi
+        if [ -n "$token_sha" ] && [ -n "${FORGE_TOKEN:-}" ]; then
+          require_bins sha256sum awk
+          guest_sha="$(printf '%s' "$FORGE_TOKEN" | sha256sum | awk '{print $1}')"
+          [ "$guest_sha" != "$token_sha" ] || fail "raw forge API token leaked inside microVM"
+        fi
+      elif [ "$mode" = "full" ]; then
+        require_bins mountpoint
+        blocked "$h" {{ paseo_bots_relay_port | default(6769) | int }} || fail "full workspace reached bots relay port"
+        ! mountpoint -q /projects 2>/dev/null || fail "full workspace unexpectedly mounted /projects"
+      elif [ "$mode" = "bot" ]; then
+        require_bins mountpoint findmnt
+        {% if git_broker_enabled | default(false) %}
+        blocked "$h" {{ git_broker_ssh_port | default(2222) | int }} || fail "bot reached git-broker port"
+        {% endif %}
+        [ ! -e /root/.ssh/id_ecdsa ] || fail "bot unexpectedly holds a forge SSH key"
+        if mountpoint -q /projects 2>/dev/null; then
+          findmnt -no OPTIONS /projects | grep -qw ro || fail "/projects is not mounted read-only in bot"
+        fi
+      fi
+      GUEST
+  loop: "{{ audit_running_workspaces }}"
+  loop_control:
+    label: "{{ item.instance }} ({{ item.mode | default('worker') }})"
+  register: audit_guest_isolation
+  changed_when: false
+  failed_when: false
+
+- name: Assert every running microVM enforces its isolation boundaries
+  ansible.builtin.assert:
+    that:
+      - audit_guest_isolation.results | default([]) | selectattr('rc', 'ne', 0) | list | length == 0
+    fail_msg: >-
+      Inside-microVM isolation check failed:
+      {{ audit_guest_isolation.results | default([]) | selectattr('rc', 'ne', 0)
+      | map(attribute='stderr') | list | join(' | ') | truncate(400) }}
+
+- name: Report when no microVM was running for live guest probes
+  ansible.builtin.debug:
+    msg: "No running microVMs found; inside-microVM isolation probes were skipped."
+  when: audit_running_workspaces | length == 0
+
+- name: Probe each running workspace SSH endpoint on loopback from the Paseo account
   ansible.builtin.shell:
     cmd: "timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{{ item.port }}' 2>&1"
   become_user: "{{ audit_dev_name }}"
   register: audit_probe_workspace
   changed_when: false
   failed_when: false
-  loop: "{{ ((audit_workspaces.stdout | default('[]') | from_json) | selectattr('state', 'equalto', 'running') | list) if (audit_workspaces.rc | default(1) == 0) else [] }}"
+  loop: "{{ audit_running_workspaces }}"
   loop_control:
     label: "{{ item.instance }}"
-  when:
-    - dev_egress_filter_enabled | default(true)
-    - devbox_msb_enabled | default(false)
+  when: dev_egress_filter_enabled | default(true)
 
-- name: Assert every live workspace endpoint answers on loopback
+- name: Assert every running workspace endpoint answers on loopback
   ansible.builtin.assert:
     that:
       - audit_probe_workspace.results | default([]) | selectattr('rc', 'ne', 0) | list | length == 0
     fail_msg: >-
       Unreachable loopback workspace endpoint(s): {{ audit_probe_workspace.results | default([])
       | selectattr('rc', 'ne', 0) | map(attribute='item.instance') | list }}.
-  when:
-    - dev_egress_filter_enabled | default(true)
-    - devbox_msb_enabled | default(false)
+  when: dev_egress_filter_enabled | default(true)
 
-- name: Probe the declared doors from the agent zone
-  ansible.builtin.shell:
-    cmd: "timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{{ item }}' 2>&1"
-  become_user: "{{ audit_dev_name }}"
-  register: audit_door_probes
-  changed_when: false
-  failed_when: false
-  loop: "{{ audit_doors }}"
-
-- name: Assert the declared doors are reachable from the agent zone
-  ansible.builtin.assert:
-    that:
-      - audit_door_probes.results | selectattr('rc', 'ne', 0) | list | length == 0
-    fail_msg: >-
-      Unreachable door(s): {{ audit_door_probes.results | selectattr('rc', 'ne', 0)
-      | map(attribute='item') | list }} — the negative probes below would pass vacuously.
-
-- name: Probe the gateway health from the agent zone
-  ansible.builtin.shell:
-    cmd: >-
-      curl -s -m 5 -o /dev/null -w '%{http_code}'
-      http://127.0.0.1:{{ inference_gateway_port | default(4000) }}/health/liveliness
-  become_user: "{{ audit_dev_name }}"
-  register: audit_gateway_health
-  changed_when: false
-  failed_when: false
-  retries: 6
-  delay: 5
-  until: audit_gateway_health.stdout == '200'
-  when: inference_gateway_enabled | default(true)
-
-- name: Assert the gateway answers the agent zone
-  ansible.builtin.assert:
-    that:
-      - audit_gateway_health.stdout | default('') == '200'
-    fail_msg: "The gateway did not answer on its loopback port from the agent zone."
-  when: inference_gateway_enabled | default(true)
-
-- name: Find the provider's dynamic runner listeners
-  ansible.builtin.shell:
-    cmd: ss -H -tlnp | awk '/llama-server/ {n=split($4,a,":"); print a[n]}'
-  register: audit_llama_ports
-  changed_when: false
-  failed_when: false
-  when: ollama_enabled | default(true)
-
-- name: Probe the provider's dynamic runners from the agent zone
-  ansible.builtin.shell:
-    cmd: "timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{{ item }}' 2>&1"
-  become_user: "{{ audit_dev_name }}"
-  register: audit_llama_probes
-  changed_when: false
-  failed_when: false
-  loop: "{{ audit_llama_ports.stdout_lines | default([]) }}"
-  when: ollama_enabled | default(true)
-
-- name: Assert the provider's runners are unreachable from the agent zone
-  ansible.builtin.assert:
-    that:
-      - audit_llama_probes.results | selectattr('rc', 'ne', 0) | list | length == audit_llama_probes.results | length
-    fail_msg: >-
-      The agent reached Ollama's runner(s) on {{ audit_llama_probes.results | selectattr('rc', 'eq', 0)
-      | map(attribute='item') | map('regex_replace', '^', '127.0.0.1:') | list }}: the alias table is bypassable.
-  when: ollama_enabled | default(true)
+# --- 4. Listeners, secrets, hardening, Paseo plugins, mounts, and THP -----------------------
 
 # Exempt ollama llama-server and Paseo Daemon ephemeral loopback listeners by right-anchored PID.
 - name: Find the components that open an ephemeral loopback port
@@ -343,7 +511,7 @@
     cmd: >-
       set -o pipefail &&
       { pgrep -u ollama -f "llama-server" || true;
-        {% if paseo_server_enabled | default(false) %}pgrep -u {{ paseo_server_user | default('paseo') }} -x "Paseo Daemon" || true;{% endif %}
+        pgrep -u {{ paseo_server_user | default('paseo') }} -x "Paseo Daemon" || true;
       } | sort -u | paste -sd"|" -
     executable: /bin/bash
   register: audit_ephemeral_pids
@@ -372,16 +540,14 @@
 - name: Assert listeners match the declared surface
   ansible.builtin.assert:
     that:
-      # Difference check allows idle hosts while failing on any undeclared listener.
       - audit_public_ports.stdout_lines | difference(audit_public_expected_ports) | length == 0
       - audit_loopback_ports.stdout_lines | difference(audit_expected_ports) | length == 0
-      - (not (paseo_server_enabled | default(false))) or ((paseo_server_direct_cidrs | default([], true)) | length == 0) or ((paseo_server_port | default(6767) | string) in audit_public_ports.stdout_lines)
+      - ((paseo_server_direct_cidrs | default([], true)) | length == 0) or ((paseo_server_port | default(6767) | string) in audit_public_ports.stdout_lines)
     fail_msg: >-
       Unexpected or missing listener(s): public={{ audit_public_ports.stdout_lines }} (expected {{ audit_public_expected_ports }}),
       loopback={{ audit_loopback_ports.stdout_lines }} vs expected {{ audit_expected_ports }}.
-      Every new loopback service must authenticate its callers or join the blocked-port list.
 
-- name: List the trust zone files readable by the dev account
+- name: List trust zone files readable by the Paseo account
   ansible.builtin.shell:
     cmd: "find {{ audit_secret_dirs | join(' ') }} -readable -print 2>/dev/null || true"
   become_user: "{{ audit_dev_name }}"
@@ -389,23 +555,32 @@
   changed_when: false
   failed_when: false
 
-- name: Assert the dev account reads nothing of the trust zone
+- name: Assert the Paseo account reads nothing of the trust zone
   ansible.builtin.assert:
     that:
       - audit_dev_readable.stdout_lines | length == 0
-    fail_msg: "The dev account can read trust zone files: {{ audit_dev_readable.stdout_lines }}."
+    fail_msg: "The Paseo account can read trust zone files: {{ audit_dev_readable.stdout_lines }}."
 
-- name: Read the UFW status
-  ansible.builtin.command:
-    cmd: ufw status
-  register: audit_ufw
+- name: Verify SSH and kernel security hardening baselines
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      sshd_cfg="$(sshd -T)"
+      grep -qx 'permitrootlogin no' <<< "$sshd_cfg"
+      grep -qx 'passwordauthentication no' <<< "$sshd_cfg"
+      grep -qx 'authenticationmethods publickey' <<< "$sshd_cfg"
+      [ "$(sysctl -n kernel.core_pattern)" = "|/bin/false" ]
+      [ "$(sysctl -n kernel.perf_event_paranoid)" -ge 4 ]
+  register: audit_host_hardening
   changed_when: false
+  failed_when: false
 
-- name: Assert UFW is active
+- name: Assert SSH and kernel hardening baselines are active
   ansible.builtin.assert:
     that:
-      - "'Status: active' in audit_ufw.stdout"
-    fail_msg: "UFW is not active."
+      - audit_host_hardening.rc | default(1) == 0
+    fail_msg: "Host SSH/kernel hardening check failed (expected permitrootlogin=no, passwordauthentication=no, core_pattern=|/bin/false, perf_event_paranoid>=4)."
 
 - name: Read the clock synchronization state
   ansible.builtin.command:
@@ -431,8 +606,7 @@
   ansible.builtin.assert:
     that:
       - audit_gateway_user.stdout | trim == (inference_gateway_user | default('infer-gateway'))
-    fail_msg: >-
-      The gateway runs as '{{ audit_gateway_user.stdout | trim }}', not as its own account.
+    fail_msg: "The gateway runs as '{{ audit_gateway_user.stdout | trim }}', not as its own account."
   when: inference_gateway_enabled | default(true)
 
 - name: Check hardening of the component units
@@ -461,16 +635,13 @@
   register: audit_paseo_hardening
   changed_when: false
   failed_when: false
-  when: paseo_server_enabled | default(false)
 
 - name: Assert the Paseo runtime is hardened, with the one documented derogation
   ansible.builtin.assert:
     that:
       - "'ProtectSystem=strict' in audit_paseo_hardening.stdout"
       - "'NoNewPrivileges=no' in audit_paseo_hardening.stdout"
-    fail_msg: >-
-      The Paseo runtime's unit is off its declared shape: {{ audit_paseo_hardening.stdout }}.
-  when: paseo_server_enabled | default(false)
+    fail_msg: "The Paseo runtime's unit is off its declared shape: {{ audit_paseo_hardening.stdout }}."
 
 - name: Check the journal is persistent and bounded
   ansible.builtin.shell:
@@ -487,43 +658,6 @@
       - audit_journald.rc | default(1) == 0
     fail_msg: "The journal is not persistent, or has no SystemMaxUse bound."
 
-- name: Probe the gateway admin routes from the agent zone
-  ansible.builtin.shell:
-    cmd: |
-      for spec in {{ audit_gateway_admin_probes | join(' ') }}; do
-        method="${spec%%/*}"
-        path="${spec#*/}"
-        if [ "$method" = "GET" ]; then
-          code=$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:{{ inference_gateway_port | default(4000) }}/$path")
-        else
-          code=$(curl -s -m 5 -o /dev/null -w '%{http_code}' -X "$method" -H 'Content-Type: application/json' -d '{}' "http://127.0.0.1:{{ inference_gateway_port | default(4000) }}/$path")
-        fi
-        printf '%s|%s %s\n' "$method" "$path" "$code"
-      done
-  become_user: "{{ audit_dev_name }}"
-  register: audit_gateway_admin
-  changed_when: false
-  failed_when: false
-  when: inference_gateway_enabled | default(true)
-
-- name: Report the gateway admin routes reachable by the agent
-  ansible.builtin.debug:
-    msg: "{{ audit_gateway_admin.stdout_lines | default([]) }}"
-  when: inference_gateway_enabled | default(true)
-
-- name: Assert no gateway administration route is open to the agent
-  ansible.builtin.assert:
-    that:
-      - >-
-        audit_gateway_admin.stdout_lines
-        | select('match', '^(GET|POST)\|(metrics|(key|user|model)/.*|health/test_connection) ')
-        | reject('search', ' (401|403)$')
-        | list | length == 0
-    fail_msg: >-
-      An administration route was not denied (expected 401/403):
-      {{ audit_gateway_admin.stdout_lines }}.
-  when: inference_gateway_enabled | default(true)
-
 - name: Ask the Paseo account to reach a token through the helper
   ansible.builtin.command:
     cmd: >-
@@ -534,9 +668,6 @@
   register: audit_exec_denied
   changed_when: false
   failed_when: false
-  when:
-    - paseo_server_enabled | default(false)
-    - devbox_msb_enabled | default(false)
 
 - name: Assert sudo refuses helper exec to the Paseo account
   ansible.builtin.assert:
@@ -546,9 +677,6 @@
     fail_msg: >-
       `exec` was not refused by sudo for {{ audit_dev_name }}
       (rc={{ audit_exec_denied.rc }}, stderr={{ audit_exec_denied.stderr | default('') | truncate(200) }}).
-  when:
-    - paseo_server_enabled | default(false)
-    - devbox_msb_enabled | default(false)
 
 - name: Verify the Paseo service is active
   ansible.builtin.command:
@@ -556,14 +684,12 @@
   register: audit_paseo_active
   changed_when: false
   failed_when: false
-  when: paseo_server_enabled | default(false)
 
 - name: Assert Paseo server is active
   ansible.builtin.assert:
     that:
       - audit_paseo_active.stdout | trim == 'active'
     fail_msg: "Paseo server is not active (state={{ audit_paseo_active.stdout | default('?') }})."
-  when: paseo_server_enabled | default(false)
 
 - name: Query Paseo plugin status
   ansible.builtin.shell:
@@ -584,9 +710,6 @@
   register: audit_paseo_plugins
   changed_when: false
   failed_when: false
-  when:
-    - paseo_server_enabled | default(false)
-    - devbox_msb_enabled | default(false)
 
 - name: Assert the paseo-msb plugin is running and required
   ansible.builtin.assert:
@@ -594,9 +717,6 @@
       - audit_paseo_plugins.rc | default(1) == 0
       - "((audit_paseo_plugins.stdout | default('[]', true) | from_json) if (audit_paseo_plugins.rc | default(1) == 0) else []) | selectattr('id', 'equalto', 'paseo-msb') | selectattr('status', 'equalto', 'running') | selectattr('required', 'equalto', true) | list | length == 1"
     fail_msg: "paseo-msb plugin is not running/required: {{ audit_paseo_plugins.stdout | default(audit_paseo_plugins.stderr | default('')) | truncate(300) }}."
-  when:
-    - paseo_server_enabled | default(false)
-    - devbox_msb_enabled | default(false)
 
 - name: Assert configured optional Paseo plugins are running
   ansible.builtin.assert:
@@ -605,46 +725,23 @@
       - "((audit_paseo_plugins.stdout | default('[]', true) | from_json) if (audit_paseo_plugins.rc | default(1) == 0) else []) | selectattr('id', 'equalto', item) | selectattr('status', 'equalto', 'running') | list | length == 1"
     fail_msg: "Paseo plugin '{{ item }}' is not running: {{ audit_paseo_plugins.stdout | default(audit_paseo_plugins.stderr | default('')) | truncate(300) }}."
   loop: "{{ (['paseo-bots'] if (paseo_bots_plugin_enabled | default(false)) else []) + (paseo_extra_plugins | default([], true) | map(attribute='id') | list) }}"
-  when:
-    - paseo_server_enabled | default(false)
-    - devbox_msb_enabled | default(false)
 
-- name: Assert Paseo UFW exposure matches paseo_server_direct_cidrs exactly
-  vars:
-    _p: "{{ paseo_server_port | default(6767) | string }}"
-    _cidrs: "{{ paseo_server_direct_cidrs | default([], true) | sort | unique }}"
-    _ufw_sources: "{{ audit_ufw.stdout | regex_findall('(?m)^' ~ _p ~ '/tcp(?:\\s+\\(v6\\))?\\s+ALLOW\\s+(\\S+)') | sort | unique }}"
-  ansible.builtin.assert:
-    that:
-      - _ufw_sources == _cidrs
-    fail_msg: "UFW rules for Paseo port {{ _p }}/tcp are {{ _ufw_sources }}, expected exact match {{ _cidrs }}."
-  when: paseo_server_enabled | default(false)
-
-- name: Verify devbox-pi-bridge listens on loopback when Pi and Paseo are enabled
+- name: Verify devbox-pi-bridge listens on loopback when Pi is enabled
   ansible.builtin.command:
     cmd: "ss -H -ltn 'src = 127.0.0.1 and sport = :{{ paseo_pi_bridge_port | default(6768) | int }}'"
   register: audit_pi_bridge_listen
   changed_when: false
-  when:
-    - devbox_msb_enabled | default(false)
-    - paseo_server_enabled | default(false)
-    - "'pi' in (devbox_agents | default(['pi']))"
+  when: "'pi' in (devbox_agents | default(['pi']))"
 
 - name: Assert devbox-pi-bridge is listening on loopback
   ansible.builtin.assert:
     that:
       - audit_pi_bridge_listen.stdout | trim | length > 0
     fail_msg: "devbox-pi-bridge is not listening on 127.0.0.1:{{ paseo_pi_bridge_port | default(6768) }}."
-  when:
-    - devbox_msb_enabled | default(false)
-    - paseo_server_enabled | default(false)
-    - "'pi' in (devbox_agents | default(['pi']))"
+  when: "'pi' in (devbox_agents | default(['pi']))"
 
 - name: Verify devbox-vibe-keyring listens on loopback and enforces Bearer authentication
-  when:
-    - devbox_msb_enabled | default(false)
-    - paseo_server_enabled | default(false)
-    - "'mistral-vibe' in (devbox_agents | default(['pi']))"
+  when: "'mistral-vibe' in (devbox_agents | default(['pi']))"
   block:
     - name: Probe devbox-vibe-keyring listener, auth enforcement, and token file permissions
       ansible.builtin.shell:
@@ -680,14 +777,12 @@
     cmd: "stat -c %a /home/{{ audit_sandbox_user }}"
   register: audit_sandbox_home_mode
   changed_when: false
-  when: devbox_msb_enabled | default(false)
 
 - name: Assert sandbox home cannot be listed by the shared group
   ansible.builtin.assert:
     that:
       - audit_sandbox_home_mode.stdout | trim == '710'
     fail_msg: "/home/{{ audit_sandbox_user }} mode is {{ audit_sandbox_home_mode.stdout | default('?') }}, expected 710."
-  when: devbox_msb_enabled | default(false)
 
 - name: Verify devbox-workspace refuses arbitrary --allow flags from the Paseo account
   ansible.builtin.command:
@@ -700,9 +795,6 @@
   register: audit_allow_denied
   changed_when: false
   failed_when: false
-  when:
-    - paseo_server_enabled | default(false)
-    - devbox_msb_enabled | default(false)
 
 - name: Assert devbox-workspace refuses --allow
   ansible.builtin.assert:
@@ -712,9 +804,6 @@
     fail_msg: >-
       devbox-workspace did not reject --allow host
       (rc={{ audit_allow_denied.rc }}, stderr={{ audit_allow_denied.stderr | default('') | truncate(200) }}).
-  when:
-    - paseo_server_enabled | default(false)
-    - devbox_msb_enabled | default(false)
 
 - name: Check idmapped workspace trees mount and scratch layout
   ansible.builtin.shell:
@@ -730,18 +819,12 @@
   register: audit_work_mount
   changed_when: false
   failed_when: false
-  when:
-    - paseo_server_enabled | default(false)
-    - devbox_msb_enabled | default(false)
 
 - name: Assert workspace trees idmap mount and scratch permissions match policy
   ansible.builtin.assert:
     that:
       - audit_work_mount.rc == 0
     fail_msg: "Workspace trees idmap mount or _scratch layout check failed (rc={{ audit_work_mount.rc }})."
-  when:
-    - paseo_server_enabled | default(false)
-    - devbox_msb_enabled | default(false)
 
 - name: Check host Transparent Huge Pages policy for microVMs
   ansible.builtin.shell:
@@ -755,11 +838,9 @@
   register: audit_host_thp
   changed_when: false
   failed_when: false
-  when: devbox_msb_enabled | default(false)
 
 - name: Assert host Transparent Huge Pages policy is active for microVMs
   ansible.builtin.assert:
     that:
       - audit_host_thp.rc == 0
     fail_msg: "Host THP is not configured for KVM microVMs (expected enabled=[always], defrag=[defer], compaction_proactiveness=60, /etc/tmpfiles.d/devbox-thp.conf)."
-  when: devbox_msb_enabled | default(false)

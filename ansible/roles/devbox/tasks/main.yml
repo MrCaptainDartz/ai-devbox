@@ -28,6 +28,17 @@
     pi_models_base_url: "http://host.microsandbox.internal:{{ inference_gateway_port | default(4000) }}/v1"
   when: "'pi' in (devbox_agents | default(['pi']))"
 
+- name: Generate guest Pi web-search config mounted read-only into every microVM
+  ansible.builtin.template:
+    src: pi-web-search.json.j2
+    dest: /etc/devbox/pi-web-search.json
+    owner: root
+    group: "{{ devbox_msb_dev_name }}"
+    mode: '0640'
+  vars:
+    pi_web_search_ollama_base_url: "http://host.microsandbox.internal:{{ inference_gateway_port | default(4000) }}"
+  when: "'pi' in (devbox_agents | default(['pi']))"
+
 - name: Create Antigravity credential mirror directory for microVMs
   ansible.builtin.file:
     path: "{{ devbox_agy_auth_dir }}"

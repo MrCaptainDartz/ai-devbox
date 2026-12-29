@@ -1,0 +1,31 @@
+{# Config for pi-web-access mounted read-only at /root/.pi/agent/web-search.json in microVMs. #}
+{% set providers = (['ollama', 'exa', 'duckduckgo'] if (ollama_enabled | default(true)) else ['exa', 'duckduckgo']) %}
+{% set cfg = {
+  'retrievalOnly': true,
+  'searchRouting': {
+    'providers': providers,
+    'fallbackOn': ['unsupported', 'transient', 'quota', 'network', 'invalid-response', 'empty']
+  },
+  'webSearch': {
+    'allowedProviders': providers
+  },
+  'fetchRouting': {
+    'providers': ['http'],
+    'allowRemoteHostedProviders': false
+  },
+  'commands': {
+    'curator': {'enabled': false},
+    'google-account': {'enabled': false}
+  },
+  'youtube': {'enabled': false},
+  'video': {'enabled': false},
+  'autoOpenBrowser': false
+} %}
+{% if ollama_enabled | default(true) %}
+{% set _ = cfg.update({
+  'allowHttpBaseUrls': true,
+  'ollamaBaseUrl': pi_web_search_ollama_base_url,
+  'ollamaApiKey': 'devbox-gateway'
+}) %}
+{% endif %}
+{{ cfg | to_nice_json(indent=2) }}

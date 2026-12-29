@@ -137,7 +137,7 @@ RUN set -eu; \
     fi; \
     rm -f /tmp/devbox_vibe_keyring.py
 
-# Pi models.json is mounted read-only from /etc/devbox/pi-models.json at microVM creation.
+# Pi models.json and web-search.json are mounted read-only from /etc/devbox/ at microVM creation.
 COPY devbox-warmup.sh /usr/local/bin/devbox-warmup
 COPY verify-tools.sh /usr/local/bin/verify-tools
 RUN chmod 0755 /usr/local/bin/devbox-warmup /usr/local/bin/verify-tools \

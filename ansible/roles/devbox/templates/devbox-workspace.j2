@@ -44,6 +44,7 @@ AGY_ENABLED={{ '1' if ('antigravity' in (devbox_agents | default(['pi']))) else 
 VIBE_ENABLED={{ '1' if ('mistral-vibe' in (devbox_agents | default(['pi']))) else '0' }}
 VIBE_KEYRING_PORT={{ paseo_vibe_keyring_port | default(6770) | int if ((paseo_server_enabled | default(false)) and ('mistral-vibe' in (devbox_agents | default(['pi'])))) else 0 }}
 PI_MODELS_FILE=/etc/devbox/pi-models.json
+PI_WEB_SEARCH_FILE=/etc/devbox/pi-web-search.json
 AGY_AUTH_DIR={{ devbox_agy_auth_dir | quote }}
 MSB_NETWORK_CONFIG={{ devbox_msb_network_config | quote }}
 SHARED_GROUP={{ devbox_shared_group | quote }}
@@ -601,6 +602,11 @@ CONF
   if [ "$PI_ENABLED" = "1" ]; then
     [ -r "$PI_MODELS_FILE" ] || die "missing Pi models catalog $PI_MODELS_FILE" 3
     msb_mounts+=(--mount-file "$PI_MODELS_FILE:/root/.pi/agent/models.json:ro")
+    if [ -r "$PI_WEB_SEARCH_FILE" ]; then
+      msb_mounts+=(--mount-file "$PI_WEB_SEARCH_FILE:/root/.pi/agent/web-search.json:ro")
+    else
+      say "warning: $PI_WEB_SEARCH_FILE absent; booting without Pi web-search config"
+    fi
   fi
   [ -n "$bot_name_arg" ] && assert_bot_dir_safe "$bot_dir" "$bot_name_arg"
   local root_disk_spec="${ROOT_DISK_GB}G"

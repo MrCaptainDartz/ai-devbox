@@ -54,3 +54,11 @@ litellm_settings:
 general_settings:
   # Loopback-only proxy (127.0.0.1:4000) with no admin DB so limited risk
   dangerously_permit_weak_or_unset_master_key: true
+{% if ollama_enabled | default(true) %}
+  # Expose local Ollama's experimental web_search endpoint without opening port 11434 to microVMs.
+  pass_through_endpoints:
+    - path: "/api/web_search"
+      target: "{{ inference_gateway_upstream_url | regex_replace('/v1/?$', '') | regex_replace('/$', '') }}/api/experimental/web_search"
+      methods: ["POST"]
+      auth: false
+{% endif %}

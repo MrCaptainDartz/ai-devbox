@@ -22,6 +22,9 @@ Environment=PASEO_HOME={{ paseo_server_user_home }}/.paseo
 Environment=PASEO_LISTEN={{ paseo_server_listen_list }}
 Environment=PASEO_WEB_UI_ENABLED=true
 Environment=PASEO_RELAY_ENABLED=false
+{% if devbox_msb_enabled | default(false) and ('pi' in (devbox_agents | default(['pi']))) %}
+Environment=PI_CODING_AGENT_SESSION_DIR={{ paseo_pi_sessions_mount_dir }}
+{% endif %}
 {% if 'mistral-vibe' in (devbox_agents | default(['pi'])) %}
 Environment=VIBE_TOKEN_STORE=file
 {% endif %}

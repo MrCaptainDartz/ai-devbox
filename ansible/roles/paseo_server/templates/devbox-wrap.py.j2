@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # Paseo Launch-wrap bridge into a msb microVM over loopback SSH.
+import glob
 import io
 import json
 import os
@@ -22,6 +23,8 @@ BOTS_RELAY_PORT = {{ paseo_bots_relay_port | default(6769) if (paseo_bots_plugin
 PI_BRIDGE_PORT = {{ paseo_pi_bridge_port | default(6768) | int if ('pi' in (devbox_agents | default(['pi']))) else 0 }}
 VIBE_KEYRING_PORT = {{ paseo_vibe_keyring_port | default(6770) | int if (devbox_msb_enabled | default(false) and paseo_server_enabled | default(false) and ('mistral-vibe' in (devbox_agents | default(['pi'])))) else 0 }}
 VIBE_KEYRING_TOKEN_FILE = {{ paseo_vibe_keyring_token_file | to_json }}
+WORKSPACE_ROOT = {{ devbox_workspace_root | default('/home/' ~ (sandbox_user_name | default('devbox')) ~ '/work') | to_json }}
+PI_SESSIONS_MOUNT = {{ paseo_pi_sessions_mount_dir | to_json }}
 HOST_MCP_PORTS = tuple(p for p in (PASEO_PORT, BOTS_RELAY_PORT) if p > 0)
 GUEST_PI_BIN = "/usr/local/bin/pi"
 GUEST_AGY_BIN = "/usr/local/bin/agy"
@@ -224,7 +227,26 @@ def add_file_to_tar(tar: tarfile.TarFile, path: str, arcname: str, sandbox_mode:
         tar.addfile(info, io.BytesIO(patched))
 
 
-def sync_guest_files(port: str, temp_paths: list[str], sandbox_mode: str, include_vibe_keyring: bool) -> None:
+def rewrite_pi_session_cwd(data: bytes, target_cwd: str) -> bytes:
+    nl = data.find(b"\n")
+    head, rest = (data, b"") if nl == -1 else (data[:nl], data[nl:])
+    try:
+        obj = json.loads(head.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return data
+    if isinstance(obj, dict) and obj.get("type") == "session":
+        obj["cwd"] = target_cwd
+        return json.dumps(obj, separators=(",", ":")).encode("utf-8") + rest
+    return data
+
+
+def sync_guest_files(
+    port: str,
+    temp_paths: list[str],
+    sandbox_mode: str,
+    include_vibe_keyring: bool,
+    extra_files: list[tuple[str, str, str]] | None = None,
+) -> None:
     keyring_payload: bytes | None = None
     if include_vibe_keyring and VIBE_KEYRING_PORT > 0 and os.path.isfile(VIBE_KEYRING_TOKEN_FILE):
         try:
@@ -234,7 +256,8 @@ def sync_guest_files(port: str, temp_paths: list[str], sandbox_mode: str, includ
                 keyring_payload = json.dumps({"port": VIBE_KEYRING_PORT, "token": token}).encode("utf-8")
         except OSError:
             pass
-    if not temp_paths and keyring_payload is None:
+    extra = extra_files or []
+    if not temp_paths and not extra and keyring_payload is None:
         return
 
     tmp_roots = {r for p in ("/tmp", tempfile.gettempdir()) for r in (p, os.path.realpath(p))}
@@ -258,6 +281,15 @@ def sync_guest_files(port: str, temp_paths: list[str], sandbox_mode: str, includ
                 if parent and parent != "/" and parent not in tmp_roots:
                     tar.add(parent, arcname=parent.lstrip("/"), recursive=False)
                 add_file_to_tar(tar, p, arcname, sandbox_mode)
+        for src_path, dst_path, rewrite_cwd in extra:
+            if os.path.isfile(src_path):
+                with open(src_path, "rb") as fh:
+                    data = fh.read()
+                if rewrite_cwd:
+                    data = rewrite_pi_session_cwd(data, rewrite_cwd)
+                info = tar.gettarinfo(src_path, arcname=dst_path.lstrip("/"))
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
         if keyring_payload is not None:
             info = tarfile.TarInfo(name=keyring_tmp)
             info.size = len(keyring_payload)
@@ -275,15 +307,45 @@ def sync_guest_files(port: str, temp_paths: list[str], sandbox_mode: str, includ
             input=buf.getvalue(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=15,
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
-        if temp_paths:
+        if temp_paths or extra:
             die(f"failed to mirror temp files into sandbox: {exc}", 1)
         sys.stderr.write(f"devbox-wrap: warning: failed to sync vibe keyring config: {exc}\n")
         return
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
-        if temp_paths:
+        if temp_paths or extra:
             die(f"failed to mirror temp files into sandbox: {err}", proc.returncode)
         sys.stderr.write(f"devbox-wrap: warning: vibe keyring sync exited {proc.returncode}: {err}\n")
+
+
+def stage_cross_workspace_pi_session(args: list[str], sessions_dir: str, target_cwd: str) -> tuple[list[str], list[tuple[str, str, str]]]:
+    if not sessions_dir or sessions_dir == "-" or not PI_SESSIONS_MOUNT:
+        return args, []
+    mount_root = os.path.realpath(PI_SESSIONS_MOUNT)
+    own_dir = os.path.realpath(sessions_dir)
+    new_args, extra = list(args), []
+
+    def maybe_stage(candidate: str) -> str:
+        if not candidate or not os.path.isfile(candidate):
+            return candidate
+        real = os.path.realpath(candidate)
+        if real.startswith(mount_root + os.sep) and not real.startswith(own_dir + os.sep):
+            dst = os.path.join(sessions_dir, os.path.basename(real))
+            extra.append((real, dst, target_cwd))
+            return dst
+        return candidate
+
+    i = 0
+    while i < len(new_args):
+        if new_args[i] == "--session" and i + 1 < len(new_args):
+            new_args[i + 1] = maybe_stage(new_args[i + 1])
+            i += 2
+        elif new_args[i].startswith("--session="):
+            new_args[i] = "--session=" + maybe_stage(new_args[i][len("--session="):])
+            i += 1
+        else:
+            i += 1
+    return new_args, extra
 
 
 def rewrite_guest_command(mode: str, cmd: str, args: list[str], sessions_dir: str) -> tuple[str, list[str]]:
@@ -496,7 +558,7 @@ def main() -> None:
     if len(sys.argv) < 8:
         die("usage: devbox-wrap <agent|terminal|command> <worker|full|bot>[+noask] <instance> <port> <cwd> <sessions_dir> <cmd> [args...]", 2)
 
-    mode, raw_sandbox_mode, _instance, port, cwd, sessions_dir, cmd = sys.argv[1:8]
+    mode, raw_sandbox_mode, instance, port, cwd, sessions_dir, cmd = sys.argv[1:8]
     args = sys.argv[8:]
     no_ask = raw_sandbox_mode.endswith("+noask")
     sandbox_mode = raw_sandbox_mode[:-6] if no_ask else raw_sandbox_mode
@@ -504,14 +566,20 @@ def main() -> None:
         die(f"invalid arguments: mode={mode} sandbox_mode={raw_sandbox_mode} port={port}", 2)
 
     guest_cmd, guest_args = rewrite_guest_command(mode, cmd, args, sessions_dir)
+    extra_files: list[tuple[str, str, str]] = []
+    if mode == "agent" and guest_cmd == GUEST_PI_BIN:
+        guest_args, extra_files = stage_cross_workspace_pi_session(guest_args, sessions_dir, cwd)
     temp_paths = collect_host_temp_paths(args) if mode == "agent" else []
     need_vibe_keyring = VIBE_KEYRING_PORT > 0 and (guest_cmd in (GUEST_VIBE_BIN, GUEST_VIBE_ACP_BIN) or mode == "terminal")
-    sync_guest_files(port, temp_paths, sandbox_mode, need_vibe_keyring)
+    sync_guest_files(port, temp_paths, sandbox_mode, need_vibe_keyring, extra_files)
 
     # Record activity outside the guest-mounted sessions tree.
     if sessions_dir and sessions_dir != "-":
         activity_dir = os.path.join(os.path.dirname(sessions_dir), "activity")
-        if os.path.isdir(activity_dir):
+        if not os.path.isdir(activity_dir):
+            matches = glob.glob(os.path.join(WORKSPACE_ROOT, "*", "*", instance, ".devbox", "activity"))
+            activity_dir = matches[0] if matches else ""
+        if activity_dir and os.path.isdir(activity_dir):
             try:
                 marker = os.path.join(activity_dir, ".paseo_active")
                 with open(marker, "a"):
@@ -520,6 +588,8 @@ def main() -> None:
             except OSError:
                 pass
     env_assigns = [f"{k}={os.environ[k]}" for k in SAFE_ENV_KEYS if os.environ.get(k)]
+    if mode == "terminal" and sessions_dir and sessions_dir != "-":
+        env_assigns.append(f"PI_CODING_AGENT_SESSION_DIR={sessions_dir}")
     if no_ask:
         env_assigns.append("DEVBOX_NO_ASK_USER=1")
     wrap_tag = secrets.token_hex(12) if mode == "agent" else ""

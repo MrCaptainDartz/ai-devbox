@@ -6,7 +6,9 @@ MSB={{ devbox_msb_binary | quote }}
 IMAGE={{ devbox_workspace_image | quote }}
 ROOT={{ devbox_workspace_root | quote }}
 TREES_ROOT={{ devbox_workspace_trees_root | quote }}
+SESSIONS_ROOT={{ devbox_workspace_sessions_root | quote }}
 WORK_MOUNT={{ paseo_workspace_mount_dir | quote }}
+SESSIONS_MOUNT={{ paseo_pi_sessions_mount_dir | quote }}
 MSB_HOME={{ devbox_msb_home | quote }}
 PROJECTS_ROOT={{ paseo_server_repos_root | default('/home/' ~ dev_name ~ '/projects') | quote }}
 IMPORTS_DIR="$ROOT/_imports"
@@ -67,7 +69,7 @@ safe_git() {
       -c log.showSignature=false "$@"
 }
 
-ROLLBACK=0 MADE_DIR="" MADE_PARENTS="" MADE_TREE_DIR="" MADE_TREE_PARENTS="" MADE_SESSION="" MADE_SANDBOX=""
+ROLLBACK=0 MADE_DIR="" MADE_PARENTS="" MADE_TREE_DIR="" MADE_TREE_PARENTS="" MADE_SESSIONS_DIR="" MADE_SESSION="" MADE_SANDBOX=""
 RESTORE_INST="" RESTORE_DIR="" RESTORE_ARCHIVED_AT=""
 rollback() {
   local rc=$?
@@ -94,6 +96,10 @@ rollback() {
   for parent in $MADE_TREE_PARENTS; do
     [ "$parent" = "$TREES_ROOT/_scratch" ] || [ "$parent" = "$TREES_ROOT/_scratch/ws" ] || rmdir "$parent" 2>/dev/null || true
   done
+  if [ -n "$MADE_SESSIONS_DIR" ] && [[ "$MADE_SESSIONS_DIR" == "$SESSIONS_ROOT/"* ]]; then
+    chmod -R u+rwx -- "$MADE_SESSIONS_DIR" 2>/dev/null || true
+    rm -rf "$MADE_SESSIONS_DIR"
+  fi
   if [ -n "$MADE_DIR" ]; then
     chmod -R u+rwx -- "$MADE_DIR" 2>/dev/null || true
     rm -rf "$MADE_DIR"
@@ -449,7 +455,7 @@ cmd_create() {
   ensure_host_disk
 
   local port; port="$(pick_port)"
-  local sb="$dir/.devbox" sessions="$dir/.devbox/sessions" clone="" guest_root="" tree_dir=""
+  local sb="$dir/.devbox" sessions_host="" sessions="" clone="" guest_root="" tree_dir=""
   if [ -n "$bot_name_arg" ]; then
     clone="$bot_dir"
     guest_root="$PASEO_BOTS_ROOT/$bot_name_arg"
@@ -466,10 +472,22 @@ cmd_create() {
     MADE_TREE_DIR="$tree_dir"; MADE_TREE_PARENTS="$TREES_ROOT/$owner/$name $TREES_ROOT/$owner"
     mkdir -p "$tree_dir"
   fi
-  mkdir -p "$sessions" "$ROOT/$owner/$name"
-  chgrp "$SHARED_GROUP" "$ROOT/$owner" "$ROOT/$owner/$name" "$dir" "$sb" "$sessions"
+  if mountpoint -q "$SESSIONS_MOUNT"; then
+    sessions_host="$SESSIONS_ROOT/$instance"
+    sessions="$SESSIONS_MOUNT/$instance"
+    MADE_SESSIONS_DIR="$sessions_host"
+    mkdir -p "$sessions_host"
+    chmod 0700 "$sessions_host"
+  else
+    sessions_host="$dir/.devbox/sessions"
+    sessions="$sessions_host"
+    mkdir -p "$sessions_host"
+    chgrp "$SHARED_GROUP" "$sessions_host"
+    chmod 3770 "$sessions_host"
+  fi
+  mkdir -p "$sb" "$ROOT/$owner/$name"
+  chgrp "$SHARED_GROUP" "$ROOT/$owner" "$ROOT/$owner/$name" "$dir" "$sb"
   chmod 0750 "$ROOT/$owner" "$ROOT/$owner/$name" "$dir" "$sb"
-  chmod 3770 "$sessions"
   ensure_activity_dir "$dir"
   jq -n --arg repo "$repo" --arg mode "$mode" --arg forge "$forge" --arg url "$url" \
         --arg branch "$branch" --arg instance "$instance" --arg port "$port" \
@@ -613,7 +631,7 @@ CONF
   [ "$(stat -f -c %T "$MSB_HOME" 2>/dev/null || true)" = "xfs" ] && root_disk_spec="flat:${ROOT_DISK_GB}G"
   local -a msb_cmd=(
     "$MSB" create "$IMAGE" --name "$instance" --pull never
-    --mount-dir "$clone:$guest_root" --mount-dir "$sessions:$sessions"
+    --mount-dir "$clone:$guest_root" --mount-dir "$sessions_host:$sessions"
     "${docker_args[@]}" "${msb_mounts[@]}"
     --conf "$MSB_NETWORK_CONFIG"
     --root-disk "$root_disk_spec"
@@ -627,7 +645,7 @@ CONF
   systemctl --user start "devbox-workspace@$instance" >&2 || { journalctl --user -u "devbox-workspace@$instance" -n 20 >&2 || true; die "SSH endpoint failed to start" 3; }
   local post_cmd='rmdir /workspace 2>/dev/null || true; ln -sfn "$1" /workspace'
   if [ "$mode" = "worker" ] || [ "$mode" = "full" ]; then
-    post_cmd="$post_cmd; nohup /usr/local/bin/devbox-warmup >/var/log/devbox-warmup.log 2>&1 </dev/null &"
+    post_cmd="$post_cmd; nohup sh -c 'sleep 15 && exec /usr/local/bin/devbox-warmup' >/var/log/devbox-warmup.log 2>&1 </dev/null &"
   fi
   "$MSB" exec "$instance" -- sh -c "$post_cmd" _ "$guest_root" </dev/null >&2 || say "warning: post-boot setup failed in $instance"
   sync_agy_auth "$instance" "$guest_root"
@@ -836,6 +854,10 @@ _destroy_unlocked() {
       [ "$tp2" = "$TREES_ROOT/_scratch" ] || rmdir "$tp2" 2>/dev/null || true
     fi
   fi
+  if [ -e "$SESSIONS_ROOT/$instance" ]; then
+    chmod -R u+rwx -- "$SESSIONS_ROOT/$instance" 2>/dev/null || true
+    rm -rf "$SESSIONS_ROOT/$instance" || { say "error: failed to remove $SESSIONS_ROOT/$instance"; return 3; }
+  fi
   chmod -R u+rwx -- "$dir" 2>/dev/null || true
   rm -rf "$dir" || { say "error: failed to remove $dir"; return 3; }
   [ ! -e "$dir" ] || { say "error: $dir still exists after rm"; return 3; }
@@ -942,7 +964,7 @@ cmd_resume() {
   fi
   systemctl --user "$ssh_action" "devbox-workspace@$instance" >&2 8>&- || die "SSH endpoint failed to start for $instance" 3
   if [ "$rmode" = "worker" ] || [ "$rmode" = "full" ]; then
-    run_msb_with_forge "$forge" "$MSB" exec "$instance" -- sh -c 'nohup /usr/local/bin/devbox-warmup >/var/log/devbox-warmup.log 2>&1 </dev/null &' </dev/null >&2 8>&- || true
+    run_msb_with_forge "$forge" "$MSB" exec "$instance" -- sh -c 'nohup sh -c "sleep 15 && exec /usr/local/bin/devbox-warmup" >/var/log/devbox-warmup.log 2>&1 </dev/null &' </dev/null >&2 8>&- || true
   fi
   sync_agy_auth "$instance" "$rroot"
   wait_ssh_ready "$instance" "$rport" 8>&- || die "SSH endpoint did not become ready for $instance" 3

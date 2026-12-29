@@ -334,18 +334,21 @@
     - paseo_server_enabled | default(false)
     - (devbox_msb_enabled | default(false)) or (paseo_bots_plugin_enabled | default(false))
 
-- name: Create idmap mountpoint for workspace working trees under Paseo
+- name: Create idmap mountpoints for workspace trees and Pi sessions under Paseo
   ansible.builtin.file:
-    path: "{{ paseo_workspace_mount_dir }}"
+    path: "{{ item }}"
     state: directory
     owner: "{{ paseo_server_user }}"
     group: "{{ paseo_server_user }}"
     mode: '0700'
+  loop:
+    - "{{ paseo_workspace_mount_dir }}"
+    - "{{ paseo_pi_sessions_mount_dir }}"
   when:
     - paseo_server_enabled | default(false)
     - devbox_msb_enabled | default(false)
 
-- name: Deploy systemd idmap mount unit for workspace working trees
+- name: Deploy systemd idmap mount units for workspace trees and Pi sessions
   vars:
     _sandbox: "{{ sandbox_user_name | default('devbox') }}"
     _p_uid: "{{ ansible_facts.getent_passwd[paseo_server_user][1] }}"
@@ -367,6 +370,14 @@
       src_gid: "{{ _d_gid }}"
       dst_uid: "{{ _p_uid }}"
       dst_gid: "{{ _p_gid }}"
+    - src: "{{ devbox_workspace_sessions_root }}"
+      path: "{{ paseo_pi_sessions_mount_dir }}"
+      opts: "bind,ro,nosuid,nodev,noexec"
+      desc: "Read-only idmapped bind mount for devbox Pi sessions"
+      src_uid: "{{ _d_uid }}"
+      src_gid: "{{ _d_gid }}"
+      dst_uid: "{{ _p_uid }}"
+      dst_gid: "{{ _p_gid }}"
   loop_control:
     label: "{{ item.path }}"
   register: paseo_work_mount_units
@@ -374,7 +385,7 @@
     - paseo_server_enabled | default(false)
     - devbox_msb_enabled | default(false)
 
-- name: Start and enable systemd idmap mount unit for workspace working trees
+- name: Start and enable systemd idmap mount units for workspace trees and Pi sessions
   ansible.builtin.systemd_service:
     name: "{{ item.item.path | regex_replace('^/', '') | regex_replace('/', '-') }}.mount"
     state: "{{ 'restarted' if (item.changed | default(false)) else 'started' }}"
@@ -387,30 +398,32 @@
     - paseo_server_enabled | default(false)
     - devbox_msb_enabled | default(false)
 
-- name: Remove workspace working trees idmap mount when sandboxes are disabled
+- name: Remove workspace and Pi sessions idmap mounts when sandboxes are disabled
   ansible.builtin.shell:
     executable: /bin/bash
     cmd: |
       set -euo pipefail
-      path={{ paseo_workspace_mount_dir | quote }}
       link={{ (paseo_server_user_home ~ '/.paseo/workspaces') | quote }}
-      unit={{ (paseo_workspace_mount_dir | regex_replace('^/', '') | regex_replace('/', '-') ~ '.mount') | quote }}
+      work_path={{ paseo_workspace_mount_dir | quote }}
       changed=0
-      if [ -L "$link" ] && [ "$(readlink "$link")" = "$path/_scratch" ]; then
+      if [ -L "$link" ] && [ "$(readlink "$link")" = "$work_path/_scratch" ]; then
         rm -f "$link"
         changed=1
       fi
-      if [ -f "/etc/systemd/system/$unit" ] || mountpoint -q "$path"; then
-        systemctl disable --now "$unit" 2>/dev/null || umount "$path" 2>/dev/null || true
-        if mountpoint -q "$path"; then
-          echo "Failed to unmount $path (stop Paseo first)." >&2
-          exit 1
+      for path in {{ paseo_workspace_mount_dir | quote }} {{ paseo_pi_sessions_mount_dir | quote }}; do
+        unit="${path#/}"
+        unit="${unit//\//-}.mount"
+        if [ -f "/etc/systemd/system/$unit" ] || mountpoint -q "$path"; then
+          systemctl disable --now "$unit" 2>/dev/null || umount "$path" 2>/dev/null || true
+          if mountpoint -q "$path"; then
+            echo "Failed to unmount $path (stop Paseo first)." >&2
+            exit 1
+          fi
+          rm -f "/etc/systemd/system/$unit"
+          changed=1
         fi
-        rm -f "/etc/systemd/system/$unit"
-        systemctl daemon-reload
-        changed=1
-      fi
-      [ "$changed" = 1 ] && echo CHANGED || true
+      done
+      [ "$changed" = 1 ] && systemctl daemon-reload && echo CHANGED || true
   register: paseo_work_mount_removed
   changed_when: "'CHANGED' in paseo_work_mount_removed.stdout"
   when: not (devbox_msb_enabled | default(false))

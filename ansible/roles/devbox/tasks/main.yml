@@ -199,12 +199,12 @@
     group: root
     mode: '0644'
 
-# Back msb microVM RAM with 2 MiB host hugepages (msb does not call MADV_HUGEPAGE); compact instead of 4 KiB nested-NPT fallbacks.
+# Back msb microVM RAM with 2 MiB host hugepages (msb does not call MADV_HUGEPAGE); defer compacts asynchronously without stalling page faults.
 - name: Configure host Transparent Huge Pages for KVM microVMs
   ansible.builtin.copy:
     content: |
       w /sys/kernel/mm/transparent_hugepage/enabled - - - - always
-      w /sys/kernel/mm/transparent_hugepage/defrag - - - - always
+      w /sys/kernel/mm/transparent_hugepage/defrag - - - - defer
       w /proc/sys/vm/compaction_proactiveness - - - - 60
     dest: /etc/tmpfiles.d/devbox-thp.conf
     owner: root
@@ -219,7 +219,7 @@
       set -euo pipefail
       [ -r /sys/kernel/mm/transparent_hugepage/enabled ] || exit 0
       if grep -q '\[always\]' /sys/kernel/mm/transparent_hugepage/enabled \
-         && grep -q '\[always\]' /sys/kernel/mm/transparent_hugepage/defrag \
+         && grep -q '\[defer\]' /sys/kernel/mm/transparent_hugepage/defrag \
          && grep -qx '60' /proc/sys/vm/compaction_proactiveness; then
         exit 0
       fi
@@ -358,6 +358,7 @@
     mode: "{{ item.mode }}"
   loop:
     - { path: "{{ devbox_workspace_trees_root }}", mode: '0700' }
+    - { path: "{{ devbox_workspace_sessions_root }}", mode: '0700' }
     - { path: "{{ devbox_workspace_trees_root }}/_scratch/ws", mode: '0700' }
     # 0500 blocks direct mkdir in ~/.paseo/workspaces/ while _scratch/ws stays 0700 for devbox-workspace.
     - { path: "{{ devbox_workspace_trees_root }}/_scratch", mode: '0500' }

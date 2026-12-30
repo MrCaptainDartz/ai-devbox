@@ -20,7 +20,7 @@ audit_public_expected_ports: >-
 audit_expected_ports: >-
   {{ (['53']
       + (['11434'] if ollama_enabled | default(true) else [])
-      + ([audit_upstream_port] if audit_upstream_host in ['127.0.0.1', 'localhost', '::1'] else [])
+      + ([audit_upstream_port] if ((inference_gateway_enabled | default(true)) and (audit_upstream_host in ['127.0.0.1', 'localhost', '::1'])) else [])
       + ([inference_gateway_port | default(4000)] if inference_gateway_enabled | default(true) else [])
       + ([git_broker_ssh_port | default(2222)] if git_broker_enabled | default(false) else [])
       + [paseo_server_port | default(6767)]
@@ -48,7 +48,7 @@ audit_secret_dirs: >-
 
 audit_doors: >-
   {{ (([inference_gateway_port | default(4000)] if inference_gateway_enabled | default(true) else
-      [inference_gateway_upstream_url | default('http://127.0.0.1:11434') | urlsplit('port') | default(11434, true)])
+      (['11434'] if ollama_enabled | default(true) else []))
      + [paseo_server_port | default(6767)]
      + ([paseo_bots_relay_port | default(6769)] if (paseo_bots_plugin_enabled | default(false)) else [])
      + (dev_egress_loopback_extra_ports | default([]))) | map('string') | list }}

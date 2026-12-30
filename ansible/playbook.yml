@@ -238,6 +238,7 @@
     - role: sandbox_user
       tags: [base, users, devbox]
     - role: uv
+      when: (inference_gateway_enabled | default(true)) or ('mistral-vibe' in (devbox_agents | default(['pi'])))
       tags: [inference]
     - role: ollama
       when: ollama_enabled | default(true)

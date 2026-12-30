@@ -574,7 +574,7 @@
   ansible.builtin.shell:
     cmd: >-
       set -o pipefail &&
-      { pgrep -u ollama -f "llama-server" || true;
+      { {% if ollama_enabled | default(true) %}pgrep -u ollama -f "llama-server" || true; {% endif %}
         pgrep -u {{ paseo_server_user | default('paseo') }} -x "Paseo Daemon" || true;
       } | sort -u | paste -sd"|" -
     executable: /bin/bash

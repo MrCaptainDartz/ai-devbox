@@ -437,12 +437,23 @@ async function pickFreePreviewPort(): Promise<number> {
   throw new Error(`No free preview port in ${PREVIEW_PORT_BASE}-${PREVIEW_PORT_BASE + PREVIEW_PORT_SPAN - 1}.`);
 }
 
+function extractWorkspaceDir(raw: unknown, workspaceId: string): string | null {
+  const match = unwrapList<WorkspaceEntry>(raw, "workspaces")
+    .find((w) => (w.id ?? w.workspaceId) === workspaceId);
+  const dir = match?.workspaceDirectory ?? match?.directory ?? match?.cwd ?? match?.path;
+  return dir ? resolve(dir) : null;
+}
+
 async function findWorkspaceDir(paseo: { workspaces: { list: () => Promise<unknown> } }, workspaceId: string): Promise<string | null> {
   try {
-    const match = unwrapList<WorkspaceEntry>(await paseo.workspaces.list(), "workspaces")
-      .find((w) => (w.id ?? w.workspaceId) === workspaceId);
-    const dir = match?.workspaceDirectory ?? match?.directory ?? match?.cwd ?? match?.path;
-    return dir ? resolve(dir) : null;
+    const dir = extractWorkspaceDir(await paseo.workspaces.list(), workspaceId);
+    if (dir) return dir;
+  } catch { /* fall through to CLI */ }
+  // Server plugin SDK clients do not advertise CLIENT_CAPS.projectlessWorkspaces, so
+  // paseo.workspaces.list() omits "No project" (scratch) workspaces; the CLI includes them.
+  try {
+    const { stdout } = await execFileAsync(PASEO_BIN, ["workspace", "ls", "--background", "--json"], { timeout: 10_000 });
+    return extractWorkspaceDir(JSON.parse(stdout || "[]"), workspaceId);
   } catch {
     return null;
   }

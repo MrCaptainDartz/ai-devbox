@@ -49,6 +49,8 @@ PI_ENABLED={{ '1' if ('pi' in (devbox_agents | default(['pi']))) else '0' }}
 AGY_ENABLED={{ '1' if ('antigravity' in (devbox_agents | default(['pi']))) else '0' }}
 VIBE_ENABLED={{ '1' if ('mistral-vibe' in (devbox_agents | default(['pi']))) else '0' }}
 VIBE_KEYRING_PORT={{ paseo_vibe_keyring_port | default(6770) | int if ('mistral-vibe' in (devbox_agents | default(['pi']))) else 0 }}
+INFERENCE_AGY_HOSTS=({% for h in (devbox_workspace_inference_agy_hosts | default([], true)) %}{{ (h | lower) | quote }} {% endfor %})
+INFERENCE_VIBE_HOSTS=({% for h in (devbox_workspace_inference_vibe_hosts | default([], true)) %}{{ (h | lower) | quote }} {% endfor %})
 PI_MODELS_FILE=/etc/devbox/pi-models.json
 PI_WEB_SEARCH_FILE=/etc/devbox/pi-web-search.json
 AGY_AUTH_DIR={{ devbox_agy_auth_dir | quote }}
@@ -120,8 +122,8 @@ trap rollback EXIT
 
 usage() {
   cat >&2 <<'USAGE'
-usage: devbox-workspace create [--mode <worker|full|bot>] [--memory-gb <GB>] [--lan-allow <rule>]... (--scratch | [--bot-name <slug>] --forge <name|public|none> (--repo <owner/name> | --url <https-url>) [--branch <name>] [--sha <commit>]) --instance <slug>
-       devbox-workspace rebuild <instance> [--memory-gb <GB>] [--lan-allow <rule>]... [--clear-lan]
+usage: devbox-workspace create [--mode <worker|full|bot>] [--memory-gb <GB>] [--internet <allow|inference|deny>] [--forge-access <allow|deny>] [--lan-allow <rule>]... (--scratch | [--bot-name <slug>] --forge <name|public|none> (--repo <owner/name> | --url <https-url>) [--branch <name>] [--sha <commit>]) --instance <slug>
+       devbox-workspace rebuild <instance> [--memory-gb <GB>] [--internet <allow|inference|deny>] [--forge-access <allow|deny>] [--lan-allow <rule>]... [--clear-lan]
        devbox-workspace archive|destroy|resume <instance>
        devbox-workspace import --forge <name> --repo <owner/name> | cleanup-import <slug>
        devbox-workspace ls [--json] | prune [--apply] | doctor | exec <instance> -- <cmd...>
@@ -207,11 +209,12 @@ print(json.dumps(out))
 PY
 }
 
-# Return 0 if any given hostname resolves to a private/RFC1918/internal IP (needs msb --no-dns-rebind-protection).
-hosts_resolve_private() {
+# Print private/internal IPv4/IPv6 addresses resolved for the given hostnames (one per line, deduplicated).
+resolve_private_ips() {
   python3 - "$@" <<'PY'
 import ipaddress, socket, sys
 cgnat = ipaddress.ip_network("100.64.0.0/10")
+seen = set()
 for h in sys.argv[1:]:
     if not h:
         continue
@@ -224,8 +227,10 @@ for h in sys.argv[1:]:
         if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
             ip = ip.ipv4_mapped
         if ip.is_private or ip.is_loopback or ip.is_link_local or (isinstance(ip, ipaddress.IPv4Address) and ip in cgnat):
-            sys.exit(0)
-sys.exit(1)
+            s = f"[{ip}]" if ip.version == 6 else str(ip)
+            if s not in seen:
+                seen.add(s)
+                print(s)
 PY
 }
 
@@ -261,6 +266,9 @@ find_instance() {
   done
 }
 meta_get() { jq -r "$1" "$2/meta.json"; }
+effective_forge() {
+  jq -r 'if .forgeAccess == false then "none" else (.forge // "none") end' "$1/meta.json" 2>/dev/null || echo none
+}
 # Keep idle activity markers outside the guest-mounted sessions tree.
 ensure_activity_dir() { install -d -g "$SHARED_GROUP" -m 3770 "$1/.devbox/activity"; }
 
@@ -302,61 +310,109 @@ CONF
 provision_msb_vm() {
   local instance="$1" mode="$2" forge="$3" dir="$4" clone="$5" guest_root="$6"
   local sessions_host="$7" sessions="$8" mem_mb="$9" bot_name_arg="${10}" key_file="${11}"
-  shift 11
+  local internet="${12}" forge_access="${13}"
+  shift 13
   local -a lan_allow=("$@")
   local sb="$dir/.devbox"
-  local -a msb_mounts=() secret_args=() docker_args=() dns_args=(--dns-nameserver 127.0.0.53)
-  local cpus="$CPUS" no_rebind=0
-  local rules="deny@public:tcp:25,allow@public{% if inference_gateway_enabled | default(true) %},allow@host:tcp:{{ inference_gateway_port | default(4000) }}{% endif %},allow@dns"
-  [ "$VIBE_KEYRING_PORT" -gt 0 ] && rules="$rules,allow@host:tcp:$VIBE_KEYRING_PORT"
+  local -a msb_mounts=() secret_args=() tls_args=() docker_args=() dns_args=(--dns-nameserver 127.0.0.53)
+  local -a deny_rules=() allow_rules=()
+  local cpus="$CPUS" no_rebind=0 need_tls_intercept=0 h
+  local forge_for_msb="$forge"
+
+  if [ "$internet" = "allow" ]; then
+    allow_rules+=("deny@public:tcp:25" "allow@public" "allow@dns")
+  elif [ "$internet" = "inference" ]; then
+    # Domain allowlists without `allow@dns` make msb filter DNS to allowed hosts; `--tls-intercept` satisfies `--net-strict`.
+    if [ "$AGY_ENABLED" = "1" ]; then
+      for h in ${INFERENCE_AGY_HOSTS[@]+"${INFERENCE_AGY_HOSTS[@]}"}; do
+        [ -n "$h" ] && allow_rules+=("allow@${h}:tcp:443") && need_tls_intercept=1
+      done
+    fi
+    if [ "$VIBE_ENABLED" = "1" ]; then
+      for h in ${INFERENCE_VIBE_HOSTS[@]+"${INFERENCE_VIBE_HOSTS[@]}"}; do
+        [ -n "$h" ] && allow_rules+=("allow@${h}:tcp:443") && need_tls_intercept=1
+      done
+    fi
+  fi
+  {% if inference_gateway_enabled | default(true) %}
+  allow_rules+=("allow@host:tcp:{{ inference_gateway_port | default(4000) }}")
+  {% endif %}
+  if [ "$VIBE_KEYRING_PORT" -gt 0 ]; then
+    if [ "$internet" = "deny" ]; then
+      deny_rules+=("deny@host:tcp:$VIBE_KEYRING_PORT" "deny@private:tcp:$VIBE_KEYRING_PORT")
+    else
+      allow_rules+=("allow@host:tcp:$VIBE_KEYRING_PORT")
+    fi
+  fi
 
   if [ "$mode" = "bot" ]; then
     [ -d "$PROJECTS_ROOT" ] && msb_mounts+=(--mount-dir "$PROJECTS_ROOT:/projects:ro,uid=0,gid=0")
-    rules="$rules,allow@host:tcp:$PASEO_PORT"
-    [ "$PI_BRIDGE_PORT" -gt 0 ] && rules="$rules,allow@host:tcp:$PI_BRIDGE_PORT"
+    deny_rules+=("deny@host:tcp:$RELAY_PORT" "deny@private:tcp:$RELAY_PORT")
+    allow_rules+=("allow@host:tcp:$PASEO_PORT")
+    [ "$PI_BRIDGE_PORT" -gt 0 ] && allow_rules+=("allow@host:tcp:$PI_BRIDGE_PORT")
     if [ -n "$bot_name_arg" ]; then
       assert_bot_dir_safe "$clone" "$bot_name_arg"
       mountpoint -q "$PASEO_BOTS_SKILLS_MOUNT_DIR" \
         || die "idmapped bots skills mount '$PASEO_BOTS_SKILLS_MOUNT_DIR' is not mounted" 3
       msb_mounts+=(--mount-dir "$PASEO_BOTS_SKILLS_MOUNT_DIR:$PASEO_BOTS_SKILLS_ROOT:ro,uid=0,gid=0")
-      rules="$rules,allow@host:tcp:$BOTS_RELAY_PORT"
+      allow_rules+=("allow@host:tcp:$BOTS_RELAY_PORT")
     fi
     cpus="$BOT_CPUS"
     mem_mb="$BOT_MEMORY_MB"
   else
     docker_args=(--mount-owned "/var/lib/docker:kind=disk,size=${DOCKER_GB}G")
     if [ "$forge" != "none" ] && [ "$forge" != "public" ]; then
-      local key_name; key_name="$(basename "$key_file")"
-      write_relay_ssh_files "$sb" "$key_name"
-      msb_mounts+=(--mount-file "$key_file:/root/.ssh/$key_name" --mount-file "$sb/known_hosts:/root/.ssh/known_hosts" --mount-file "$sb/ssh_config:/root/.ssh/config")
-
-      local fhost fapi_hosts secret_hosts api_host
+      local fhost fapi_hosts secret_hosts api_host pip
       fhost="$(forge_detail "$forge" 2 || true)"
       fapi_hosts="$(forge_detail "$forge" 5 || true)"
       fapi_hosts="${fapi_hosts//[[:space:]]/}"
       [ -n "$fhost" ] || die "forge '$forge' has no host in /etc/devbox/forges.detail" 3
-      rules="$rules,allow@host:tcp:$RELAY_PORT,allow@$fhost:tcp:443"
-      secret_hosts="$fhost${fapi_hosts:+,$fapi_hosts}"
       local -a forge_dns_hosts=("$fhost")
       if [ -n "$fapi_hosts" ]; then
         local -a api_hosts=()
         IFS=',' read -r -a api_hosts <<< "$fapi_hosts"
         for api_host in "${api_hosts[@]}"; do
-          [ -n "$api_host" ] && rules="$rules,allow@$api_host:tcp:443" && forge_dns_hosts+=("$api_host")
+          [ -n "$api_host" ] && forge_dns_hosts+=("$api_host")
         done
       fi
-      # Enable private DNS answers only when a declared forge host actually resolves to an internal address.
-      hosts_resolve_private "${forge_dns_hosts[@]}" 8>&- && no_rebind=1 || true
-      # --tls-intercept blocks QUIC/HTTP3 on intercepted ports by default so HTTPS falls back to TCP for token substitution.
-      if [ -r "$TOKEN_DIR/$forge.token" ]; then
-        secret_args+=(--tls-intercept --secret "FORGE_TOKEN:passthrough=$HOST_ALIAS@$secret_hosts" --secret-violation-action block-and-log)
+      local -a forge_private_ips=()
+      mapfile -t forge_private_ips < <(resolve_private_ips "${forge_dns_hosts[@]}" 8>&-)
+
+      if [ "$forge_access" = "deny" ]; then
+        forge_for_msb="none"
+        # Explicit deny rules precede allow@public and LAN rules (first-match-wins in msb).
+        deny_rules+=("deny@host:tcp:$RELAY_PORT" "deny@private:tcp:$RELAY_PORT")
+        for h in "${forge_dns_hosts[@]}"; do
+          deny_rules+=("deny@$h")
+        done
+        for pip in ${forge_private_ips[@]+"${forge_private_ips[@]}"}; do
+          [ -n "$pip" ] && deny_rules+=("deny@$pip")
+        done
       else
-        say "warning: $TOKEN_DIR/$forge.token absent — booting without forge API token"
+        local key_name; key_name="$(basename "$key_file")"
+        write_relay_ssh_files "$sb" "$key_name"
+        msb_mounts+=(--mount-file "$key_file:/root/.ssh/$key_name" --mount-file "$sb/known_hosts:/root/.ssh/known_hosts" --mount-file "$sb/ssh_config:/root/.ssh/config")
+
+        allow_rules+=("allow@host:tcp:$RELAY_PORT")
+        for h in "${forge_dns_hosts[@]}"; do
+          allow_rules+=("allow@$h:tcp:443")
+        done
+        need_tls_intercept=1
+        [ -n "${forge_private_ips[0]:-}" ] && no_rebind=1
+        secret_hosts="$fhost${fapi_hosts:+,$fapi_hosts}"
+        # --tls-intercept blocks QUIC/HTTP3 on intercepted ports by default so HTTPS falls back to TCP for token substitution.
+        if [ -r "$TOKEN_DIR/$forge.token" ]; then
+          secret_args+=(--secret "FORGE_TOKEN:passthrough=$HOST_ALIAS@$secret_hosts" --secret-violation-action block-and-log)
+        else
+          say "warning: $TOKEN_DIR/$forge.token absent — booting without forge API token"
+        fi
       fi
+    else
+      deny_rules+=("deny@host:tcp:$RELAY_PORT" "deny@private:tcp:$RELAY_PORT")
     fi
     if [ "$mode" = "full" ]; then
-      rules="$rules,allow@host:tcp:$PASEO_PORT"
-      [ "$PI_BRIDGE_PORT" -gt 0 ] && rules="$rules,allow@host:tcp:$PI_BRIDGE_PORT"
+      allow_rules+=("allow@host:tcp:$PASEO_PORT")
+      [ "$PI_BRIDGE_PORT" -gt 0 ] && allow_rules+=("allow@host:tcp:$PI_BRIDGE_PORT")
     fi
   fi
 
@@ -365,37 +421,48 @@ provision_msb_vm() {
     if [ "$FORWARD_PORT_SPAN" -gt 0 ]; then
       local forward_range="$FORWARD_PORT_BASE-$((FORWARD_PORT_BASE + FORWARD_PORT_SPAN - 1))"
       [ "$FORWARD_PORT_SPAN" -eq 1 ] && forward_range="$FORWARD_PORT_BASE"
-      rules="deny@host:tcp:$forward_range,deny@private:tcp:$forward_range,$rules"
+      deny_rules+=("deny@host:tcp:$forward_range" "deny@private:tcp:$forward_range")
     fi
     if [ "$mode" = "worker" ]; then
       # Block Worker (LAN) from reaching Paseo, bots relay, or Pi tool bridge on gateway or host LAN IPs.
-      rules="deny@host:tcp:$PASEO_PORT,deny@private:tcp:$PASEO_PORT,deny@host:tcp:$BOTS_RELAY_PORT,deny@private:tcp:$BOTS_RELAY_PORT,$rules"
-      [ "$PI_BRIDGE_PORT" -gt 0 ] && rules="deny@host:tcp:$PI_BRIDGE_PORT,deny@private:tcp:$PI_BRIDGE_PORT,$rules"
+      deny_rules+=("deny@host:tcp:$PASEO_PORT" "deny@private:tcp:$PASEO_PORT" "deny@host:tcp:$BOTS_RELAY_PORT" "deny@private:tcp:$BOTS_RELAY_PORT")
+      [ "$PI_BRIDGE_PORT" -gt 0 ] && deny_rules+=("deny@host:tcp:$PI_BRIDGE_PORT" "deny@private:tcp:$PI_BRIDGE_PORT")
     elif [ -z "$bot_name_arg" ]; then
       # Only paseo-bots (--bot-name) may reach the bots relay; block it for Full Access and native Bots.
-      rules="deny@host:tcp:$BOTS_RELAY_PORT,deny@private:tcp:$BOTS_RELAY_PORT,$rules"
+      deny_rules+=("deny@host:tcp:$BOTS_RELAY_PORT" "deny@private:tcp:$BOTS_RELAY_PORT")
     fi
     for r in "${lan_allow[@]}"; do
       if [[ "$r" == "private" || "$r" == private:* ]]; then
         # Expand "private" strictly to RFC1918 CIDRs (never 169.254/16 or 100.64/10).
         suffix="${r#private}"
-        rules="$rules,allow@10.0.0.0/8${suffix},allow@172.16.0.0/12${suffix},allow@192.168.0.0/16${suffix}"
+        allow_rules+=("allow@10.0.0.0/8${suffix}" "allow@172.16.0.0/12${suffix}" "allow@192.168.0.0/16${suffix}")
       else
-        rules="$rules,allow@$r"
+        allow_rules+=("allow@$r")
       fi
     done
     # Private DNS answers are accepted globally; the IP/CIDR/port rules above still enforce access.
     no_rebind=1
   fi
+
+  local -a all_rules=()
+  for r in ${deny_rules[@]+"${deny_rules[@]}"} ${allow_rules[@]+"${allow_rules[@]}"}; do
+    [ -n "$r" ] && all_rules+=("$r")
+  done
+  # msb adds an implicit `allow@public` when `--net-rule` is empty; force an explicit deny rule.
+  [ -n "${all_rules[0]:-}" ] || all_rules=("deny@public")
+  local rules; rules="$(IFS=','; printf '%s' "${all_rules[*]}")"
   [ "$no_rebind" = 1 ] && dns_args+=(--no-dns-rebind-protection)
+  [ "$need_tls_intercept" = 1 ] && tls_args+=(--tls-intercept)
 
   if [ "$PI_ENABLED" = "1" ]; then
     [ -r "$PI_MODELS_FILE" ] || die "missing Pi models catalog $PI_MODELS_FILE" 3
     msb_mounts+=(--mount-file "$PI_MODELS_FILE:/root/.pi/agent/models.json:ro")
-    if [ -r "$PI_WEB_SEARCH_FILE" ]; then
-      msb_mounts+=(--mount-file "$PI_WEB_SEARCH_FILE:/root/.pi/agent/web-search.json:ro")
-    else
-      say "warning: $PI_WEB_SEARCH_FILE absent; booting without Pi web-search config"
+    if [ "$internet" != "deny" ]; then
+      if [ -r "$PI_WEB_SEARCH_FILE" ]; then
+        msb_mounts+=(--mount-file "$PI_WEB_SEARCH_FILE:/root/.pi/agent/web-search.json:ro")
+      else
+        say "warning: $PI_WEB_SEARCH_FILE absent; booting without Pi web-search config"
+      fi
     fi
   fi
 
@@ -407,10 +474,10 @@ provision_msb_vm() {
     "${docker_args[@]}" "${msb_mounts[@]}"
     --conf "$MSB_NETWORK_CONFIG"
     --root-disk "$root_disk_spec"
-    --net-default-egress deny --net-rule "$rules" "${dns_args[@]}" "${secret_args[@]}"
+    --net-default-egress deny --net-rule "$rules" "${dns_args[@]}" "${tls_args[@]}" "${secret_args[@]}"
     --cpus "$cpus" --memory "${mem_mb}M" --thp madvise --nested-virt false
   )
-  run_msb_vm "$forge" "$instance" "${msb_cmd[@]}" >&2 8>&- || die "msb create failed" 3
+  run_msb_vm "$forge_for_msb" "$instance" "${msb_cmd[@]}" >&2 8>&- || die "msb create failed" 3
 }
 
 # Stream agy/vibe guest sessions into an opaque host tar (never unpacked on host, capped at 256 MiB).
@@ -586,6 +653,8 @@ json_connection() {
      connection: {type: "ssh", host: $host, port: (.port | tonumber),
                   username: "root", identityFile: .keyFile, identitiesOnly: true}}
     + (if ((.lanAllow // []) | length) > 0 then {lanAllow: .lanAllow} else {} end)
+    + (if (.internet // "allow") != "allow" then {internet: .internet} else {} end)
+    + (if .forgeAccess == false then {forgeAccess: false} else {} end)
     + (if .memoryMb != null then {memoryMb: .memoryMb} else {} end)
     + ({imageKey, imageDigest, imageBuilt, specHash, rebuiltAt} | with_entries(select((.value // "") != "")))
   ' "$1/meta.json"
@@ -612,11 +681,14 @@ checkout_branch() {
 
 cmd_create() {
   local mode="worker" forge="" repo="" url="" branch="" sha="" instance="" bot_name_arg="" bot_dir="" mem_gb_arg="" scratch=0
+  local internet="allow" forge_access="allow"
   local -a lan_allow=()
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --mode) mode="${2:-}"; shift 2 ;;
       --memory-gb) mem_gb_arg="${2:-}"; shift 2 ;;
+      --internet) internet="${2:-}"; shift 2 ;;
+      --forge-access) forge_access="${2:-}"; shift 2 ;;
       --lan-allow) lan_allow+=("${2:-}"); shift 2 ;;
       --bot-name) bot_name_arg="${2:-}"; shift 2 ;;
       --scratch) scratch=1; shift ;;
@@ -630,6 +702,8 @@ cmd_create() {
     esac
   done
   [[ "$mode" =~ ^(worker|full|bot)$ ]] || die "mode must be 'worker', 'full', or 'bot' (got '$mode')" 2
+  [[ "$internet" =~ ^(allow|inference|deny)$ ]] || die "--internet must be 'allow', 'inference', or 'deny' (got '$internet')" 2
+  [[ "$forge_access" =~ ^(allow|deny)$ ]] || die "--forge-access must be 'allow' or 'deny' (got '$forge_access')" 2
   [ -n "$instance" ] || usage
   [ -z "$bot_name_arg" ] || [ "$scratch" = 0 ] || die "--bot-name and --scratch are mutually exclusive" 2
   instance_ok "$instance" || die "instance must match [a-z0-9][a-z0-9-]*" 2
@@ -680,6 +754,9 @@ cmd_create() {
     git check-ref-format --branch "$branch" >/dev/null 2>&1 \
       || die "invalid branch name '$branch' (git check-ref-format rejects it)" 2
     owner="${repo%%/*}"; name="${repo#*/}"
+  fi
+  if [ "$forge_access" = "deny" ] && { [ "$mode" = "bot" ] || [ "$forge" = "none" ] || [ "$forge" = "public" ]; }; then
+    die "--forge-access deny is only valid for declared forge workspaces" 2
   fi
 
   # Hold flock only for uniqueness check and port reservation, then close FD 8 before spawning children.
@@ -744,13 +821,16 @@ cmd_create() {
         --arg root "$guest_root" --arg sessions "$sessions" --arg key "$ENDPOINT_KEY" --arg dir "$dir" \
         --arg tree_dir "$tree_dir" --arg bot_name "$bot_name_arg" --arg image "$IMAGE" \
         --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg pid "$$" \
+        --arg internet "$internet" --arg forge_access "$forge_access" \
         --argjson lan "$lan_allow_json" \
         '{repo: $repo, mode: $mode, forge: $forge, url: $url, branch: $branch, sha: "", instance: $instance,
           port: ($port | tonumber), projectRoot: $root, sessionsDir: $sessions, keyFile: $key, dir: $dir,
           created: $created, image: $image, creating: true, creatorPid: ($pid | tonumber)}
          + (if ($tree_dir | length) > 0 then {treeDir: $tree_dir} else {} end)
          + (if ($bot_name | length) > 0 then {botName: $bot_name} else {} end)
-         + (if ($lan | length) > 0 then {lanAllow: $lan} else {} end)' \
+         + (if ($lan | length) > 0 then {lanAllow: $lan} else {} end)
+         + (if $internet != "allow" then {internet: $internet} else {} end)
+         + (if $forge_access == "deny" then {forgeAccess: false} else {} end)' \
     > "$dir/meta.json.tmp" && mv -f "$dir/meta.json.tmp" "$dir/meta.json"
   exec 8>&-
 
@@ -790,13 +870,13 @@ cmd_create() {
   local img_key="${img_meta[0]:-}" img_digest="${img_meta[1]:-}" img_built="${img_meta[2]:-}"
   local spec_hash; spec_hash="$(current_spec_hash)"
 
-  provision_msb_vm "$instance" "$mode" "$forge" "$dir" "$clone" "$guest_root" "$sessions_host" "$sessions" "$mem_mb" "$bot_name_arg" "$key_file" "${lan_allow[@]}"
+  provision_msb_vm "$instance" "$mode" "$forge" "$dir" "$clone" "$guest_root" "$sessions_host" "$sessions" "$mem_mb" "$bot_name_arg" "$key_file" "$internet" "$forge_access" "${lan_allow[@]}"
   MADE_SANDBOX="$instance"
 
   # Start SSH endpoint immediately so msb ssh serve initializes in parallel with guest setup.
   systemctl --user start "devbox-workspace@$instance" >&2 || { journalctl --user -u "devbox-workspace@$instance" -n 20 >&2 || true; die "SSH endpoint failed to start" 3; }
   post_boot_guest "$instance" "$mode" "$guest_root"
-  sync_agy_auth "$instance" "$guest_root"
+  [ "$internet" = "deny" ] || sync_agy_auth "$instance" "$guest_root"
 
   meta_update "$dir" --arg sha "$sha" --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg mem_mb "$mem_mb" \
     --arg img_key "$img_key" --arg img_digest "$img_digest" --arg img_built "$img_built" --arg spec_hash "$spec_hash" \
@@ -811,16 +891,20 @@ cmd_create() {
 cmd_rebuild() {
   local instance="${1:-}"; [ -n "$instance" ] || usage; shift
   instance_ok "$instance" || die "instance must match [a-z0-9][a-z0-9-]*" 2
-  local mem_gb_arg="" clear_lan=0
+  local mem_gb_arg="" clear_lan=0 internet_arg="" forge_access_arg=""
   local -a lan_allow_arg=()
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --memory-gb) mem_gb_arg="${2:-}"; shift 2 ;;
+      --internet) internet_arg="${2:-}"; shift 2 ;;
+      --forge-access) forge_access_arg="${2:-}"; shift 2 ;;
       --lan-allow) lan_allow_arg+=("${2:-}"); shift 2 ;;
       --clear-lan) clear_lan=1; shift ;;
       *) die "unknown or disallowed rebuild option: $1" 2 ;;
     esac
   done
+  [ -z "$internet_arg" ] || [[ "$internet_arg" =~ ^(allow|inference|deny)$ ]] || die "--internet must be 'allow', 'inference', or 'deny' (got '$internet_arg')" 2
+  [ -z "$forge_access_arg" ] || [[ "$forge_access_arg" =~ ^(allow|deny)$ ]] || die "--forge-access must be 'allow' or 'deny' (got '$forge_access_arg')" 2
   [ "$clear_lan" = 0 ] || [ -z "${lan_allow_arg[0]:-}" ] || die "--clear-lan and --lan-allow are mutually exclusive" 2
   [ -r "$MSB_NETWORK_CONFIG" ] || die "missing msb network config $MSB_NETWORK_CONFIG" 3
 
@@ -832,12 +916,21 @@ cmd_rebuild() {
 
   local -a rmeta=()
   mapfile -t rmeta < <(
-    jq -r '.mode // "worker", .forge // "", .repo // "", (.port // "" | tostring), .projectRoot // "", .sessionsDir // "", .treeDir // "", .botName // "", (.memoryMb // "" | tostring), (.archived // false | tostring), .archivedAt // ""' "$dir/meta.json"
+    jq -r '.mode // "worker", .forge // "", .repo // "", (.port // "" | tostring), .projectRoot // "", .sessionsDir // "", .treeDir // "", .botName // "", (.memoryMb // "" | tostring), (.archived // false | tostring), .archivedAt // "", (.internet // "allow"), (if .forgeAccess == false then "deny" else "allow" end)' "$dir/meta.json"
   )
   local mode="${rmeta[0]:-worker}" forge="${rmeta[1]:-}" repo="${rmeta[2]:-}" port="${rmeta[3]:-}"
   local guest_root="${rmeta[4]:-}" sessions="${rmeta[5]:-}" tree_dir="${rmeta[6]:-}" bot_name_arg="${rmeta[7]:-}"
   local cur_mem_mb="${rmeta[8]:-}" was_archived="${rmeta[9]:-false}" prev_archived_at="${rmeta[10]:-}"
+  local prev_forge_access="${rmeta[12]:-allow}"
+  local internet="${internet_arg:-${rmeta[11]:-allow}}" forge_access="${forge_access_arg:-$prev_forge_access}"
+  local prev_forge_for_msb; prev_forge_for_msb="$(effective_forge "$dir")"
   [ -n "$forge" ] && [[ "$port" =~ ^[0-9]+$ ]] && [ -n "$guest_root" ] || { exec 8>&-; die "corrupt meta.json for $instance" 3; }
+  [[ "$internet" =~ ^(allow|inference|deny)$ ]] || { exec 8>&-; die "corrupt internet policy '$internet' in meta.json for $instance" 3; }
+  [[ "$forge_access" =~ ^(allow|deny)$ ]] || { exec 8>&-; die "corrupt forgeAccess policy '$forge_access' in meta.json for $instance" 3; }
+  if [ "$forge_access" = "deny" ] && { [ "$mode" = "bot" ] || [ "$forge" = "none" ] || [ "$forge" = "public" ]; }; then
+    exec 8>&-
+    die "--forge-access deny is only valid for declared forge workspaces" 2
+  fi
 
   local mem_mb
   mem_mb="$(resolve_memory_mb "$mode" "$mem_gb_arg" "$cur_mem_mb" 8>&-)" || { exec 8>&-; exit 2; }
@@ -941,10 +1034,10 @@ cmd_rebuild() {
       rm -f "$backup_tar"
       if [ "$cur_state" != "running" ]; then
         if [ "$cur_state" = "paused" ]; then
-          run_msb_vm "$forge" "$instance" "$MSB" resume "$instance" >/dev/null 2>&1 8>&- \
-            || run_msb_vm "$forge" "$instance" "$MSB" start "$instance" >/dev/null 2>&1 8>&- || true
+          run_msb_vm "$prev_forge_for_msb" "$instance" "$MSB" resume "$instance" >/dev/null 2>&1 8>&- \
+            || run_msb_vm "$prev_forge_for_msb" "$instance" "$MSB" start "$instance" >/dev/null 2>&1 8>&- || true
         else
-          run_msb_vm "$forge" "$instance" "$MSB" start "$instance" >/dev/null 2>&1 8>&- || true
+          run_msb_vm "$prev_forge_for_msb" "$instance" "$MSB" start "$instance" >/dev/null 2>&1 8>&- || true
         fi
         cur_state="$("$MSB" list 2>/dev/null 8>&- | awk -v n="$instance" '$1 == n { print $3 }' || true)"
       fi
@@ -977,7 +1070,7 @@ cmd_rebuild() {
   local img_key="${img_meta[0]:-}" img_digest="${img_meta[1]:-}" img_built="${img_meta[2]:-}"
   local spec_hash; spec_hash="$(current_spec_hash)"
 
-  provision_msb_vm "$instance" "$mode" "$forge" "$dir" "$clone" "$guest_root" "$sessions_host" "$sessions" "$mem_mb" "$bot_name_arg" "$key_file" "${lan_allow[@]}"
+  provision_msb_vm "$instance" "$mode" "$forge" "$dir" "$clone" "$guest_root" "$sessions_host" "$sessions" "$mem_mb" "$bot_name_arg" "$key_file" "$internet" "$forge_access" "${lan_allow[@]}"
   MADE_SANDBOX="$instance"
 
   systemctl --user restart "devbox-workspace@$instance" >&2 8>&- || { journalctl --user -u "devbox-workspace@$instance" -n 20 >&2 8>&- || true; die "SSH endpoint failed to start for $instance" 3; }
@@ -985,15 +1078,18 @@ cmd_rebuild() {
   if [ "$have_backup" = 1 ]; then
     restore_guest_sessions "$instance" "$backup_tar" && restore_ok=1 || true
   fi
-  sync_agy_auth "$instance" "$guest_root"
+  [ "$internet" = "deny" ] || sync_agy_auth "$instance" "$guest_root"
 
   meta_update "$dir" \
     --arg image "$IMAGE" --arg mem_mb "$mem_mb" --arg rebuilt "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     --arg img_key "$img_key" --arg img_digest "$img_digest" --arg img_built "$img_built" \
-    --arg spec_hash "$spec_hash" --arg bot_name "$bot_name_arg" --argjson lan "$lan_allow_json" \
-    'del(.creating, .creatorPid, .archived, .archivedAt, .lanAllow)
+    --arg spec_hash "$spec_hash" --arg bot_name "$bot_name_arg" \
+    --arg internet "$internet" --arg forge_access "$forge_access" --argjson lan "$lan_allow_json" \
+    'del(.creating, .creatorPid, .archived, .archivedAt, .lanAllow, .internet, .forgeAccess)
      + {image: $image, memoryMb: ($mem_mb | tonumber), specHash: $spec_hash, rebuiltAt: $rebuilt}
      + (if ($lan | length) > 0 then {lanAllow: $lan} else {} end)
+     + (if $internet != "allow" then {internet: $internet} else {} end)
+     + (if $forge_access == "deny" then {forgeAccess: false} else {} end)
      + ({botName: $bot_name, imageKey: $img_key, imageDigest: $img_digest, imageBuilt: $img_built} | with_entries(select(.value != "")))'
 
   wait_ssh_ready "$instance" "$port" 8>&- || { journalctl --user -u "devbox-workspace@$instance" -n 20 >&2 8>&- || true; die "SSH endpoint is not ready for $instance" 3; }
@@ -1279,11 +1375,13 @@ cmd_resume() {
 
   local -a rmeta=()
   mapfile -t rmeta < <(
-    jq -r '.forge // "", (.archived // false | tostring), .archivedAt // "", .repo // "", .mode // "worker", .projectRoot // "", (.port // "" | tostring)' "$dir/meta.json"
+    jq -r '.forge // "", (.archived // false | tostring), .archivedAt // "", .repo // "", .mode // "worker", .projectRoot // "", (.port // "" | tostring), (.internet // "allow")' "$dir/meta.json"
   )
   local forge="${rmeta[0]:-}" was_archived="${rmeta[1]:-false}" prev_archived_at="${rmeta[2]:-}"
-  local repo="${rmeta[3]:-}" rmode="${rmeta[4]:-worker}" rroot="${rmeta[5]:-}" rport="${rmeta[6]:-}" pub=""
+  local repo="${rmeta[3]:-}" rmode="${rmeta[4]:-worker}" rroot="${rmeta[5]:-}" rport="${rmeta[6]:-}" rinternet="${rmeta[7]:-allow}" pub=""
+  local resume_forge; resume_forge="$(effective_forge "$dir")"
   [ -n "$forge" ] && [[ "$rport" =~ ^[0-9]+$ ]] || { exec 8>&-; die "corrupt meta.json for $instance" 3; }
+  [[ "$rinternet" =~ ^(allow|inference|deny)$ ]] || { exec 8>&-; die "corrupt internet policy '$rinternet' in meta.json for $instance" 3; }
   if [ "$was_archived" = "true" ]; then
     if [ "$forge" != "public" ] && [ "$forge" != "none" ]; then
       pub="$dir/.devbox/id_ecdsa.pub"
@@ -1302,11 +1400,11 @@ cmd_resume() {
   local list_out ssh_action="start"
   if [ "$cur_state" = "paused" ]; then
     ssh_action="restart"
-    run_msb_vm "$forge" "$instance" "$MSB" resume "$instance" >/dev/null 2>&1 8>&- \
-      || run_msb_vm "$forge" "$instance" "$MSB" start "$instance" >&2 8>&- || true
+    run_msb_vm "$resume_forge" "$instance" "$MSB" resume "$instance" >/dev/null 2>&1 8>&- \
+      || run_msb_vm "$resume_forge" "$instance" "$MSB" start "$instance" >&2 8>&- || true
   elif [ "$cur_state" != "running" ]; then
     ssh_action="restart"
-    run_msb_vm "$forge" "$instance" "$MSB" start "$instance" >&2 8>&- || true
+    run_msb_vm "$resume_forge" "$instance" "$MSB" start "$instance" >&2 8>&- || true
   fi
   if [ "$cur_state" != "running" ]; then
     list_out="$("$MSB" list 2>/dev/null 8>&- || true)"
@@ -1315,9 +1413,9 @@ cmd_resume() {
   fi
   systemctl --user "$ssh_action" "devbox-workspace@$instance" >&2 8>&- || die "SSH endpoint failed to start for $instance" 3
   if [ "$rmode" = "worker" ] || [ "$rmode" = "full" ]; then
-    run_msb_with_forge "$forge" "$MSB" exec "$instance" -- sh -c 'nohup sh -c "sleep 15 && exec /usr/local/bin/devbox-warmup" >/var/log/devbox-warmup.log 2>&1 </dev/null &' </dev/null >&2 8>&- || true
+    run_msb_with_forge "$resume_forge" "$MSB" exec "$instance" -- sh -c 'nohup sh -c "sleep 15 && exec /usr/local/bin/devbox-warmup" >/var/log/devbox-warmup.log 2>&1 </dev/null &' </dev/null >&2 8>&- || true
   fi
-  sync_agy_auth "$instance" "$rroot"
+  [ "$rinternet" = "deny" ] || sync_agy_auth "$instance" "$rroot"
   wait_ssh_ready "$instance" "$rport" 8>&- || die "SSH endpoint did not become ready for $instance" 3
   if [ "$(meta_get '.creating // false' "$dir" 2>/dev/null || echo false)" = "true" ]; then
     meta_update "$dir" 'del(.creating, .creatorPid)'
@@ -1440,7 +1538,7 @@ cmd_exec() {
   [ -n "$instance" ] && [ "$#" -gt 0 ] || usage
   local dir forge="none"
   dir="$(find_instance "$instance")"
-  [ -n "$dir" ] && forge="$(meta_get .forge "$dir" 2>/dev/null || echo none)"
+  [ -n "$dir" ] && forge="$(effective_forge "$dir")"
   run_msb_with_forge "$forge" "$MSB" exec "$instance" -- "$@"
 }
 

@@ -32,7 +32,7 @@ import { sanitizeBranchName } from "./shared/git";
 import { listLanRequestsRpc, parseLanRules, resolveLanRequestRpc, validateLanRules, type LanApprovalRequest } from "./shared/lan";
 import { listPortsRpc, startPortForwardRpc, stopPortForwardRpc } from "./shared/ports";
 import { deleteProjectRpc, importProjectRpc, listProjectsRpc, syncProjectsRpc } from "./shared/projects";
-import { getSandboxStatusRpc, rebuildSandboxRpc } from "./shared/sandbox";
+import { getSandboxStatusRpc, rebuildSandboxRpc, type InternetPolicy } from "./shared/sandbox";
 
 type Colors = PluginScreenProps["theme"]["colors"];
 type SandboxProfile = "worker" | "full" | "bot";
@@ -48,14 +48,78 @@ const isBotPath = (path: string | null | undefined): boolean =>
 const isFullPath = (path: string | null | undefined): boolean => workSlug(path).startsWith("wfull");
 const COMMON_FORWARD_PORTS = [80, 3000, 5173, 8000, 8080] as const;
 
+const INTERNET_OPTIONS: readonly { value: InternetPolicy; label: string }[] = [
+  { value: "allow", label: "Allow" },
+  { value: "inference", label: "Inference" },
+  { value: "deny", label: "Deny" },
+];
+
+const parseInternetPolicy = (raw: unknown): InternetPolicy =>
+  raw === "inference" || raw === "deny" ? raw : "allow";
+
+function internetPolicyNote(internet: InternetPolicy, forgeAllowed: boolean): string | null {
+  if (internet === "inference") return "AI inference only, no public internet.";
+  if (internet === "deny") {
+    return forgeAllowed
+      ? "Local inference and forge only, no internet."
+      : "No internet or cloud inference, local only.";
+  }
+  return null;
+}
+
+function formatNetworkSummary(
+  internet: InternetPolicy,
+  lanRules: readonly string[],
+  forgeAccess: boolean,
+  hasForge: boolean,
+  compact = false,
+): string {
+  const lanPart = lanRules.length === 0
+    ? ""
+    : lanRules.length === 1 && lanRules[0] === "private"
+      ? "Private"
+      : compact && (lanRules.length > 1 || lanRules[0].length > 16)
+        ? "Custom LAN"
+        : lanRules.join(", ");
+  const base = internet === "allow"
+    ? (lanPart ? `Internet · ${lanPart}` : "Internet")
+    : internet === "inference"
+      ? (lanPart ? `Inference · ${lanPart}` : "Inference")
+      : (lanPart ? `LAN only · ${lanPart}` : "Offline");
+  if (!hasForge) return base;
+  if (!forgeAccess) return `${base} · Forge off`;
+  if (internet === "deny") return `${base} · Forge`;
+  return base;
+}
+
+function useNewWorkspaceProjectInfo(hostId: string, projectId: string | undefined): { loaded: boolean; isImportedRepo: boolean; hasDeclaredForge: boolean } {
+  const listProjects = useRpc(listProjectsRpc);
+  const enabled = Boolean(projectId);
+  const query = useQuery({
+    queryKey: ["devbox-projects", hostId],
+    queryFn: () => listProjects({}),
+    enabled,
+    staleTime: 30_000,
+  });
+  if (!enabled) return { loaded: true, isImportedRepo: false, hasDeclaredForge: false };
+  if (query.isError) return { loaded: true, isImportedRepo: false, hasDeclaredForge: false };
+  if (!query.isSuccess) return { loaded: false, isImportedRepo: false, hasDeclaredForge: false };
+  const match = query.data.projects.find((p) => p.paseoProjectId === projectId);
+  return {
+    loaded: true,
+    isImportedRepo: Boolean(match),
+    hasDeclaredForge: Boolean(match && match.forge !== "public"),
+  };
+}
+
 const PROFILE_OPTIONS: readonly { value: SandboxProfile; label: string; description: string; icon: string; warning?: boolean }[] = [
   { value: "worker", label: "Worker", description: "Git + Docker microVM, no Paseo control", icon: "Shield" },
   { value: "full", label: "Full Access", description: "Worker microVM + Paseo orchestration (manual only)", icon: "ShieldAlert", warning: true },
   { value: "bot", label: "Bot", description: "MicroVM with Paseo MCP control & /projects:ro, no git keys", icon: "Bot" },
 ];
 
-function resolveSelectedProfile(projectName: string | null | undefined, hasProject: boolean, explicit: unknown): SandboxProfile {
-  const defaultProfile: SandboxProfile = projectName === "bot" || projectName === "Bots" ? "bot" : "worker";
+function resolveSelectedProfile(projectName: string | null | undefined, hasProject: boolean, explicit: unknown, isImportedRepo = false): SandboxProfile {
+  const defaultProfile: SandboxProfile = !isImportedRepo && (projectName === "bot" || projectName === "Bots") ? "bot" : "worker";
   if ((explicit === "bot" && hasProject) || explicit === "worker" || explicit === "full") return explicit;
   return defaultProfile;
 }
@@ -365,16 +429,17 @@ function ChoiceRow({ c, icon, iconColor, label, description, selected, disabled,
   );
 }
 
-function SandboxProfileField({ theme, layout }: PluginNewWorkspaceItemProps) {
+function SandboxProfileField({ theme, layout, host }: PluginNewWorkspaceItemProps) {
   const c = theme.colors;
   const nw = useNewWorkspace();
   const toast = useToast();
   const [saving, setSaving] = useState(false);
   const editor = useAnchoredEditor(saving);
   const isMobile = layout.compact || layout.platform !== "web";
+  const { isImportedRepo } = useNewWorkspaceProjectInfo(host.id, nw.project?.id);
   const options = nw.project ? PROFILE_OPTIONS : PROFILE_OPTIONS.filter((o) => o.value !== "bot");
   const explicit = nw.metadata["paseo-msb.profile"];
-  const value = resolveSelectedProfile(nw.project?.name, Boolean(nw.project), explicit);
+  const value = resolveSelectedProfile(nw.project?.name, Boolean(nw.project), explicit, isImportedRepo);
   const yellow = c.statusWarning ?? c.accent;
   const visual = options.find((option) => option.value === value) ?? options[0];
 
@@ -524,33 +589,197 @@ function BranchNameField({ theme, layout }: PluginNewWorkspaceItemProps) {
   );
 }
 
-function LanScopeField({ theme, layout }: PluginNewWorkspaceItemProps) {
+function NetworkPolicyFields({
+  c,
+  internet,
+  lanDraft,
+  lanErr,
+  forgeAccess,
+  hasForge,
+  disabled,
+  mobile,
+  onInternetChange,
+  onLanChange,
+  onLanSubmit,
+  onForgeChange,
+}: {
+  c: Colors;
+  internet: InternetPolicy;
+  lanDraft: string;
+  lanErr: string | null;
+  forgeAccess: boolean;
+  hasForge: boolean;
+  disabled: boolean;
+  mobile: boolean;
+  onInternetChange: (next: InternetPolicy) => void;
+  onLanChange: (next: string) => void;
+  onLanSubmit: () => void;
+  onForgeChange: (next: boolean) => void;
+}) {
+  const yellow = c.statusWarning ?? c.accent;
+  const btnSize = mobile ? "sm" : "xs";
+  const labelSize = mobile ? 12 : 11;
+  const note = internetPolicyNote(internet, hasForge && forgeAccess);
+  const lanTrim = lanDraft.trim();
+  const lanPreset = lanTrim === "" ? "deny" : lanTrim.toLowerCase() === "private" ? "private" : "custom";
+  const [customLanOpen, setCustomLanOpen] = useState(lanPreset === "custom");
+  const showCustomInput = customLanOpen || lanPreset === "custom" || Boolean(lanErr);
+
+  return (
+    <View style={{ gap: 10 }}>
+      <View style={{ gap: 6 }}>
+        <Text style={{ color: c.foregroundMuted, fontSize: labelSize, fontWeight: "500" }}>Internet</Text>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+          {INTERNET_OPTIONS.map((opt) => (
+            <PillButton
+              key={opt.value}
+              c={c}
+              label={opt.label}
+              variant={internet === opt.value ? "primary" : "outline"}
+              size={btnSize}
+              disabled={disabled}
+              onPress={() => onInternetChange(opt.value)}
+            />
+          ))}
+        </View>
+        {note ? <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{note}</Text> : null}
+      </View>
+
+      {LAN_ENABLED ? (
+        <View style={{ gap: 8 }}>
+          <Text style={{ color: c.foregroundMuted, fontSize: labelSize, fontWeight: "500" }}>LAN</Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            <PillButton
+              c={c}
+              label="Deny"
+              variant={!showCustomInput && lanPreset === "deny" ? "primary" : "outline"}
+              size={btnSize}
+              disabled={disabled}
+              onPress={() => { setCustomLanOpen(false); onLanChange(""); }}
+            />
+            <PillButton
+              c={c}
+              label="Private"
+              variant={!showCustomInput && lanPreset === "private" ? "primary" : "outline"}
+              size={btnSize}
+              disabled={disabled}
+              onPress={() => { setCustomLanOpen(false); onLanChange("private"); }}
+            />
+            <PillButton
+              c={c}
+              label="Custom"
+              variant={showCustomInput ? "primary" : "outline"}
+              size={btnSize}
+              disabled={disabled}
+              onPress={() => setCustomLanOpen(true)}
+            />
+          </View>
+          {showCustomInput ? (
+            <TextInput
+              value={lanDraft}
+              onChangeText={onLanChange}
+              onSubmitEditing={onLanSubmit}
+              placeholder="IP/CIDR[:proto[:port]]"
+              placeholderTextColor={c.foregroundMuted}
+              autoCapitalize="none"
+              autoCorrect={false}
+              autoFocus={customLanOpen && lanPreset !== "custom"}
+              editable={!disabled}
+              returnKeyType="done"
+              style={{ ...textInputStyle(c, mobile ? 13 : 12), color: lanErr ? c.statusDanger : lanTrim ? yellow : c.foreground }}
+            />
+          ) : null}
+          {lanErr ? <Text style={{ color: c.statusDanger, fontSize: labelSize }}>{lanErr}</Text> : null}
+        </View>
+      ) : null}
+
+      {hasForge ? (
+        <View style={{ gap: 6 }}>
+          <Text style={{ color: c.foregroundMuted, fontSize: labelSize, fontWeight: "500" }}>Forge</Text>
+          <View style={{ flexDirection: "row", gap: 6 }}>
+            <PillButton
+              c={c}
+              label="Allow"
+              variant={forgeAccess ? "primary" : "outline"}
+              size={btnSize}
+              disabled={disabled}
+              onPress={() => onForgeChange(true)}
+            />
+            <PillButton
+              c={c}
+              label="Deny"
+              variant={!forgeAccess ? "primary" : "outline"}
+              size={btnSize}
+              disabled={disabled}
+              onPress={() => onForgeChange(false)}
+            />
+          </View>
+          {!forgeAccess ? (
+            <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>
+              Blocks git push/pull and forge API access.
+            </Text>
+          ) : null}
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+function NetworkPolicyField({ theme, layout, host }: PluginNewWorkspaceItemProps) {
   const c = theme.colors;
   const nw = useNewWorkspace();
-  const [draft, setDraft] = useState("");
+  const { loaded: projectLoaded, isImportedRepo, hasDeclaredForge } = useNewWorkspaceProjectInfo(host.id, nw.project?.id);
+  const profile = resolveSelectedProfile(nw.project?.name, Boolean(nw.project), nw.metadata["paseo-msb.profile"], isImportedRepo);
+  const hasForge = profile !== "bot" && hasDeclaredForge;
+  const currentInternet = parseInternetPolicy(nw.metadata["paseo-msb.internet"]);
+  const rawForgeAccess = nw.metadata["paseo-msb.forgeAccess"];
+  const currentForgeAccess = hasForge ? rawForgeAccess !== false : true;
+  const rawRules = nw.metadata["paseo-msb.lanAllow"];
+  const currentRules =
+    LAN_ENABLED && Array.isArray(rawRules) && rawRules.every((r) => typeof r === "string") && rawRules.length > 0
+      ? (rawRules as string[])
+      : [];
+
+  const [internetDraft, setInternetDraft] = useState<InternetPolicy>(currentInternet);
+  const [lanDraft, setLanDraft] = useState("");
+  const [forgeDraft, setForgeDraft] = useState<boolean>(currentForgeAccess);
   const [err, setErr] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const forgeTouchedRef = useRef(false);
   const editor = useAnchoredEditor(saving);
   const isMobile = layout.compact || layout.platform !== "web";
 
-  if (!LAN_ENABLED) return null;
+  useEffect(() => {
+    if (editor.open && projectLoaded && !forgeTouchedRef.current) {
+      setForgeDraft(hasForge ? rawForgeAccess !== false : true);
+    }
+  }, [editor.open, projectLoaded, hasForge, rawForgeAccess]);
 
-  const rawRules = nw.metadata["paseo-msb.lanAllow"];
-  const currentRules =
-    Array.isArray(rawRules) && rawRules.every((r) => typeof r === "string") && rawRules.length > 0
-      ? (rawRules as string[])
-      : [];
-  const enabled = currentRules.length > 0;
+  const hasLan = currentRules.length > 0;
+  const summaryHasForge = projectLoaded ? hasForge : rawForgeAccess === false;
+  const summaryForgeAccess = projectLoaded ? currentForgeAccess : rawForgeAccess !== false;
+  const restricted = currentInternet !== "allow" || (summaryHasForge && !summaryForgeAccess);
+  const customized = hasLan || restricted;
   const yellow = c.statusWarning ?? c.accent;
+  const icon = currentInternet === "deny" && !hasLan ? "WifiOff" : "Network";
+  const iconTint = hasLan ? yellow : restricted ? c.accent : c.foregroundMuted;
+  const accentBorder = hasLan ? yellow : restricted ? c.accent : undefined;
+  const fullSummary = formatNetworkSummary(currentInternet, currentRules, summaryForgeAccess, summaryHasForge);
+  const compactSummary = formatNetworkSummary(currentInternet, currentRules, summaryForgeAccess, summaryHasForge, true);
+
   const showEditor = () => {
-    setDraft(currentRules.join(", "));
+    setInternetDraft(currentInternet);
+    setLanDraft(currentRules.join(", "));
+    setForgeDraft(hasForge ? rawForgeAccess !== false : true);
+    forgeTouchedRef.current = false;
     setErr(null);
     editor.show();
   };
-  const apply = async (value: string = draft) => {
+
+  const apply = async () => {
     if (saving) return;
-    const trimmed = value.trim();
-    const parsed = trimmed ? parseLanRules(trimmed) : [];
+    const trimmed = lanDraft.trim();
+    const parsed = LAN_ENABLED && trimmed ? parseLanRules(trimmed) : [];
     if (parsed.length > 0) {
       const problem = validateLanRules(parsed);
       if (problem) { setErr(problem); return; }
@@ -558,7 +787,13 @@ function LanScopeField({ theme, layout }: PluginNewWorkspaceItemProps) {
     setSaving(true);
     setErr(null);
     try {
-      await nw.setMetadata({ "paseo-msb.lanAllow": parsed.length > 0 ? parsed : null });
+      await nw.setMetadata({
+        "paseo-msb.internet": internetDraft === "allow" ? null : internetDraft,
+        "paseo-msb.lanAllow": parsed.length > 0 ? parsed : null,
+        ...(projectLoaded
+          ? { "paseo-msb.forgeAccess": hasForge && !forgeDraft ? false : null }
+          : {}),
+      });
       editor.close();
     } catch (error) {
       setErr(errMsg(error));
@@ -567,84 +802,63 @@ function LanScopeField({ theme, layout }: PluginNewWorkspaceItemProps) {
     }
   };
 
-  const label = !enabled ? "LAN: Off" : currentRules.length === 1 && currentRules[0] === "private" ? "LAN: Private" : currentRules.join(", ");
-
   return (
     <View ref={editor.triggerRef} collapsable={false} style={isMobile ? { flex: 1, minWidth: 0 } : undefined}>
       {isMobile ? (
         <MobileFieldTile
           c={c}
-          icon="Network"
-          iconTint={enabled ? yellow : c.foregroundMuted}
-          label={label}
-          accentBorder={enabled ? yellow : undefined}
-          accessibilityLabel={enabled ? `LAN access: ${currentRules.join(", ")}` : "LAN access: Off"}
+          icon={icon}
+          iconTint={iconTint}
+          label={compactSummary}
+          accentBorder={accentBorder}
+          accessibilityLabel={`Network: ${fullSummary}`}
           onPress={showEditor}
         />
       ) : (
         <PillButton
           c={c}
-          icon="Network"
-          iconTint={enabled ? yellow : c.foregroundMuted}
+          icon={icon}
+          label={customized ? compactSummary : undefined}
+          iconTint={iconTint}
           size="xs"
-          accessibilityLabel={enabled ? `LAN access: ${currentRules.join(", ")}` : "LAN access: Off (empty = no LAN)"}
+          accessibilityLabel={`Network: ${fullSummary}`}
           onPress={showEditor}
         />
       )}
       {editor.open ? (
-        <AnchoredEditor c={c} title="LAN access (optional)" anchor={editor.anchor} sheet={isMobile} onClose={editor.dismiss}>
-          <InlineEditorInput
-            c={c}
-            value={draft}
-            onChangeText={(value) => { setDraft(value); if (err) setErr(null); }}
-            onSubmit={() => void apply()}
-            placeholder="Empty = no LAN | private | IP/CIDR[:proto[:port]]"
-            color={err ? c.statusDanger : draft.trim() ? yellow : c.foreground}
-            disabled={saving}
-            mobile={isMobile}
-          />
-          {err ? <Text style={{ color: c.statusDanger, fontSize: isMobile ? 12 : 11 }}>{err}</Text> : null}
-          <EditorActions
-            c={c}
-            saving={saving}
-            mobile={isMobile}
-            left={
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                <PillButton
-                  c={c}
-                  label="Off"
-                  variant="secondary"
-                  size={isMobile ? "sm" : "xs"}
-                  disabled={saving}
-                  onPress={() => { setDraft(""); void apply(""); }}
-                />
-                <PillButton
-                  c={c}
-                  label="Private"
-                  variant="secondary"
-                  size={isMobile ? "sm" : "xs"}
-                  disabled={saving}
-                  onPress={() => { setDraft("private"); void apply("private"); }}
-                />
-              </View>
-            }
-            onCancel={editor.dismiss}
-            onApply={() => void apply()}
-          />
+        <AnchoredEditor c={c} title="Network" anchor={editor.anchor} sheet={isMobile} onClose={editor.dismiss}>
+          <View style={{ gap: 10 }}>
+            <NetworkPolicyFields
+              c={c}
+              internet={internetDraft}
+              lanDraft={lanDraft}
+              lanErr={err}
+              forgeAccess={forgeDraft}
+              hasForge={projectLoaded && hasForge}
+              disabled={saving}
+              mobile={isMobile}
+              onInternetChange={setInternetDraft}
+              onLanChange={(value) => { setLanDraft(value); if (err) setErr(null); }}
+              onLanSubmit={() => void apply()}
+              onForgeChange={(next) => { forgeTouchedRef.current = true; setForgeDraft(next); }}
+            />
+            <EditorActions c={c} saving={saving} mobile={isMobile} onCancel={editor.dismiss} onApply={() => void apply()} />
+          </View>
         </AnchoredEditor>
       ) : null}
     </View>
   );
 }
 
-function MemoryLimitField({ theme, layout }: PluginNewWorkspaceItemProps) {
+function MemoryLimitField({ theme, layout, host }: PluginNewWorkspaceItemProps) {
   const c = theme.colors;
   const nw = useNewWorkspace();
   const toast = useToast();
   const [saving, setSaving] = useState(false);
   const editor = useAnchoredEditor(saving);
   const isMobile = layout.compact || layout.platform !== "web";
-  const profile = resolveSelectedProfile(nw.project?.name, Boolean(nw.project), nw.metadata["paseo-msb.profile"]);
+  const { isImportedRepo } = useNewWorkspaceProjectInfo(host.id, nw.project?.id);
+  const profile = resolveSelectedProfile(nw.project?.name, Boolean(nw.project), nw.metadata["paseo-msb.profile"], isImportedRepo);
   const raw = nw.metadata["paseo-msb.memoryGb"];
   const validRaw = typeof raw === "number" && WORKER_MEMORY_PRESETS_GB.includes(raw) ? raw : undefined;
   const value = validRaw ?? WORKER_MEMORY_DEFAULT_GB;
@@ -719,27 +933,31 @@ function SandboxControlsField(props: PluginNewWorkspaceItemProps) {
   const nw = useNewWorkspace();
   const isMobile = props.layout.compact || props.layout.platform !== "web";
   const explicit = nw.metadata["paseo-msb.profile"];
-  const profile = resolveSelectedProfile(nw.project?.name, Boolean(nw.project), explicit);
+  const { loaded: projectLoaded, isImportedRepo, hasDeclaredForge } = useNewWorkspaceProjectInfo(props.host.id, nw.project?.id);
+  const profile = resolveSelectedProfile(nw.project?.name, Boolean(nw.project), explicit, isImportedRepo);
   const rawMem = nw.metadata["paseo-msb.memoryGb"];
-  const staleProfile = explicit !== undefined && explicit !== null && explicit !== profile;
+  const hasForge = profile !== "bot" && hasDeclaredForge;
+  const staleProfile = projectLoaded && explicit !== undefined && explicit !== null && explicit !== profile;
   const staleLan = !LAN_ENABLED && nw.metadata["paseo-msb.lanAllow"] !== undefined && nw.metadata["paseo-msb.lanAllow"] !== null;
-  const staleMem = rawMem !== undefined && rawMem !== null && (profile === "bot" || WORKER_MEMORY_PRESETS_GB.length <= 1 || typeof rawMem !== "number" || !WORKER_MEMORY_PRESETS_GB.includes(rawMem));
+  const staleMem = projectLoaded && rawMem !== undefined && rawMem !== null && (profile === "bot" || WORKER_MEMORY_PRESETS_GB.length <= 1 || typeof rawMem !== "number" || !WORKER_MEMORY_PRESETS_GB.includes(rawMem));
+  const staleForge = projectLoaded && !hasForge && nw.metadata["paseo-msb.forgeAccess"] !== undefined && nw.metadata["paseo-msb.forgeAccess"] !== null;
 
   useEffect(() => {
-    if (!staleProfile && !staleLan && !staleMem) return;
+    if (!staleProfile && !staleLan && !staleMem && !staleForge) return;
     void nw.setMetadata({
       ...(staleProfile ? { "paseo-msb.profile": null } : {}),
       ...(staleLan ? { "paseo-msb.lanAllow": null } : {}),
       ...(staleMem ? { "paseo-msb.memoryGb": null } : {}),
+      ...(staleForge ? { "paseo-msb.forgeAccess": null } : {}),
     }).catch(() => {});
-  }, [nw.setMetadata, staleProfile, staleLan, staleMem]);
+  }, [nw.setMetadata, staleProfile, staleLan, staleMem, staleForge]);
 
   return (
     <View style={{ flexDirection: "row", alignItems: isMobile ? "stretch" : "center", gap: isMobile ? 8 : 6 }}>
       <BranchNameField {...props} />
       <SandboxProfileField {...props} />
       <MemoryLimitField {...props} />
-      {LAN_ENABLED ? <LanScopeField {...props} /> : null}
+      <NetworkPolicyField {...props} />
     </View>
   );
 }
@@ -760,35 +978,74 @@ function AskQuestionsToggle() {
   );
 }
 
-const BADGE_SPECS: Record<string, { icon: string; label: string; tone: "info" | "warning" | "muted" | "danger"; a11y: string }> = {
-  "bot:lan": { icon: "Bot", label: "BOT · LAN", tone: "warning", a11y: "Bot microVM with LAN access" },
-  bot: { icon: "Bot", label: "BOT", tone: "info", a11y: "Bot microVM" },
-  "full:lan": { icon: "ShieldAlert", label: "FULL · LAN", tone: "warning", a11y: "Full Access microVM with LAN access" },
-  full: { icon: "ShieldAlert", label: "FULL", tone: "warning", a11y: "Full Access microVM" },
-  "worker:lan": { icon: "Network", label: "WORKER · LAN", tone: "warning", a11y: "Worker microVM with LAN access" },
-  worker: { icon: "Shield", label: "WORKER", tone: "muted", a11y: "Worker microVM" },
-  host: { icon: "AlertTriangle", label: "HOST", tone: "danger", a11y: "Unisolated host workspace (blocked)" },
-};
+type BadgeSpec = { icon: string; label: string; tone: "info" | "warning" | "muted" | "danger"; a11y: string };
+
+function buildBadgeSpec(mode: SandboxProfile | "host", internet: InternetPolicy, hasLan: boolean, hasForge: boolean, forgeOff: boolean): BadgeSpec {
+  if (mode === "host") {
+    return { icon: "AlertTriangle", label: "HOST", tone: "danger", a11y: "Unisolated host workspace (blocked)" };
+  }
+  const baseLabel = mode === "bot" ? "BOT" : mode === "full" ? "FULL" : "WORKER";
+  const baseName = mode === "bot" ? "Bot" : mode === "full" ? "Full Access" : "Worker";
+  const suffix = hasLan
+    ? (internet === "deny" ? (hasForge && !forgeOff ? " · LAN ONLY · FORGE" : " · LAN ONLY") : internet === "inference" ? " · INFER · LAN" : " · LAN")
+    : (internet === "deny" ? (hasForge && !forgeOff ? " · OFFLINE · FORGE" : " · OFFLINE") : internet === "inference" ? " · INFER" : "");
+  const a11yNet = hasLan
+    ? (internet === "deny" ? " (LAN only, no internet)" : internet === "inference" ? " (inference-only internet + LAN)" : " with LAN access")
+    : (internet === "deny" ? " (offline)" : internet === "inference" ? " (inference-only internet)" : "");
+  const a11yForge = !hasForge ? "" : forgeOff ? ", forge blocked" : internet === "deny" ? ", forge allowed" : "";
+  const icon = mode === "bot"
+    ? "Bot"
+    : mode === "full"
+      ? "ShieldAlert"
+      : hasLan
+        ? "Network"
+        : internet === "deny"
+          ? "WifiOff"
+          : "Shield";
+  const tone: BadgeSpec["tone"] = hasLan || mode === "full"
+    ? "warning"
+    : mode === "bot" || internet !== "allow"
+      ? "info"
+      : "muted";
+  return { icon, label: `${baseLabel}${suffix}`, tone, a11y: `${baseName} microVM${a11yNet}${a11yForge}` };
+}
 
 function SandboxProfileBadge({ workspaceId }: PluginWorkspaceRowBadgeItemProps) {
   const key = useWorkspace(workspaceId, (workspace) => {
     const directory = workspace.directory;
     if (!directory) return null;
     const msb = workspace.metadata?.["paseo-msb"];
-    const obj = msb && typeof msb === "object" && !Array.isArray(msb) ? (msb as { mode?: unknown; lanAllow?: unknown }) : null;
+    const obj = msb && typeof msb === "object" && !Array.isArray(msb)
+      ? (msb as { mode?: unknown; lanAllow?: unknown; internet?: unknown; forgeAccess?: unknown; hasForge?: unknown; repo?: unknown })
+      : null;
     const mode = typeof obj?.mode === "string" ? obj.mode : null;
     const hasLan = Array.isArray(obj?.lanAllow) && obj.lanAllow.length > 0;
-    if (mode === "bot" || isBotPath(directory)) return hasLan ? "bot:lan" : "bot";
-    if (mode === "full") return hasLan ? "full:lan" : "full";
-    if (mode === "worker") return hasLan ? "worker:lan" : "worker";
+    const internet = parseInternetPolicy(obj?.internet);
+    const repo = typeof obj?.repo === "string" ? obj.repo : "";
+    const isScratch = repo === "_scratch/ws" || directory.startsWith(`${WORK_PREFIX}_scratch/`);
+    const hasForge = typeof obj?.hasForge === "boolean"
+      ? (obj.hasForge ? 1 : 0)
+      : (!isScratch && mode !== "bot" && !isBotPath(directory) ? 1 : 0);
+    const forgeOff = hasForge && obj?.forgeAccess === false ? 1 : 0;
+    if (mode === "bot" || isBotPath(directory)) return `bot:${internet}:${hasLan ? 1 : 0}:0:0`;
+    if (mode === "full") return `full:${internet}:${hasLan ? 1 : 0}:${hasForge}:${forgeOff}`;
+    if (mode === "worker") return `worker:${internet}:${hasLan ? 1 : 0}:${hasForge}:${forgeOff}`;
     if (directory.startsWith(WORK_PREFIX)) {
       const slug = workSlug(directory);
-      return slug.startsWith("wfull") ? "full" : slug.startsWith("wlan") ? "worker:lan" : "worker";
+      return slug.startsWith("wfull") ? `full:allow:0:${hasForge}:0` : slug.startsWith("wlan") ? `worker:allow:1:${hasForge}:0` : `worker:allow:0:${hasForge}:0`;
     }
-    return "host";
+    return "host:allow:0:0:0";
   });
-  const spec = key ? BADGE_SPECS[key] : null;
-  return spec ? <WorkspaceRowBadge icon={spec.icon} label={spec.label} tone={spec.tone} accessibilityLabel={spec.a11y} /> : null;
+  if (!key) return null;
+  const [rawMode, rawNet, rawLan, rawHasForge, rawForgeOff] = key.split(":");
+  const spec = buildBadgeSpec(
+    rawMode as SandboxProfile | "host",
+    parseInternetPolicy(rawNet),
+    rawLan === "1",
+    rawHasForge === "1",
+    rawForgeOff === "1",
+  );
+  return <WorkspaceRowBadge icon={spec.icon} label={spec.label} tone={spec.tone} accessibilityLabel={spec.a11y} />;
 }
 
 function LanApprovalFooter({ agentId, host, theme }: PluginChatFooterItemProps) {
@@ -943,7 +1200,7 @@ function PortsPopover({ workspaceId, host, theme, layout, navigation, close }: P
 
   return (
     <View style={{ flex: 1, minHeight: 0, ...popoverWidthStyle }}>
-      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 14, gap: 12 }} keyboardShouldPersistTaps="handled">
+      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 12, gap: 10 }} keyboardShouldPersistTaps="handled">
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             <Icon name="Globe" size={15} color={c.foreground} />
@@ -1413,10 +1670,12 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
   const sandbox = query.data?.sandbox ?? null;
 
   const [selectedMemGb, setSelectedMemGb] = useState<number | null>(null);
+  const [internetDraft, setInternetDraft] = useState<InternetPolicy>("allow");
   const [lanDraft, setLanDraft] = useState("");
+  const [forgeDraft, setForgeDraft] = useState(true);
   const [lanErr, setLanErr] = useState<string | null>(null);
   const [editingMem, setEditingMem] = useState(false);
-  const [editingLan, setEditingLan] = useState(false);
+  const [editingNet, setEditingNet] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
   const dirtyRef = useRef(false);
   const watchedRebuildRef = useRef<{ startedAt: string; changed: boolean; local: boolean } | null>(null);
@@ -1424,9 +1683,11 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
   useEffect(() => {
     if (!sandbox || dirtyRef.current) return;
     setSelectedMemGb(sandbox.memoryMb ? Math.round(sandbox.memoryMb / 1024) : WORKER_MEMORY_DEFAULT_GB);
+    setInternetDraft(sandbox.internet);
     setLanDraft(sandbox.lanAllow.join(", "));
+    setForgeDraft(sandbox.forgeAccess);
     setLanErr(null);
-  }, [sandbox?.instance, sandbox?.memoryMb, sandbox?.lanAllow.join(",")]);
+  }, [sandbox?.instance, sandbox?.memoryMb, sandbox?.internet, sandbox?.forgeAccess, sandbox?.lanAllow.join(",")]);
 
   const rebuildState = sandbox?.rebuild;
   const isServerRebuilding = rebuildState?.status === "running";
@@ -1465,10 +1726,14 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
   }, [isServerRebuilding, rebuildState?.startedAt]);
 
   const rebuildMut = useMutation({
-    mutationFn: (payload: { memoryGb?: number; lanAllow?: string[] }) =>
+    mutationFn: (payload: { memoryGb?: number; lanAllow?: string[]; internet?: InternetPolicy; forgeAccess?: boolean }) =>
       rebuildSandbox({ workspaceId, ...payload }),
     onSuccess: (res, vars) => {
-      const changed = vars.memoryGb !== undefined || vars.lanAllow !== undefined;
+      const changed =
+        vars.memoryGb !== undefined
+        || vars.lanAllow !== undefined
+        || vars.internet !== undefined
+        || vars.forgeAccess !== undefined;
       if (res.sandbox.rebuild?.status === "running") {
         watchedRebuildRef.current = { startedAt: res.sandbox.rebuild.startedAt, changed, local: true };
       }
@@ -1478,7 +1743,7 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
 
   const isRebuilding = rebuildMut.isPending || isServerRebuilding;
 
-  const popoverWidthStyle = layout.compact ? undefined : { width: 316 };
+  const popoverWidthStyle = layout.compact ? undefined : { width: 332 };
 
   if (!sandbox) {
     return (
@@ -1497,10 +1762,13 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
   const memChanged = sandbox.mode !== "bot" && effectiveMemGb !== currentMemGb;
   const showLan = LAN_ENABLED || sandbox.lanAllow.length > 0;
   const parsedLan = lanDraft.trim() ? parseLanRules(lanDraft) : [];
+  const internetChanged = internetDraft !== sandbox.internet;
   const lanChanged = showLan && !sameRules(parsedLan, sandbox.lanAllow);
+  const forgeChanged = sandbox.hasForge && forgeDraft !== sandbox.forgeAccess;
+  const netChanged = internetChanged || lanChanged || forgeChanged;
   const lanBlockedByPolicy = !LAN_ENABLED && parsedLan.length > 0;
-  const hasChanges = memChanged || lanChanged;
-  const lanSummary = parsedLan.length === 0 ? "Off" : parsedLan.length === 1 && parsedLan[0] === "private" ? "Private" : parsedLan.join(", ");
+  const hasChanges = memChanged || netChanged;
+  const netSummary = formatNetworkSummary(internetDraft, showLan ? parsedLan : [], forgeDraft, sandbox.hasForge);
   const modeLabel = sandbox.mode === "full" ? "FULL" : sandbox.mode === "bot" ? "BOT" : "WORKER";
   const currentImageInfo = [shortDate(sandbox.imageBuilt), shortDigest(sandbox.imageDigest)].filter(Boolean).join(" · ");
   const latestImageInfo = [shortDate(sandbox.latestImageBuilt), shortDigest(sandbox.latestImageDigest)].filter(Boolean).join(" · ");
@@ -1510,32 +1778,33 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
     ...(sandbox.configOutdated ? ["Sandbox config or rules updated"] : []),
   ];
 
-  const setLanValue = (value: string, collapse = false) => {
+  const setLanValue = (value: string) => {
     dirtyRef.current = true;
     setLanDraft(value);
     setLanErr(null);
-    if (collapse) setEditingLan(false);
   };
 
-  const closeLanEditor = () => {
-    if (parsedLan.length > 0) {
+  const closeNetEditor = () => {
+    if (LAN_ENABLED && parsedLan.length > 0) {
       const problem = validateLanRules(parsedLan);
       if (problem) { setLanErr(problem); return; }
     }
     setLanErr(null);
-    setEditingLan(false);
+    setEditingNet(false);
   };
 
   const handleRebuild = () => {
     if (isRebuilding || lanBlockedByPolicy) return;
     if (LAN_ENABLED && parsedLan.length > 0) {
       const problem = validateLanRules(parsedLan);
-      if (problem) { setLanErr(problem); setEditingLan(true); return; }
+      if (problem) { setLanErr(problem); setEditingNet(true); return; }
     }
     setLanErr(null);
     rebuildMut.mutate({
       ...(memChanged ? { memoryGb: effectiveMemGb } : {}),
+      ...(internetChanged ? { internet: internetDraft } : {}),
       ...(lanChanged ? { lanAllow: parsedLan } : {}),
+      ...(forgeChanged ? { forgeAccess: forgeDraft } : {}),
     });
   };
 
@@ -1553,7 +1822,7 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
 
   return (
     <View style={{ flex: 1, minHeight: 0, ...popoverWidthStyle }}>
-      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 14, gap: 12 }} keyboardShouldPersistTaps="handled">
+      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 12, gap: 10 }} keyboardShouldPersistTaps="handled">
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             <Icon name="Box" size={15} color={c.foreground} />
@@ -1631,80 +1900,57 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
           </View>
         ) : null}
 
-        {showLan ? (
-          <View style={{ gap: 8 }}>
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "500", flexShrink: 0 }}>LAN access</Text>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1 }}>
-                <Text style={{ color: lanChanged ? yellow : c.foreground, fontSize: 12, fontWeight: "600", flexShrink: 1 }} numberOfLines={1}>
-                  {lanSummary}
-                </Text>
-                {LAN_ENABLED ? (
-                  <PillButton
-                    c={c}
-                    icon={editingLan ? "ChevronUp" : "Pencil"}
-                    variant="outline"
-                    size="xs"
-                    accessibilityLabel={editingLan ? "Collapse LAN editor" : "Edit LAN access rules"}
-                    disabled={isRebuilding}
-                    onPress={() => (editingLan ? closeLanEditor() : setEditingLan(true))}
-                  />
-                ) : parsedLan.length > 0 ? (
-                  <PillButton
-                    c={c}
-                    label="Off"
-                    variant="outline"
-                    size="xs"
-                    accessibilityLabel="Clear LAN access rules"
-                    disabled={isRebuilding}
-                    onPress={() => setLanValue("")}
-                  />
-                ) : null}
-              </View>
-            </View>
-            {lanBlockedByPolicy ? (
-              <Text style={{ color: yellow, fontSize: 11 }}>
-                LAN access is disabled by host policy. Set to Off to rebuild.
+        <View style={{ gap: 8 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "500", flexShrink: 0 }}>Network</Text>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1 }}>
+              <Text style={{ color: netChanged ? yellow : c.foreground, fontSize: 12, fontWeight: "600", flexShrink: 1 }} numberOfLines={1}>
+                {netSummary}
               </Text>
-            ) : null}
-            {LAN_ENABLED && editingLan ? (
-              <View style={{ gap: 10 }}>
-                <View style={{ flexDirection: "row", gap: 6 }}>
-                  <PillButton
-                    c={c}
-                    label="Off"
-                    variant={lanDraft.trim() === "" ? "secondary" : "outline"}
-                    size="xs"
-                    disabled={isRebuilding}
-                    onPress={() => setLanValue("", true)}
-                  />
-                  <PillButton
-                    c={c}
-                    label="Private"
-                    variant={lanDraft.trim().toLowerCase() === "private" ? "secondary" : "outline"}
-                    size="xs"
-                    disabled={isRebuilding}
-                    onPress={() => setLanValue("private", true)}
-                  />
-                </View>
-                <TextInput
-                  value={lanDraft}
-                  onChangeText={(text) => setLanValue(text)}
-                  onSubmitEditing={closeLanEditor}
-                  placeholder="private | IP/CIDR[:proto[:port]]"
-                  placeholderTextColor={c.foregroundMuted}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  autoFocus
-                  returnKeyType="done"
-                  editable={!isRebuilding}
-                  style={textInputStyle(c, 12)}
-                />
-                {lanErr ? <Text style={{ color: c.statusDanger, fontSize: 11 }}>{lanErr}</Text> : null}
-              </View>
-            ) : null}
+              <PillButton
+                c={c}
+                icon={editingNet ? "ChevronUp" : "Pencil"}
+                variant="outline"
+                size="xs"
+                accessibilityLabel={editingNet ? "Collapse network editor" : "Edit network policy"}
+                disabled={isRebuilding}
+                onPress={() => (editingNet ? closeNetEditor() : setEditingNet(true))}
+              />
+            </View>
           </View>
-        ) : null}
+          {lanBlockedByPolicy ? (
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <Text style={{ color: yellow, fontSize: 11, flex: 1 }}>
+                LAN access is disabled by host policy. Set LAN to Deny to rebuild.
+              </Text>
+              <PillButton
+                c={c}
+                label="Deny LAN"
+                variant="outline"
+                size="xs"
+                accessibilityLabel="Clear LAN access rules"
+                disabled={isRebuilding}
+                onPress={() => setLanValue("")}
+              />
+            </View>
+          ) : null}
+          {editingNet ? (
+            <NetworkPolicyFields
+              c={c}
+              internet={internetDraft}
+              lanDraft={lanDraft}
+              lanErr={lanErr}
+              forgeAccess={forgeDraft}
+              hasForge={sandbox.hasForge}
+              disabled={isRebuilding}
+              mobile={layout.compact || layout.platform !== "web"}
+              onInternetChange={(next) => { dirtyRef.current = true; setInternetDraft(next); }}
+              onLanChange={setLanValue}
+              onLanSubmit={closeNetEditor}
+              onForgeChange={(next) => { dirtyRef.current = true; setForgeDraft(next); }}
+            />
+          ) : null}
+        </View>
 
         {isRunning && !isRebuilding ? (
           <View style={{ ...cardStyle(c, yellow), padding: 9, flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -1718,24 +1964,28 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
         <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>
           {"Preserves workspace data and sessions.\nResets system packages, Docker, and forwarded ports."}
         </Text>
+      </ScrollView>
 
+      <View style={{ flexShrink: 0, borderTopWidth: 1, borderTopColor: c.border, paddingHorizontal: 12, paddingVertical: 10, gap: 8 }}>
         {rebuildError ? (
-          <View style={{ ...cardStyle(c, c.statusDanger), padding: 9 }}>
+          <View style={{ ...cardStyle(c, c.statusDanger), padding: 8 }}>
             <Text style={{ color: c.statusDanger, fontSize: 12 }}>{rebuildError}</Text>
           </View>
         ) : null}
 
-        <PillButton
-          c={c}
-          icon="RefreshCw"
-          label={actionLabel}
-          variant="primary"
-          size="sm"
-          flex
-          disabled={isRebuilding || lanBlockedByPolicy}
-          onPress={handleRebuild}
-        />
-      </ScrollView>
+        <View style={{ flexDirection: "row" }}>
+          <PillButton
+            c={c}
+            icon="RefreshCw"
+            label={actionLabel}
+            variant="primary"
+            size="sm"
+            flex
+            disabled={isRebuilding || lanBlockedByPolicy}
+            onPress={handleRebuild}
+          />
+        </View>
+      </View>
     </View>
   );
 }

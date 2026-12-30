@@ -8,6 +8,7 @@ export const HTTPS_URL_RE = /^https:\/\/[A-Za-z0-9._:/-]+$/;
 
 export const projectInfoSchema = z.object({
   id: z.string(),
+  paseoProjectId: z.string().optional(),
   forge: z.string(),
   repo: z.string(),
   path: z.string(),

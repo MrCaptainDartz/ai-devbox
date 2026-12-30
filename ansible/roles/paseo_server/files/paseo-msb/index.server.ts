@@ -20,7 +20,7 @@ import {
   type LanApprovalRequest,
 } from "./shared/lan";
 import { listPortsRpc, startPortForwardRpc, stopPortForwardRpc, type PortForward } from "./shared/ports";
-import { getSandboxStatusRpc, rebuildSandboxRpc, type SandboxRebuildState, type SandboxStatus } from "./shared/sandbox";
+import { getSandboxStatusRpc, rebuildSandboxRpc, type InternetPolicy, type SandboxRebuildState, type SandboxStatus } from "./shared/sandbox";
 import {
   deleteProjectRpc,
   FORGE_RE,
@@ -87,6 +87,8 @@ interface SandboxRecord {
   branch: string;
   memoryMb?: number;
   lanAllow?: string[];
+  internet?: InternetPolicy;
+  forgeAccess?: boolean;
   state?: string;
   archived?: boolean;
   imageKey?: string;
@@ -102,7 +104,8 @@ interface SandboxRecord {
   createdAt: string;
 }
 type StateMap = Record<string, SandboxRecord>;
-interface ProjectEntry { projectId?: string; id?: string; rootPath?: string; path?: string; cwd?: string; }
+interface ProjectEntry { projectId?: string; id?: string; projectRootPath?: string; rootPath?: string; directory?: string; path?: string; cwd?: string; }
+const projectEntryPath = (p: ProjectEntry): string | undefined => p.projectRootPath ?? p.rootPath ?? p.directory ?? p.path ?? p.cwd;
 interface WorkspaceEntry { id?: string; workspaceId?: string; workspaceDirectory?: string; directory?: string; cwd?: string; path?: string; }
 interface SyncResult { project: string; ok: boolean; sha?: string; error?: string; }
 interface PendingLanRequest extends LanApprovalRequest {
@@ -317,6 +320,8 @@ async function refreshSandboxState(fresh = false): Promise<StateMap> {
           branch: item.branch,
           ...(typeof item.memoryMb === "number" && item.memoryMb > 0 ? { memoryMb: item.memoryMb } : {}),
           ...(Array.isArray(item.lanAllow) && item.lanAllow.length > 0 ? { lanAllow: item.lanAllow } : {}),
+          ...(item.internet === "inference" || item.internet === "deny" ? { internet: item.internet } : {}),
+          ...(item.forgeAccess === false ? { forgeAccess: false } : {}),
           ...(item.state ? { state: item.state } : {}),
           ...(item.archived ? { archived: true } : {}),
           ...(item.imageKey ? { imageKey: item.imageKey } : {}),
@@ -357,6 +362,21 @@ async function resolveSandbox(cwd: string | null | undefined): Promise<SandboxRe
   }
   return null;
 }
+
+function parseOptionalInternet(raw: unknown): InternetPolicy {
+  if (raw === undefined || raw === null || raw === "" || raw === "allow") return "allow";
+  if (raw === "inference" || raw === "deny") return raw;
+  throw new Error(`[paseo-msb] Invalid 'paseo-msb.internet' value '${String(raw).slice(0, 32)}' (expected 'allow', 'inference', or 'deny').`);
+}
+
+function parseOptionalForgeAccess(raw: unknown): boolean {
+  if (raw === undefined || raw === null || raw === true) return true;
+  if (raw === false) return false;
+  throw new Error("[paseo-msb] 'paseo-msb.forgeAccess' must be a boolean.");
+}
+
+const hasDeclaredForge = (record: { mode: SandboxMode; forge: string }): boolean =>
+  record.mode !== "bot" && record.forge !== "none" && record.forge !== "public";
 
 function parseOptionalLanAllow(rawRules: unknown): string[] {
   if (rawRules === undefined || rawRules === null) return [];
@@ -407,8 +427,11 @@ const sandboxMeta = (record: SandboxRecord) => ({
   sessionsDir: record.sessionsDir,
   repo: record.repo,
   branch: record.branch,
+  hasForge: hasDeclaredForge(record),
   ...(record.memoryMb ? { memoryMb: record.memoryMb } : {}),
   ...(record.lanAllow?.length ? { lanAllow: record.lanAllow } : {}),
+  ...(record.internet && record.internet !== "allow" ? { internet: record.internet } : {}),
+  ...(record.forgeAccess === false ? { forgeAccess: false } : {}),
 });
 
 const formatMemGb = (mb: number | undefined): string =>
@@ -445,6 +468,9 @@ const toSandboxStatus = (record: SandboxRecord): SandboxStatus => {
     state: record.state ?? "unknown",
     ...(record.memoryMb ? { memoryMb: record.memoryMb } : {}),
     lanAllow: record.lanAllow ?? [],
+    internet: record.internet ?? "allow",
+    hasForge: hasDeclaredForge(record),
+    forgeAccess: hasDeclaredForge(record) && record.forgeAccess !== false,
     ...(record.imageKey ? { imageKey: record.imageKey } : {}),
     ...(record.imageDigest ? { imageDigest: record.imageDigest } : {}),
     ...(record.imageBuilt ? { imageBuilt: record.imageBuilt } : {}),
@@ -478,7 +504,7 @@ async function getSandboxStatusForWorkspace(
 
 // Run rebuild asynchronously so long operations never hit Paseo's 30s plugin RPC timeout.
 async function startSandboxRebuildForWorkspace(
-  input: { workspaceId: string; memoryGb?: number; lanAllow?: string[] },
+  input: { workspaceId: string; memoryGb?: number; lanAllow?: string[]; internet?: InternetPolicy; forgeAccess?: boolean },
   callerPaseo: PluginServerContext["paseo"],
   bgPaseo: PluginServerContext["paseo"],
   isDisposed: () => boolean,
@@ -495,6 +521,17 @@ async function startSandboxRebuildForWorkspace(
     if (sandbox.mode === "bot") throw new Error("Bot microVM RAM cannot be customized.");
     const gb = parseOptionalMemoryGb(input.memoryGb);
     if (gb !== undefined) helperArgs.push("--memory-gb", String(gb));
+  }
+  if (input.internet !== undefined) {
+    helperArgs.push("--internet", parseOptionalInternet(input.internet));
+  }
+  if (input.forgeAccess !== undefined) {
+    const allowForge = parseOptionalForgeAccess(input.forgeAccess);
+    if (!hasDeclaredForge(sandbox)) {
+      if (!allowForge) throw new Error("Forge access can only be disabled on declared forge workspaces.");
+    } else {
+      helperArgs.push("--forge-access", allowForge ? "allow" : "deny");
+    }
   }
   if (input.lanAllow !== undefined) {
     if (input.lanAllow.length === 0) {
@@ -641,11 +678,12 @@ async function pickFreeForwardPort(): Promise<number> {
   const used = new Set([...activePortForwards.values()].map((p) => p.hostPort));
   for (let p = FORWARD_PORT_BASE; p < FORWARD_PORT_BASE + FORWARD_PORT_SPAN; p++) {
     if (used.has(p) || reservedForwardPorts.has(p)) continue;
+    reservedForwardPorts.add(p);
     const listening = isPortListening(p, false);
     if (listening === false || (listening === null && !(await isTcpReachable(p, 120)))) {
-      reservedForwardPorts.add(p);
       return p;
     }
+    reservedForwardPorts.delete(p);
   }
   throw new Error(`No free forward port in ${FORWARD_PORT_BASE}-${FORWARD_PORT_BASE + FORWARD_PORT_SPAN - 1}.`);
 }
@@ -763,7 +801,7 @@ async function ensureProjectId(
   if (existingProjectId) return existingProjectId;
   const target = resolve(sourcePath);
   const match = (await listProjectsSafe(paseo)).find((p) => {
-    const c = p.rootPath ?? p.path ?? p.cwd;
+    const c = projectEntryPath(p);
     return c ? resolve(c) === target : false;
   });
   if (match) return match.projectId ?? match.id;
@@ -794,11 +832,20 @@ function listImportedProjectDirs(): Array<{ id: string; forge: string; repo: str
   return dirs;
 }
 
-async function listImportedProjects() {
+async function listImportedProjects(paseo?: { projects: { list: () => Promise<unknown> } }) {
+  const byPath = new Map<string, string>();
+  if (paseo) {
+    for (const p of await listProjectsSafe(paseo)) {
+      const id = p.projectId ?? p.id;
+      const root = projectEntryPath(p);
+      if (id && root) byPath.set(resolve(root), id);
+    }
+  }
   return Promise.all(
     listImportedProjectDirs().map(async (d) => {
       const [fullSha = "", branch = ""] = (await safeHostGit(d.path, ["rev-parse", "HEAD", "--abbrev-ref", "HEAD"]).catch(() => "")).split("\n");
-      return { ...d, branch: branch.trim(), sha: fullSha.trim().slice(0, 7) };
+      const paseoProjectId = byPath.get(d.path);
+      return { ...d, ...(paseoProjectId ? { paseoProjectId } : {}), branch: branch.trim(), sha: fullSha.trim().slice(0, 7) };
     }),
   );
 }
@@ -859,7 +906,7 @@ async function runDeleteProject(
   if (destroyed > 0) await refreshSandboxState(true);
   if (destroyErrors.length > 0) throw new Error(`Failed to destroy sandbox(es) before removing project: ${destroyErrors.join("; ")}`);
   const match = (await listProjectsSafe(paseo)).find((p) => {
-    const c = p.rootPath ?? p.path ?? p.cwd;
+    const c = projectEntryPath(p);
     return c ? resolve(c) === target : false;
   });
   const projectId = match?.projectId ?? match?.id ?? null;
@@ -995,7 +1042,7 @@ async function reconcileDeletedPluginBots(isDisposed: () => boolean, force = fal
 async function createWorkerWorkspace(
   paseo: { workspaces: { create: (opts: Parameters<PluginServerContext["paseo"]["workspaces"]["create"]>[0]) => ReturnType<PluginServerContext["paseo"]["workspaces"]["create"]> } },
   sourcePath: string,
-  input: { branch?: string; baseBranch?: string; title?: string; memoryGb?: number },
+  input: { branch?: string; baseBranch?: string; title?: string; memoryGb?: number; internet?: InternetPolicy; forgeAccess?: boolean },
   lanAllow: string[] = [],
 ) {
   const ws = await paseo.workspaces.create({
@@ -1009,10 +1056,12 @@ async function createWorkerWorkspace(
     metadata: {
       "paseo-msb.profile": "worker",
       ...(input.memoryGb && input.memoryGb !== WORKER_MEMORY_DEFAULT_GB ? { "paseo-msb.memoryGb": input.memoryGb } : {}),
+      ...(input.internet && input.internet !== "allow" ? { "paseo-msb.internet": input.internet } : {}),
+      ...(input.forgeAccess === false ? { "paseo-msb.forgeAccess": false } : {}),
       ...(lanAllow.length ? { "paseo-msb.lanAllow": lanAllow } : {}),
     },
   });
-  const meta = (ws.metadata?.["paseo-msb"] as { instance?: string; branch?: string; repo?: string; memoryMb?: number; lanAllow?: string[] } | undefined) ?? {};
+  const meta = (ws.metadata?.["paseo-msb"] as { instance?: string; branch?: string; repo?: string; memoryMb?: number; lanAllow?: string[]; internet?: InternetPolicy; forgeAccess?: boolean } | undefined) ?? {};
   return {
     workspaceId: ws.id,
     projectId: ws.projectId,
@@ -1023,6 +1072,8 @@ async function createWorkerWorkspace(
     branch: meta.branch ?? input.branch ?? null,
     repo: meta.repo ?? null,
     ...(meta.memoryMb ? { memoryMb: meta.memoryMb } : {}),
+    ...(meta.internet && meta.internet !== "allow" ? { internet: meta.internet } : {}),
+    ...(meta.forgeAccess === false ? { forgeAccess: false } : {}),
     ...(meta.lanAllow?.length ? { lanAllow: meta.lanAllow } : {}),
   };
 }
@@ -1067,7 +1118,10 @@ const syncProjectsTool = defineAgentTool({
 const WORKER_MEMORY_OPTIONS = WORKER_MEMORY_PRESETS_GB.map((gb) => `${gb}G`) as [string, ...string[]];
 const HIGHER_MEMORY_LABELS = WORKER_MEMORY_PRESETS_GB.slice(1).map((gb) => `'${gb}G'`);
 
-const createWorkspaceTool = defineAgentTool({
+const INTERNET_RANK: Record<InternetPolicy, number> = { deny: 0, inference: 1, allow: 2 };
+
+function makeCreateWorkspaceTool(parentInternet: InternetPolicy, parentForgeAccess: boolean) {
+  return defineAgentTool({
   name: "devbox_create_workspace",
   title: "Create Devbox MicroVM Workspace",
   description: LAN_ENABLED
@@ -1089,14 +1143,37 @@ const createWorkspaceTool = defineAgentTool({
     lanAllow: z
       .array(z.string().trim().min(1)).max(16).optional()
       .describe("Optional RFC1918 LAN allow rules (omit or [] for no LAN): 'private' or IP/CIDR, optionally with ':icmp' / ':icmpv4' / ':tcp' / ':udp' or ':(tcp|udp):<port[-port]>'. Triggers operator approval when non-empty."),
+    internet: z
+      .enum(["allow", "inference", "deny"]).optional()
+      .describe("Optional Internet egress policy (defaults to this workspace's policy and cannot exceed it). 'inference' blocks public internet while keeping AI inference endpoints allowed; 'deny' blocks all internet & cloud agents (local host:4000 inference only)."),
+    forgeAccess: z
+      .boolean().optional()
+      .describe("Optional forge access on declared forge repos (defaults to this workspace's policy and cannot be enabled when blocked here). Set false to block git-broker and forge API inside the microVM after cloning."),
     reason: z.string().trim().min(3).max(400).optional().describe("Short explanation of why LAN access is needed (required when lanAllow is non-empty; displayed to the operator)."),
   }),
   async execute(input, { agent, paseo, notifications, signal }) {
     const resolved = resolveImportedProject(input.project);
     if ("error" in resolved) return { isError: true, text: resolved.error };
+    const effectiveInternet: InternetPolicy = input.internet ?? parentInternet;
+    if (INTERNET_RANK[effectiveInternet] > INTERNET_RANK[parentInternet]) {
+      return {
+        isError: true,
+        text: `Refused internet='${effectiveInternet}': child Workers cannot exceed this workspace's internet policy ('${parentInternet}').`,
+      };
+    }
+    const effectiveForgeAccess = input.forgeAccess ?? parentForgeAccess;
+    if (effectiveForgeAccess && !parentForgeAccess) {
+      return {
+        isError: true,
+        text: "Refused forgeAccess=true: child Workers cannot enable forge access when this workspace has Forge: Deny.",
+      };
+    }
     const rawMem = (input as { memory?: string }).memory;
     const memoryGb = rawMem ? Number.parseInt(rawMem, 10) : undefined;
-    const createOpts = { branch: input.branch, baseBranch: input.baseBranch, title: input.title, memoryGb };
+    const createOpts = {
+      branch: input.branch, baseBranch: input.baseBranch, title: input.title,
+      memoryGb, internet: effectiveInternet, forgeAccess: effectiveForgeAccess,
+    };
 
     let approvedLan: string[] | undefined;
     const proposedRules = input.lanAllow ? normalizeLanRules(input.lanAllow) : [];
@@ -1149,28 +1226,34 @@ const createWorkspaceTool = defineAgentTool({
       const effectiveLan = approvedLan ? (result.lanAllow ?? approvedLan) : undefined;
       const prefix = effectiveLan ? "Approved and created worker" : "Created isolated worker";
       const lanPart = effectiveLan ? `, lanAllow=${effectiveLan.join(", ")}` : "";
+      const netPart = result.internet ? `, internet=${result.internet}` : "";
+      const forgePart = result.forgeAccess === false ? ", forgeAccess=deny" : "";
       return {
-        text: `${prefix} microVM workspace ${result.workspaceId} (branch=${result.branch ?? "auto"}, ram=${formatMemGb(result.memoryMb)}${lanPart}, directory=${result.directory ?? "?"}). Launch an agent inside it with create_agent({ workspaceId: "${result.workspaceId}", title: "...", provider: "${DEFAULT_WORKER_PROVIDER}", initialPrompt: "..." }).`,
+        text: `${prefix} microVM workspace ${result.workspaceId} (branch=${result.branch ?? "auto"}, ram=${formatMemGb(result.memoryMb)}${netPart}${forgePart}${lanPart}, directory=${result.directory ?? "?"}). Launch an agent inside it with create_agent({ workspaceId: "${result.workspaceId}", title: "...", provider: "${DEFAULT_WORKER_PROVIDER}", initialPrompt: "..." }).`,
         structuredContent: effectiveLan ? { ...result, lanAllow: effectiveLan } : result,
       };
     } catch (err) {
       return { isError: true, text: `devbox_create_workspace failed: ${errMsg(err)}` };
     }
   },
-});
+  });
+}
 
 async function createAndRecordSandbox(
   helperArgs: string[],
-  defaults: { instance: string; mode: SandboxMode; forge: string; repo: string; url?: string; branch: string; lanAllow: string[] },
+  defaults: { instance: string; mode: SandboxMode; forge: string; repo: string; url?: string; branch: string; lanAllow: string[]; internet: InternetPolicy; forgeAccess: boolean },
 ): Promise<SandboxRecord> {
   const created = JSON.parse(await runHelper(helperArgs, 28_000)) as {
     instance?: string; mode?: SandboxMode; url?: string; memoryMb?: number; lanAllow?: string[];
+    internet?: InternetPolicy; forgeAccess?: boolean;
     imageKey?: string; imageDigest?: string; imageBuilt?: string; specHash?: string;
     projectRoot: string; sessionsDir?: string; connection: { port: number };
   };
   const projectRoot = resolve(created.projectRoot);
   const url = created.url || defaults.url;
   const effectiveLan = created.lanAllow?.length ? created.lanAllow : defaults.lanAllow;
+  const effectiveInternet = created.internet ?? defaults.internet;
+  const effectiveForgeAccess = created.forgeAccess !== undefined ? created.forgeAccess : defaults.forgeAccess;
   const record: SandboxRecord = {
     instance: created.instance ?? defaults.instance,
     mode: created.mode ?? defaults.mode,
@@ -1183,6 +1266,8 @@ async function createAndRecordSandbox(
     branch: defaults.branch,
     ...(created.memoryMb ? { memoryMb: created.memoryMb } : {}),
     ...(effectiveLan.length ? { lanAllow: effectiveLan } : {}),
+    ...(effectiveInternet !== "allow" ? { internet: effectiveInternet } : {}),
+    ...(effectiveForgeAccess === false ? { forgeAccess: false } : {}),
     ...(created.imageKey ? { imageKey: created.imageKey } : {}),
     ...(created.imageDigest ? { imageDigest: created.imageDigest } : {}),
     ...(created.imageBuilt ? { imageBuilt: created.imageBuilt } : {}),
@@ -1203,7 +1288,7 @@ export default function contribute(server: PluginServerContext) {
   void refreshSandboxState();
 
   const disposers: Array<() => void> = [
-    server.handle(listProjectsRpc, async () => ({ forges: readForges().map((f) => f.name), projects: await listImportedProjects() })),
+    server.handle(listProjectsRpc, async (_input, { paseo }) => ({ forges: readForges().map((f) => f.name), projects: await listImportedProjects(paseo) })),
     server.handle(importProjectRpc, async (input, { paseo }) => runImport(input, paseo)),
     server.handle(syncProjectsRpc, async (input) => ({ results: await runSync(input.project) })),
     server.handle(deleteProjectRpc, async (input, { paseo }) => runDeleteProject(input.project, paseo)),
@@ -1254,14 +1339,16 @@ export default function contribute(server: PluginServerContext) {
         const mode: "worker" | "full" = rawProfile === "full" ? "full" : "worker";
         const memoryGb = parseOptionalMemoryGb(request.metadata?.["paseo-msb.memoryGb"]);
         const lanAllow = parseOptionalLanAllow(request.metadata?.["paseo-msb.lanAllow"]);
+        const internet = parseOptionalInternet(request.metadata?.["paseo-msb.internet"]);
         const instance = makeInstanceSlug(mode, lanAllow.length > 0);
         const record = await createAndRecordSandbox(
           [
             "create", "--mode", mode, "--scratch", "--instance", instance,
             ...memoryCliArgs(memoryGb),
+            ...(internet !== "allow" ? ["--internet", internet] : []),
             ...lanAllow.flatMap((r) => ["--lan-allow", r]),
           ],
-          { instance, mode, forge: "none", repo: "_scratch/ws", branch: "scratch", lanAllow },
+          { instance, mode, forge: "none", repo: "_scratch/ws", branch: "scratch", lanAllow, internet, forgeAccess: true },
         );
         // Path lies under ~/.paseo/workspaces -> _scratch so Paseo keeps projectId=null without managing host rm.
         return {
@@ -1293,7 +1380,7 @@ export default function contribute(server: PluginServerContext) {
           sourcePath = resolve(request.source.cwd);
         } else if (projectId) {
           const match = (await listProjectsSafe(paseo)).find((p) => (p.projectId ?? p.id) === projectId);
-          const matchPath = match?.rootPath ?? match?.path ?? match?.cwd;
+          const matchPath = match ? projectEntryPath(match) : undefined;
           sourcePath = matchPath ? resolve(matchPath) : null;
         }
       } else {
@@ -1325,12 +1412,15 @@ export default function contribute(server: PluginServerContext) {
 
       const memoryGb = effectiveMode === "bot" ? undefined : parseOptionalMemoryGb(request.metadata?.["paseo-msb.memoryGb"]);
       const lanAllow = parseOptionalLanAllow(request.metadata?.["paseo-msb.lanAllow"]);
+      const internet = parseOptionalInternet(request.metadata?.["paseo-msb.internet"]);
+      const requestedForgeAccess = parseOptionalForgeAccess(request.metadata?.["paseo-msb.forgeAccess"]);
 
       if (!parentSandbox) projectId = await ensureProjectId(paseo, sourcePath, projectId);
       const instance = makeInstanceSlug(effectiveMode, lanAllow.length > 0);
 
       let helperArgs: string[];
       let recordForge: string, recordRepo: string, recordBranch: string, recordUrl = "";
+      let effectiveForgeAccess = true;
 
       if (effectiveMode === "bot") {
         recordForge = "none";
@@ -1338,6 +1428,7 @@ export default function contribute(server: PluginServerContext) {
         recordBranch = sanitizeBranch(requestedBranch ?? request.title, `bot-${instance}`);
         helperArgs = [
           "create", "--mode", "bot", "--repo", recordRepo, "--branch", recordBranch, "--instance", instance,
+          ...(internet !== "allow" ? ["--internet", internet] : []),
           ...(pluginBotName ? ["--bot-name", pluginBotName] : []),
           ...lanAllow.flatMap((r) => ["--lan-allow", r]),
         ];
@@ -1383,9 +1474,12 @@ export default function contribute(server: PluginServerContext) {
         recordRepo = parsedOrigin.label;
         recordUrl = parsedOrigin.url ?? "";
         recordBranch = sanitizeBranch(requestedBranch ?? request.title, `task-${instance}`);
+        effectiveForgeAccess = recordForge !== "public" && recordForge !== "none" ? requestedForgeAccess : true;
         helperArgs = [
           "create", "--mode", effectiveMode, "--forge", parsedOrigin.forge, "--branch", recordBranch, "--instance", instance,
           ...memoryCliArgs(memoryGb),
+          ...(internet !== "allow" ? ["--internet", internet] : []),
+          ...(effectiveForgeAccess === false ? ["--forge-access", "deny"] : []),
           ...lanAllow.flatMap((r) => ["--lan-allow", r]),
           ...(parsedOrigin.repo ? ["--repo", parsedOrigin.repo] : parsedOrigin.url ? ["--url", parsedOrigin.url] : []),
           ...(sha && /^[0-9a-f]{7,40}$/.test(sha) ? ["--sha", sha] : []),
@@ -1393,13 +1487,15 @@ export default function contribute(server: PluginServerContext) {
       }
 
       const record = await createAndRecordSandbox(helperArgs, {
-        instance, mode: effectiveMode, forge: recordForge, repo: recordRepo, url: recordUrl, branch: recordBranch, lanAllow,
+        instance, mode: effectiveMode, forge: recordForge, repo: recordRepo, url: recordUrl, branch: recordBranch, lanAllow, internet, forgeAccess: effectiveForgeAccess,
       });
 
+      const nextMeta: Record<string, unknown> = { ...(request.metadata ?? {}), "paseo-msb": sandboxMeta(record) };
+      if (!hasDeclaredForge(record)) delete nextMeta["paseo-msb.forgeAccess"];
       return {
         ...request,
         source: { kind: "directory" as const, path: record.projectRoot, ...(projectId ? { projectId } : {}) },
-        metadata: { ...(request.metadata ?? {}), "paseo-msb": sandboxMeta(record) },
+        metadata: nextMeta,
       };
     }),
 
@@ -1439,10 +1535,14 @@ export default function contribute(server: PluginServerContext) {
             "Full Access microVM for this workspace: you have full read/write + Git + Docker access here (other repos are not mounted under /projects).",
             `Work directly in /workspace, spawn subagents in this same workspace by omitting workspaceId in create_agent({ title, provider: '${DEFAULT_WORKER_PROVIDER}', initialPrompt })${otherModelsHint} (great for parallel non-Git tasks on shared /workspace files), or for Git repos ${delegateHint}`,
           ].join(" ");
+      const parentInternet = live.internet ?? "allow";
+      const parentForgeAccess = hasDeclaredForge(live) ? live.forgeAccess !== false : true;
+      const allowHostGitTools = parentInternet !== "deny" && parentForgeAccess;
+      const createTool = makeCreateWorkspaceTool(parentInternet, parentForgeAccess);
       return {
         ...request,
         wrap,
-        tools: [...(request.tools ?? []), importProjectTool, syncProjectsTool, createWorkspaceTool],
+        tools: [...(request.tools ?? []), ...(allowHostGitTools ? [importProjectTool, syncProjectsTool] : []), createTool],
         appendSystemPrompt: [...(request.appendSystemPrompt ?? []), prompt],
       };
     }),

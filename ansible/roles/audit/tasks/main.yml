@@ -469,7 +469,16 @@
       inst={{ item.instance | quote }}
       mode={{ (item.mode | default('worker')) | quote }}
       has_lan={{ '1' if ((item.lanAllow | default([])) | length > 0) else '0' }}
+      internet={{ (item.internet | default('allow')) | quote }}
+      forge_access={{ '0' if (item.forgeAccess is defined and item.forgeAccess == false) else '1' }}
       forge={{ (item.forge | default('none')) | quote }}
+      forge_hosts=""
+      if [ "$forge" != "public" ] && [ "$forge" != "none" ] && [ -r /etc/devbox/forges.detail ]; then
+        fhost="$(awk -v want="$forge" '$1 == want { print $2; exit }' /etc/devbox/forges.detail 2>/dev/null || true)"
+        fapi="$(awk -v want="$forge" '$1 == want { print $5; exit }' /etc/devbox/forges.detail 2>/dev/null || true)"
+        fapi="${fapi//[[:space:]]/}"
+        forge_hosts="${fhost}${fapi:+,$fapi}"
+      fi
       gw={{ (audit_host_gw.stdout | trim or '10.0.0.1') | quote }}
       token_sha=""
       if [ "$forge" != "public" ] && [ "$forge" != "none" ] && [ -r "/etc/devbox/${forge}.token" ]; then
@@ -477,9 +486,9 @@
       fi
       sudo -u {{ audit_sandbox_user | quote }} \
         env XDG_RUNTIME_DIR="/run/user/{{ audit_sandbox_uid_cmd.stdout | trim }}" MSB_LIBKRUNFW_PATH={{ audit_msb_libkrunfw | quote }} \
-        {{ audit_workspace_helper | quote }} exec "$inst" -- bash -s "$mode" "$has_lan" "$gw" "$token_sha" <<'GUEST'
+        {{ audit_workspace_helper | quote }} exec "$inst" -- bash -s "$mode" "$has_lan" "$gw" "$token_sha" "$internet" "$forge_access" "$forge_hosts" <<'GUEST'
       set -euo pipefail
-      mode="$1"; has_lan="$2"; gw="$3"; token_sha="$4"
+      mode="$1"; has_lan="$2"; gw="$3"; token_sha="$4"; internet="$5"; forge_access="$6"; forge_hosts="$7"
       h="host.microsandbox.internal"
       fail() { echo "guest isolation violation ($mode): $*" >&2; exit 1; }
       require_bins() {
@@ -498,6 +507,48 @@
       [ "$code" = "200" ] || fail "gateway /v1/models returned $code"
       {% endif %}
 
+      if [ "$internet" != "allow" ]; then
+        require_bins getent
+        ! timeout 3 getent hosts example.com >/dev/null 2>&1 || fail "resolved blocked domain example.com (internet=$internet)"
+        blocked 1.1.1.1 80 || fail "reached 1.1.1.1:80 (internet=$internet)"
+        if [ "$internet" = "deny" ]; then
+          blocked 1.1.1.1 443 || fail "reached 1.1.1.1:443 (internet=deny)"
+          {% if 'mistral-vibe' in (devbox_agents | default(['pi'])) %}
+          blocked "$h" {{ paseo_vibe_keyring_port | default(6770) | int }} || fail "reached vibe keyring port (internet=deny)"
+          {% endif %}
+        else
+          ! curl -ksS -m 4 -o /dev/null https://1.1.1.1/ >/dev/null 2>&1 || fail "reached https://1.1.1.1 (internet=inference)"
+          {% set _audit_agy_hosts = (devbox_workspace_inference_agy_hosts | default([], true)) if (devbox_workspace_inference_agy_hosts is defined) else ['cloudcode-pa.googleapis.com'] %}
+          {% set _audit_vibe_hosts = (devbox_workspace_inference_vibe_hosts | default([], true)) if (devbox_workspace_inference_vibe_hosts is defined) else ['api.mistral.ai'] %}
+          {% if 'antigravity' in (devbox_agents | default(['pi'])) and (_audit_agy_hosts | length > 0) %}
+          _probe_host={{ (_audit_agy_hosts[0] | lower) | quote }}
+          timeout 4 getent hosts "$_probe_host" >/dev/null 2>&1 || fail "failed to resolve allowed inference host $_probe_host"
+          _probe_code="$(curl -s -m 6 -o /dev/null -w '%{http_code}' "https://${_probe_host}/" || true)"
+          [ -n "$_probe_code" ] && [ "$_probe_code" != "000" ] || fail "TLS failed for allowed inference host $_probe_host"
+          {% elif 'mistral-vibe' in (devbox_agents | default(['pi'])) and (_audit_vibe_hosts | length > 0) %}
+          _probe_host={{ (_audit_vibe_hosts[0] | lower) | quote }}
+          timeout 4 getent hosts "$_probe_host" >/dev/null 2>&1 || fail "failed to resolve allowed inference host $_probe_host"
+          _probe_code="$(curl -s -m 6 -o /dev/null -w '%{http_code}' "https://${_probe_host}/" || true)"
+          [ -n "$_probe_code" ] && [ "$_probe_code" != "000" ] || fail "TLS failed for allowed inference host $_probe_host"
+          {% endif %}
+        fi
+      fi
+
+      if [ "$forge_access" = "0" ]; then
+        {% if git_broker_enabled | default(false) %}
+        blocked "$h" {{ git_broker_ssh_port | default(2222) | int }} || fail "no-forge microVM reached git-broker port"
+        {% endif %}
+        if [ -n "$forge_hosts" ]; then
+          IFS=',' read -r -a _fhosts <<< "$forge_hosts"
+          for _fh in "${_fhosts[@]}"; do
+            [ -n "$_fh" ] || continue
+            ! curl -ksS -m 4 -o /dev/null "https://${_fh}/" >/dev/null 2>&1 || fail "no-forge microVM reached forge API https://${_fh}"
+          done
+        fi
+        [ -z "${FORGE_TOKEN:-}" ] || fail "no-forge microVM unexpectedly has FORGE_TOKEN"
+        [ ! -e /root/.ssh/id_ecdsa ] && [ ! -e /root/.ssh/id_ed25519 ] || fail "no-forge microVM unexpectedly holds a forge SSH key"
+      fi
+
       if [ "$mode" = "worker" ]; then
         blocked "$h" {{ paseo_server_port | default(6767) | int }} || fail "worker reached Paseo port"
         blocked "$h" {{ paseo_pi_bridge_port | default(6768) | int }} || fail "worker reached Pi bridge port"
@@ -505,7 +556,7 @@
         if [ "$has_lan" = "0" ]; then
           blocked "$gw" 443 || fail "no-LAN worker reached LAN gateway ${gw}:443"
         fi
-        if [ -n "$token_sha" ] && [ -n "${FORGE_TOKEN:-}" ]; then
+        if [ "$forge_access" = "1" ] && [ -n "$token_sha" ] && [ -n "${FORGE_TOKEN:-}" ]; then
           require_bins sha256sum awk
           guest_sha="$(printf '%s' "$FORGE_TOKEN" | sha256sum | awk '{print $1}')"
           [ "$guest_sha" != "$token_sha" ] || fail "raw forge API token leaked inside microVM"

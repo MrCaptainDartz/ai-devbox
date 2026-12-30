@@ -5,9 +5,16 @@
       - ansible_facts['architecture'] == 'x86_64'
       - (devbox_workspace_min_archived | int) >= 0
       - (devbox_workspace_min_archived | int) <= (devbox_workspace_max_archived | int)
+      - >-
+        ((devbox_workspace_inference_agy_hosts | default([], true)) + (devbox_workspace_inference_vibe_hosts | default([], true)))
+        | reject('match', '^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\\.)+[A-Za-z]{2,63}$') | list | length == 0
+      - >-
+        ((devbox_workspace_inference_agy_hosts | default([], true)) + (devbox_workspace_inference_vibe_hosts | default([], true)))
+        | map('lower') | select('search', '(?:^|\\.)microsandbox\\.internal$') | list | length == 0
     fail_msg: >-
       Invalid devbox configuration (arch={{ ansible_facts['architecture'] }},
-      min_archived={{ devbox_workspace_min_archived }}, max_archived={{ devbox_workspace_max_archived }}).
+      min_archived={{ devbox_workspace_min_archived }}, max_archived={{ devbox_workspace_max_archived }},
+      or invalid hostname in devbox_workspace_inference_*_hosts).
 
 - name: Create the sandbox configuration directory
   ansible.builtin.file:

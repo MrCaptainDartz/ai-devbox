@@ -35,6 +35,24 @@ devbox_workspace_max_archived: 40
 devbox_workspace_min_archived: 4
 devbox_workspace_idle_stop_hours: 4
 devbox_workspace_lan_enabled: true
+# Cloud endpoints allowed over :443 when a workspace uses `--internet inference` (overridable in all.yml).
+devbox_workspace_inference_agy_hosts:
+  - cloudcode-pa.googleapis.com
+  - daily-cloudcode-pa.googleapis.com
+  - aicode.googleapis.com
+  - aicode-webchannel.googleapis.com
+  - businessaicode.googleapis.com
+  - generativelanguage.googleapis.com
+  - aiplatform.googleapis.com
+  - oauth2.googleapis.com
+  - accounts.google.com
+  - play.googleapis.com
+devbox_workspace_inference_vibe_hosts:
+  - api.mistral.ai
+  - api.eu.mistral.ai
+  - api.us.mistral.ai
+  - auth.mistral.ai
+  - console.mistral.ai
 paseo_bots_plugin_enabled: false
 paseo_bots_relay_port: 6769
 paseo_pi_bridge_port: 6768

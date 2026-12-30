@@ -1,6 +1,9 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
+export const internetPolicySchema = z.enum(["allow", "inference", "deny"]);
+export type InternetPolicy = z.infer<typeof internetPolicySchema>;
+
 export const sandboxRebuildStateSchema = z.object({
   status: z.enum(["running", "succeeded", "failed"]),
   startedAt: z.string(),
@@ -16,6 +19,9 @@ export const sandboxStatusSchema = z.object({
   state: z.string(),
   memoryMb: z.number().int().positive().optional(),
   lanAllow: z.array(z.string()),
+  internet: internetPolicySchema,
+  hasForge: z.boolean(),
+  forgeAccess: z.boolean(),
   imageKey: z.string().optional(),
   imageDigest: z.string().optional(),
   imageBuilt: z.string().optional(),
@@ -47,6 +53,8 @@ export const rebuildSandboxRpc = defineRpc({
     workspaceId: z.string().min(1),
     memoryGb: z.number().int().positive().optional(),
     lanAllow: z.array(z.string()).optional(),
+    internet: internetPolicySchema.optional(),
+    forgeAccess: z.boolean().optional(),
   }),
   output: z.object({ sandbox: sandboxStatusSchema }),
 });

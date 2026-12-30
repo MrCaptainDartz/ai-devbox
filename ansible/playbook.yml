@@ -117,14 +117,34 @@
       loop: "{{ active_aux_ports }}"
       tags: [always]
 
-    - name: Pre-flight check that paseo_server_direct_cidrs entries are valid non-wildcard IPv4 CIDRs
-      ansible.builtin.assert:
-        that:
-          - item is string
-          - item is match('^([0-9]{1,3}(\.[0-9]{1,3}){3}/([89]|[12][0-9]|3[0-2]))$')
-          - not (item is match('^0\.'))
-        fail_msg: "Invalid paseo_server_direct_cidrs entry '{{ item }}': must be an IPv4 CIDR (/8../32, never 0.0.0.0/0 or IPv6)."
-      loop: "{{ paseo_server_direct_cidrs | default([], true) }}"
+    - name: Pre-flight check that direct CIDR lists contain valid canonical IPv4 CIDRs (/8../32)
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -c
+          - |
+            import ipaddress, json, sys
+            name, entries = sys.argv[1], json.loads(sys.argv[2])
+            if not isinstance(entries, list):
+                sys.stderr.write(f"{name} must be a list\n"); sys.exit(1)
+            for raw in entries:
+                if not isinstance(raw, str) or "/" not in raw:
+                    sys.stderr.write(f"Invalid {name} entry {raw!r}: expected canonical IPv4 CIDR (/8../32)\n"); sys.exit(1)
+                try:
+                    net = ipaddress.IPv4Network(raw, strict=True)
+                except ValueError as exc:
+                    sys.stderr.write(f"Invalid {name} entry {raw!r}: {exc}\n"); sys.exit(1)
+                if net.prefixlen < 8 or net.network_address.packed[0] == 0:
+                    sys.stderr.write(f"Invalid {name} entry {raw!r}: must be /8../32 and never 0.0.0.0/0\n"); sys.exit(1)
+          - "{{ item.name }}"
+          - "{{ item.cidrs | to_json }}"
+      loop:
+        - { name: paseo_server_direct_cidrs, cidrs: "{{ paseo_server_direct_cidrs | default([], true) }}" }
+        - { name: devbox_workspace_preview_direct_cidrs, cidrs: "{{ devbox_workspace_preview_direct_cidrs | default([], true) }}" }
+      loop_control:
+        label: "{{ item.name }}"
+      changed_when: false
+      check_mode: false
       tags: [always]
 
     - name: Pre-flight check that paseo_extra_plugins entries are valid

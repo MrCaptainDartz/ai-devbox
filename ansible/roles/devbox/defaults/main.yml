@@ -54,9 +54,12 @@ devbox_git_user_email: "devbox-agent@local"
 devbox_workspace_ssh_host: "127.0.0.1"
 devbox_workspace_ssh_port_base: 2300
 devbox_workspace_ssh_port_span: 100
-# Loopback-only HTTP preview ports forwarded into Workers for Paseo's built-in browser.
+# Preview port range (loopback HTTP for Paseo; optional LAN HTTPS on the same port when direct CIDRs are set).
 devbox_workspace_preview_port_base: 2400
 devbox_workspace_preview_port_span: 100
+devbox_workspace_preview_direct_cidrs: []
+devbox_workspace_preview_tls_ip: ""
+devbox_workspace_preview_ca_output_file: "{{ playbook_dir }}/output/devbox-preview-ca.crt"
 devbox_relay_key_helper: /usr/local/sbin/devbox-relay-key
 
 devbox_shared_group: "{{ sandbox_user_shared_group | default('devbox-paseo') }}"

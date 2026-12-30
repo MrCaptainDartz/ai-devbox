@@ -16,6 +16,8 @@ LOCK_FILE="$ROOT/.lock"
 SSH_HOST={{ devbox_workspace_ssh_host | quote }}
 BASE={{ devbox_workspace_ssh_port_base }}
 SPAN={{ devbox_workspace_ssh_port_span }}
+PREVIEW_PORT_BASE={{ devbox_workspace_preview_port_base | default(2400) | int }}
+PREVIEW_PORT_SPAN={{ devbox_workspace_preview_port_span | default(100) | int }}
 ROOT_DISK_GB={{ devbox_workspace_root_disk_gb | int }}
 DOCKER_GB={{ devbox_workspace_docker_disk_gb | int }}
 CPUS={{ devbox_workspace_cpus | int }}
@@ -614,6 +616,11 @@ CONF
 
   if [ -n "${lan_allow[0]:-}" ]; then
     local r suffix
+    if [ "$PREVIEW_PORT_SPAN" -gt 0 ]; then
+      local preview_range="$PREVIEW_PORT_BASE-$((PREVIEW_PORT_BASE + PREVIEW_PORT_SPAN - 1))"
+      [ "$PREVIEW_PORT_SPAN" -eq 1 ] && preview_range="$PREVIEW_PORT_BASE"
+      rules="deny@host:tcp:$preview_range,deny@private:tcp:$preview_range,$rules"
+    fi
     if [ "$mode" = "worker" ]; then
       # Block Worker (LAN) from reaching Paseo, bots relay, or Pi tool bridge on gateway or host LAN IPs.
       rules="deny@host:tcp:$PASEO_PORT,deny@private:tcp:$PASEO_PORT,deny@host:tcp:$BOTS_RELAY_PORT,deny@private:tcp:$BOTS_RELAY_PORT,$rules"

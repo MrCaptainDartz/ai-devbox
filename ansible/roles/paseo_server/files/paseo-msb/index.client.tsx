@@ -25,7 +25,7 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState, useCallback, type ReactNode } from "react";
-import { KeyboardAvoidingView, Modal as RNModal, Platform, Pressable, Text, useWindowDimensions, View } from "react-native";
+import { KeyboardAvoidingView, Linking, Modal as RNModal, Platform, Pressable, Text, useWindowDimensions, View } from "react-native";
 import { BOTS_PLUGIN_ROOTS, LAN_ENABLED, WORK_ROOT, WORKER_MEMORY_DEFAULT_GB, WORKER_MEMORY_PRESETS_GB } from "./shared/config";
 import { sanitizeBranchName } from "./shared/git";
 import { listLanRequestsRpc, parseLanRules, resolveLanRequestRpc, validateLanRules, type LanApprovalRequest } from "./shared/lan";
@@ -900,9 +900,8 @@ function PreviewPanel({ workspaceId, host, theme, navigation }: PluginWorkspaceP
   const startMut = useMutation({
     mutationFn: (guestPort: number) => startPreview({ workspaceId, guestPort }),
     onSuccess: ({ preview }) => {
-      toast.show(`Forwarding :${preview.guestPort} → ${preview.url}`, { variant: "success" });
+      toast.show(`Forwarding :${preview.guestPort} → ${preview.externalUrl ?? preview.url}`, { variant: "success" });
       void queryClient.invalidateQueries({ queryKey });
-      navigation?.openBrowser?.({ url: preview.url, workspaceId, serverId: host.id });
     },
     onError: (err) => toast.error(errMsg(err)),
   });
@@ -966,41 +965,60 @@ function PreviewPanel({ workspaceId, host, theme, navigation }: PluginWorkspaceP
 
         <View style={{ gap: 8 }}>
           <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "500" }}>Active previews ({previews.length})</Text>
-          <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>
-            Closing the Browser tab or Desktop does not stop a tunnel. Stop it here when done; an active preview keeps its worker awake.
-          </Text>
           {previews.length === 0 ? (
             <View style={cardStyle(c)}>
               <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
-                Start a dev server inside the microVM (binding 127.0.0.1 or 0.0.0.0), then forward its port here to open it in Paseo's Browser tab.
+                Start a dev server inside the microVM (binding 127.0.0.1 or 0.0.0.0), then forward its port here.
               </Text>
             </View>
           ) : (
-            previews.map((item) => (
-              <View key={item.id} style={{ ...cardStyle(c), padding: 10, gap: 8 }}>
-                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-                  <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}>{item.url}</Text>
-                  <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>guest :{item.guestPort}</Text>
+            previews.map((item) => {
+              const displayUrl = item.externalUrl ?? item.url;
+              return (
+                <View key={item.id} style={{ ...cardStyle(c), padding: 10, gap: 8 }}>
+                  <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1 }}>
+                      <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "600", flexShrink: 1 }} numberOfLines={1}>{displayUrl}</Text>
+                      <PillButton
+                        c={c}
+                        icon="Copy"
+                        variant="outline"
+                        size="xs"
+                        accessibilityLabel={`Copy ${displayUrl}`}
+                        onPress={async () => {
+                          try { await copyText(displayUrl); toast.show(`Copied ${displayUrl}`, { variant: "info" }); }
+                          catch { toast.error("Could not copy URL"); }
+                        }}
+                      />
+                    </View>
+                    <Text style={{ color: c.foregroundMuted, fontSize: 12, flexShrink: 0 }}>guest :{item.guestPort}</Text>
+                  </View>
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                    {navigation?.openBrowser ? (
+                      <PillButton c={c} icon="Globe" label="Open" accessibilityLabel="Open in Paseo Browser" variant="primary" size="xs" onPress={() => navigation.openBrowser?.({ url: item.url, workspaceId, serverId: host.id })} />
+                    ) : null}
+                    {item.externalUrl ? (
+                      <PillButton
+                        c={c}
+                        icon="ExternalLink"
+                        label="Browser"
+                        accessibilityLabel="Open in system browser"
+                        variant="secondary"
+                        size="xs"
+                        onPress={() => {
+                          try {
+                            void Linking.openURL(item.externalUrl!).catch(() => toast.error("Could not open external URL"));
+                          } catch {
+                            toast.error("Could not open external URL");
+                          }
+                        }}
+                      />
+                    ) : null}
+                    <PillButton c={c} icon="Square" label="Stop" variant="dangerText" size="xs" disabled={stopMut.isPending} onPress={() => stopMut.mutate(item.id)} />
+                  </View>
                 </View>
-                <View style={{ flexDirection: "row", gap: 8 }}>
-                  {navigation?.openBrowser ? (
-                    <PillButton c={c} icon="Globe" label="Open" variant="primary" size="xs" onPress={() => navigation.openBrowser?.({ url: item.url, workspaceId, serverId: host.id })} />
-                  ) : null}
-                  <PillButton
-                    c={c}
-                    icon="Copy"
-                    label="Copy"
-                    variant="secondary"
-                    size="xs"
-                    onPress={async () => {
-                      try { await copyText(item.url); toast.show(`Copied ${item.url}`, { variant: "info" }); }
-                      catch { toast.error("Could not copy URL"); }
-                    }}
-                  />
-                  <PillButton c={c} icon="Square" label="Stop" variant="dangerText" size="xs" disabled={stopMut.isPending} onPress={() => stopMut.mutate(item.id)} />
-                </View>
-              </View>
-            ))
+              );
+            })
           )}
         </View>
       </ScrollView>

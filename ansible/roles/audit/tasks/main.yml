@@ -19,29 +19,30 @@
       - audit_nft_active.rc | default(1) == 0
     fail_msg: "Table inet devbox is not loaded, nftables.service is not enabled, or legacy ufw is still active."
 
-- name: Verify nftables direct Paseo CIDR set matches paseo_server_direct_cidrs
+- name: Verify nftables direct CIDR sets match configuration
   ansible.builtin.command:
     argv:
       - /usr/bin/python3
       - -c
       - |
         import ipaddress, json, subprocess, sys
-        want = [ipaddress.ip_network(c, strict=True) for c in json.loads(sys.argv[1])]
+        set_name = sys.argv[1]
+        want = [ipaddress.ip_network(c, strict=True) for c in json.loads(sys.argv[2])]
         want_collapsed = sorted(ipaddress.collapse_addresses(want))
-        res = subprocess.run(["nft", "-j", "list", "set", "inet", "devbox", "paseo_direct_cidrs"], capture_output=True, text=True)
+        res = subprocess.run(["nft", "-j", "list", "set", "inet", "devbox", set_name], capture_output=True, text=True)
         if not want_collapsed:
             if res.returncode == 0:
-                sys.stderr.write("unexpected paseo_direct_cidrs set present when paseo_server_direct_cidrs is empty\n")
+                sys.stderr.write(f"unexpected {set_name} set present when configured list is empty\n")
                 sys.exit(1)
             sys.exit(0)
         if res.returncode != 0:
-            sys.stderr.write(f"missing paseo_direct_cidrs set: {res.stderr.strip()}\n")
+            sys.stderr.write(f"missing {set_name} set: {res.stderr.strip()}\n")
             sys.exit(1)
         data = json.loads(res.stdout)
         elems = []
         for obj in data.get("nftables", []):
             s = obj.get("set")
-            if s and s.get("name") == "paseo_direct_cidrs":
+            if s and s.get("name") == set_name:
                 elems = s.get("elem", [])
                 break
         have = []
@@ -55,18 +56,81 @@
                 have.extend(ipaddress.summarize_address_range(lo, hi))
         have_collapsed = sorted(ipaddress.collapse_addresses(have))
         if have_collapsed != want_collapsed:
-            sys.stderr.write(f"paseo_direct_cidrs mismatch: have={[str(x) for x in have_collapsed]} want={[str(x) for x in want_collapsed]}\n")
+            sys.stderr.write(f"{set_name} mismatch: have={[str(x) for x in have_collapsed]} want={[str(x) for x in want_collapsed]}\n")
             sys.exit(1)
-      - "{{ paseo_server_direct_cidrs | default([], true) | to_json }}"
-  register: audit_paseo_cidrs
+      - "{{ item.set }}"
+      - "{{ item.cidrs | to_json }}"
+  loop:
+    - { set: paseo_direct_cidrs, cidrs: "{{ paseo_server_direct_cidrs | default([], true) }}" }
+    - { set: preview_direct_cidrs, cidrs: "{{ (devbox_workspace_preview_direct_cidrs | default([], true)) if ((devbox_workspace_preview_port_span | default(100) | int) > 0) else [] }}" }
+  loop_control:
+    label: "{{ item.set }}"
+  register: audit_direct_cidrs
   changed_when: false
   failed_when: false
 
-- name: Assert nftables Paseo direct CIDRs match configuration
+- name: Assert nftables direct CIDR sets match configuration
   ansible.builtin.assert:
     that:
-      - audit_paseo_cidrs.rc | default(1) == 0
-    fail_msg: "nftables Paseo direct CIDR check failed: {{ audit_paseo_cidrs.stderr | default('') | trim }}"
+      - item.rc | default(1) == 0
+    fail_msg: "nftables {{ item.item.set }} check failed: {{ item.stderr | default('') | trim }}"
+  loop: "{{ audit_direct_cidrs.results }}"
+  loop_control:
+    label: "{{ item.item.set }}"
+
+- name: Verify P-384 preview TLS CA and leaf certificate when direct HTTPS previews are enabled
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      dir={{ paseo_server_config_dir | default('/etc/paseo') | quote }}
+      paseo_grp={{ paseo_server_user | default(audit_dev_name) | quote }}
+      tls_ip={{ (devbox_workspace_preview_tls_ip | default('', true) | trim) | quote }}
+      if [ -z "$tls_ip" ]; then
+        tls_ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}' || true)"
+      fi
+      [ -n "$tls_ip" ] || tls_ip={{ ansible_host | quote }}
+      base={{ devbox_workspace_preview_port_base | default(2400) | int }}
+      end=$((base + {{ devbox_workspace_preview_port_span | default(100) | int }} - 1))
+      key_matches() {
+        local kp cp
+        kp="$(openssl pkey -in "$1" -pubout)"
+        cp="$(openssl x509 -in "$2" -pubkey -noout)"
+        [ -n "$kp" ] && [ "$kp" = "$cp" ]
+      }
+      [ "$(stat -c '%U:%G %a' "$dir/preview-ca.key")" = "root:root 600" ]
+      [ "$(stat -c '%U:%G %a' "$dir/preview-tls.key")" = "root:${paseo_grp} 640" ]
+      [ "$(stat -c '%U:%G %a' "$dir/preview-tls.crt")" = "root:${paseo_grp} 640" ]
+      key_matches "$dir/preview-ca.key" "$dir/preview-ca.crt"
+      key_matches "$dir/preview-tls.key" "$dir/preview-tls.crt"
+      openssl x509 -in "$dir/preview-ca.crt" -noout -checkend 86400 >/dev/null
+      openssl x509 -in "$dir/preview-tls.crt" -noout -checkend 86400 >/dev/null
+      openssl x509 -in "$dir/preview-tls.crt" -noout -checkip "$tls_ip" >/dev/null
+      openssl verify -CAfile "$dir/preview-ca.crt" "$dir/preview-tls.crt" >/dev/null
+      ca_txt="$(openssl x509 -in "$dir/preview-ca.crt" -noout -text)"
+      leaf_txt="$(openssl x509 -in "$dir/preview-tls.crt" -noout -text)"
+      grep -Fq "ASN1 OID: secp384r1" <<< "$ca_txt"
+      grep -Fq "ASN1 OID: secp384r1" <<< "$leaf_txt"
+      grep -Fq "IP:${tls_ip}/255.255.255.255" <<< "$ca_txt"
+      # Active preview TLS listeners must bind strictly to tls_ip, never wildcard 0.0.0.0/[::].
+      ! ss -H -tlnp | awk -v lo="$base" -v hi="$end" '
+        $4 ~ /^(0\.0\.0\.0|\*|\[::\]):/ { n=split($4,a,":"); p=a[n]+0; if (p>=lo && p<=hi) found=1 }
+        END { exit(found ? 0 : 1) }'
+  register: audit_preview_tls
+  changed_when: false
+  failed_when: false
+  when:
+    - (devbox_workspace_preview_direct_cidrs | default([], true)) | length > 0
+    - (devbox_workspace_preview_port_span | default(100) | int) > 0
+
+- name: Assert preview TLS CA and leaf certificate are valid P-384 and properly scoped
+  ansible.builtin.assert:
+    that:
+      - audit_preview_tls.rc | default(1) == 0
+    fail_msg: "Preview TLS certificate audit failed: {{ audit_preview_tls.stderr | default('') | trim }}"
+  when:
+    - (devbox_workspace_preview_direct_cidrs | default([], true)) | length > 0
+    - (devbox_workspace_preview_port_span | default(100) | int) > 0
 
 - name: Probe egress policy for paseo, ollama, and infer-gateway
   ansible.builtin.shell:

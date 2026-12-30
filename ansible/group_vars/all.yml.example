@@ -69,12 +69,15 @@ system_ca_certs: []
 # Nightly rebuild of devbox/workspace:1 to pull latest Pi & extensions:
 # workspace_image_refresh_enabled: true
 # workspace_image_refresh_calendar: "*-*-* 04:00:00"
-# Workspace SSH and HTTP preview endpoints stay strictly on loopback.
+# Workspace SSH is loopback-only; previews stay loopback-only unless devbox_workspace_preview_direct_cidrs is set.
 devbox_workspace_ssh_host: "127.0.0.1"
 devbox_workspace_ssh_port_base: 2300
 devbox_workspace_ssh_port_span: 100
 devbox_workspace_preview_port_base: 2400
 devbox_workspace_preview_port_span: 100
+# Optional IPv4 CIDRs for direct HTTPS previews (no auth beyond CIDR — prefer /32 on shared LANs; apply with --tags firewall,paseo,devbox).
+devbox_workspace_preview_direct_cidrs: []
+# devbox_workspace_preview_tls_ip: "10.20.53.3"  # override if reachable LAN IP differs from default_ipv4
 
 system_timezone_value: "Europe/Paris"
 essential_packages_extra: []

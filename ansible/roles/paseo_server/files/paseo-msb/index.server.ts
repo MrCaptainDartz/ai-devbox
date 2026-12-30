@@ -4,6 +4,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSy
 import { rm } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { basename, dirname, resolve } from "node:path";
+import { createServer as createTlsServer, type TLSSocket } from "node:tls";
 import { promisify } from "node:util";
 import { defineAgentTool, type PluginLaunchWrap, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
@@ -42,6 +43,9 @@ const {
   lanEnabled: LAN_ENABLED,
   previewPortBase: PREVIEW_PORT_BASE,
   previewPortSpan: PREVIEW_PORT_SPAN,
+  previewTlsHost: PREVIEW_TLS_HOST,
+  previewTlsCertFile: PREVIEW_TLS_CERT_FILE,
+  previewTlsKeyFile: PREVIEW_TLS_KEY_FILE,
   agents: ENABLED_AGENTS,
   models: MODEL_ALIASES,
 } = RUNTIME_CONFIG;
@@ -93,7 +97,7 @@ interface SyncResult { project: string; ok: boolean; sha?: string; error?: strin
 interface PendingLanRequest extends LanApprovalRequest {
   resolve: (decision: { approved: boolean; lanAllow?: string[]; reason?: string }) => void;
 }
-interface ActivePreview extends PreviewEntry { proc: ChildProcess; }
+interface ActivePreview extends PreviewEntry { proc: ChildProcess; closeTls?: () => void; }
 
 const pendingLanRequests = new Map<string, PendingLanRequest>();
 const activePreviews = new Map<string, ActivePreview>();
@@ -395,13 +399,17 @@ function parseOptionalMemoryGb(raw: unknown): number | undefined {
   return gb;
 }
 
-const toPreviewEntry = ({ proc: _proc, ...entry }: ActivePreview): PreviewEntry => entry;
+const PREVIEW_TLS_GROUPS = "X25519MLKEM768:SecP384r1MLKEM1024:P-384:X25519";
+const IPV6_LOOPBACK_HEX = "00000000000000000000000001000000|00000000000000000000000000000000|0000000000000000FFFF00000100007F";
+
+const toPreviewEntry = ({ proc: _proc, closeTls: _closeTls, ...entry }: ActivePreview): PreviewEntry => entry;
 
 function stopPreviewById(id: string): boolean {
   const entry = activePreviews.get(id);
   if (!entry) return false;
   activePreviews.delete(id);
-  try { entry.proc.kill("SIGTERM"); } catch { /* ignore */ }
+  try { entry.closeTls?.(); } catch {}
+  try { entry.proc.kill("SIGTERM"); } catch {}
   return true;
 }
 
@@ -411,14 +419,91 @@ function stopPreviewsForInstance(instance: string): void {
   }
 }
 
-function isLoopbackPortListening(port: number): boolean | null {
-  try {
-    const hex = port.toString(16).toUpperCase().padStart(4, "0");
-    const table = readFileSync("/proc/net/tcp", "utf8");
-    return new RegExp(`^\\s*\\d+:\\s+(?:0100007F|00000000):${hex}\\s+[0-9A-F]+:[0-9A-F]+\\s+0A\\b`, "m").test(table);
-  } catch {
-    return null;
+function isPortListening(port: number, loopbackOnly: boolean): boolean | null {
+  const hex = port.toString(16).toUpperCase().padStart(4, "0");
+  const tables: Array<[string, string]> = [
+    ["/proc/net/tcp", loopbackOnly ? "(?:0100007F|00000000)" : "[0-9A-F]{8}"],
+    ["/proc/net/tcp6", loopbackOnly ? `(?:${IPV6_LOOPBACK_HEX})` : "[0-9A-F]{32}"],
+  ];
+  let readAny = false;
+  for (const [file, addr] of tables) {
+    try {
+      const table = readFileSync(file, "utf8");
+      readAny = true;
+      if (new RegExp(`^\\s*\\d+:\\s+${addr}:${hex}\\s+[0-9A-F]+:[0-9A-F]+\\s+0A\\b`, "m").test(table)) return true;
+    } catch {}
   }
+  return readAny ? false : null;
+}
+
+// Bind LAN-side TLS on the same port as the loopback HTTP tunnel (distinct IPv4 binds).
+function startPreviewTlsProxy(bindHost: string, port: number): Promise<() => void> {
+  return new Promise((resolveReady, rejectReady) => {
+    let cert: Buffer;
+    let key: Buffer;
+    try {
+      cert = readFileSync(PREVIEW_TLS_CERT_FILE);
+      key = readFileSync(PREVIEW_TLS_KEY_FILE);
+    } catch (err) {
+      rejectReady(new Error(`Preview TLS certificate unreadable: ${errMsg(err)}`));
+      return;
+    }
+
+    const sockets = new Set<TLSSocket>();
+    const server = createTlsServer(
+      { cert, key, minVersion: "TLSv1.3", ecdhCurve: PREVIEW_TLS_GROUPS, ALPNProtocols: ["http/1.1"], handshakeTimeout: 10_000 },
+      (clientSock) => {
+        sockets.add(clientSock);
+        const upstream = createConnection({ host: SSH_HOST, port });
+        const tearDown = () => {
+          sockets.delete(clientSock);
+          clientSock.destroy();
+          upstream.destroy();
+        };
+        clientSock.on("error", tearDown);
+        upstream.on("error", tearDown);
+        clientSock.on("close", () => {
+          sockets.delete(clientSock);
+          upstream.destroy();
+        });
+        upstream.on("close", (hadError) => {
+          if (hadError) clientSock.destroy();
+          else if (!clientSock.destroyed) {
+            // Let pipe() flush TLS records and close_notify before capping half-open sockets.
+            clientSock.setTimeout(5_000, () => clientSock.destroy());
+          }
+        });
+        clientSock.pipe(upstream);
+        upstream.pipe(clientSock);
+      },
+    );
+    server.maxConnections = 64;
+    server.on("tlsClientError", (err) => {
+      console.error(`[paseo-msb] preview TLS error on ${bindHost}:${port}: ${err.message}`);
+    });
+
+    const close = () => {
+      try { server.close(); } catch {}
+      for (const s of sockets) { try { s.destroy(); } catch {} }
+      sockets.clear();
+    };
+
+    let settled = false;
+    server.on("error", (err) => {
+      close();
+      if (!settled) {
+        settled = true;
+        rejectReady(new Error(`Preview TLS listener failed on ${bindHost}:${port}: ${errMsg(err)}`));
+      } else {
+        console.error(`[paseo-msb] preview TLS server error on ${bindHost}:${port}: ${errMsg(err)}`);
+      }
+    });
+    server.listen(port, bindHost, () => {
+      if (settled) return;
+      settled = true;
+      resolveReady(close);
+    });
+  });
 }
 
 async function pickFreePreviewPort(): Promise<number> {
@@ -428,7 +513,7 @@ async function pickFreePreviewPort(): Promise<number> {
   const used = new Set([...activePreviews.values()].map((p) => p.hostPort));
   for (let p = PREVIEW_PORT_BASE; p < PREVIEW_PORT_BASE + PREVIEW_PORT_SPAN; p++) {
     if (used.has(p) || reservedPreviewPorts.has(p)) continue;
-    const listening = isLoopbackPortListening(p);
+    const listening = isPortListening(p, false);
     if (listening === false || (listening === null && !(await isTcpReachable(p, 120)))) {
       reservedPreviewPorts.add(p);
       return p;
@@ -448,9 +533,8 @@ async function findWorkspaceDir(paseo: { workspaces: { list: () => Promise<unkno
   try {
     const dir = extractWorkspaceDir(await paseo.workspaces.list(), workspaceId);
     if (dir) return dir;
-  } catch { /* fall through to CLI */ }
-  // Server plugin SDK clients do not advertise CLIENT_CAPS.projectlessWorkspaces, so
-  // paseo.workspaces.list() omits "No project" (scratch) workspaces; the CLI includes them.
+  } catch {}
+  // Server plugin SDK omits CLIENT_CAPS.projectlessWorkspaces, so fall back to the CLI for scratch workspaces.
   try {
     const { stdout } = await execFileAsync(PASEO_BIN, ["workspace", "ls", "--background", "--json"], { timeout: 10_000 });
     return extractWorkspaceDir(JSON.parse(stdout || "[]"), workspaceId);
@@ -493,12 +577,18 @@ async function startPreview(
     proc.stderr?.on("data", (chunk: Buffer) => { if (stderr.length < 2048) stderr += chunk.toString("utf8"); });
 
     id = `prv-${randomBytes(6).toString("hex")}`;
+    const externalUrl = PREVIEW_TLS_HOST ? `https://${PREVIEW_TLS_HOST}:${hostPort}` : undefined;
     const entry: ActivePreview = {
       id, workspaceId, instance: live.instance, guestPort, hostPort,
-      url: `http://127.0.0.1:${hostPort}`, createdAt: new Date().toISOString(), proc,
+      url: `http://127.0.0.1:${hostPort}`,
+      ...(externalUrl ? { externalUrl } : {}),
+      createdAt: new Date().toISOString(), proc,
     };
     activePreviews.set(id, entry);
-    proc.once("exit", () => { if (activePreviews.get(id) === entry) activePreviews.delete(id); });
+    proc.once("exit", () => {
+      try { entry.closeTls?.(); } catch {}
+      if (activePreviews.get(id) === entry) activePreviews.delete(id);
+    });
 
     const deadline = Date.now() + 4_000;
     while (Date.now() < deadline) {
@@ -506,8 +596,23 @@ async function startPreview(
         activePreviews.delete(id);
         throw new Error(`SSH port forward exited early: ${stderr.trim() || `code ${proc.exitCode}`}`);
       }
-      const listening = isLoopbackPortListening(hostPort);
-      if (listening === true || (listening === null && (await isTcpReachable(hostPort, 150)))) return toPreviewEntry(entry);
+      const listening = isPortListening(hostPort, true);
+      if (listening === true || (listening === null && (await isTcpReachable(hostPort, 150)))) {
+        if (PREVIEW_TLS_HOST) {
+          try {
+            const closeTls = await startPreviewTlsProxy(PREVIEW_TLS_HOST, hostPort);
+            if (proc.exitCode !== null || activePreviews.get(id) !== entry) {
+              closeTls();
+              throw new Error("SSH port forward exited while starting preview TLS listener.");
+            }
+            entry.closeTls = closeTls;
+          } catch (err) {
+            stopPreviewById(id);
+            throw err;
+          }
+        }
+        return toPreviewEntry(entry);
+      }
       await new Promise((r) => setTimeout(r, 100));
     }
     stopPreviewById(id);

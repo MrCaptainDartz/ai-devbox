@@ -8,6 +8,7 @@ export const previewEntrySchema = z.object({
   guestPort: z.number().int().min(1).max(65535),
   hostPort: z.number().int().min(1).max(65535),
   url: z.string(),
+  externalUrl: z.string().optional(),
   createdAt: z.string(),
 });
 

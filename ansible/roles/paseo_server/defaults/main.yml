@@ -12,7 +12,7 @@ paseo_server_node_root: /opt/node
 paseo_server_npm_prefix: "{{ paseo_server_user_home }}/.npm-global"
 paseo_server_bin: "{{ paseo_server_npm_prefix }}/bin/paseo"
 paseo_server_download_dir: /var/cache/paseo-server
-paseo_server_version: "0.23.0"
+paseo_server_version: "0.23.2"
 paseo_server_pi_version: "latest"
 devbox_agents:
   - pi
@@ -41,7 +41,7 @@ paseo_pi_bridge_port: 6768
 paseo_vibe_keyring_port: 6770
 paseo_vibe_keyring_token_file: "{{ paseo_server_config_dir }}/vibe-keyring.token"
 devbox_vibe_login_cmd_file: "{{ playbook_dir }}/output/devbox-vibe-login.txt"
-paseo_bots_version: "0.15.1"
+paseo_bots_version: "0.15.2"
 paseo_bots_package: "npm:@oliexe/paseo-bots@{{ paseo_bots_version }}"
 paseo_bots_host_dir: "{{ paseo_server_user_home }}/bots"
 paseo_bots_skills_host_dir: "{{ paseo_server_user_home }}/bots-skills"

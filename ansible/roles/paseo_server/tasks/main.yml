@@ -693,6 +693,7 @@
     - shared/git.ts
     - shared/lan.ts
     - shared/previews.ts
+    - shared/sandbox.ts
     - index.client.tsx
     - index.server.ts
   notify: Reload paseo-msb plugin

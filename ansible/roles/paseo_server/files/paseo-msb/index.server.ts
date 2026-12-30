@@ -20,6 +20,7 @@ import {
   type LanApprovalRequest,
 } from "./shared/lan";
 import { listPreviewsRpc, startPreviewRpc, stopPreviewRpc, type PreviewEntry } from "./shared/previews";
+import { getSandboxStatusRpc, rebuildSandboxRpc, type SandboxStatus } from "./shared/sandbox";
 import {
   deleteProjectRpc,
   FORGE_RE,
@@ -88,6 +89,16 @@ interface SandboxRecord {
   lanAllow?: string[];
   state?: string;
   archived?: boolean;
+  imageKey?: string;
+  imageDigest?: string;
+  imageBuilt?: string;
+  specHash?: string;
+  rebuiltAt?: string;
+  recipeOutdated?: boolean;
+  configOutdated?: boolean;
+  nightlyOutdated?: boolean;
+  latestImageDigest?: string;
+  latestImageBuilt?: string;
   createdAt: string;
 }
 type StateMap = Record<string, SandboxRecord>;
@@ -102,6 +113,7 @@ interface ActivePreview extends PreviewEntry { proc: ChildProcess; closeTls?: ()
 const pendingLanRequests = new Map<string, PendingLanRequest>();
 const activePreviews = new Map<string, ActivePreview>();
 const reservedPreviewPorts = new Set<number>();
+const rebuildingInstances = new Set<string>();
 
 const errMsg = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
@@ -296,6 +308,16 @@ async function refreshSandboxState(fresh = false): Promise<StateMap> {
           ...(Array.isArray(item.lanAllow) && item.lanAllow.length > 0 ? { lanAllow: item.lanAllow } : {}),
           ...(item.state ? { state: item.state } : {}),
           ...(item.archived ? { archived: true } : {}),
+          ...(item.imageKey ? { imageKey: item.imageKey } : {}),
+          ...(item.imageDigest ? { imageDigest: item.imageDigest } : {}),
+          ...(item.imageBuilt ? { imageBuilt: item.imageBuilt } : {}),
+          ...(item.specHash ? { specHash: item.specHash } : {}),
+          ...(item.rebuiltAt ? { rebuiltAt: item.rebuiltAt } : {}),
+          ...(typeof item.recipeOutdated === "boolean" ? { recipeOutdated: item.recipeOutdated } : {}),
+          ...(typeof item.configOutdated === "boolean" ? { configOutdated: item.configOutdated } : {}),
+          ...(typeof item.nightlyOutdated === "boolean" ? { nightlyOutdated: item.nightlyOutdated } : {}),
+          ...(item.latestImageDigest ? { latestImageDigest: item.latestImageDigest } : {}),
+          ...(item.latestImageBuilt ? { latestImageBuilt: item.latestImageBuilt } : {}),
           createdAt: item.created ?? new Date().toISOString(),
         };
       }
@@ -403,6 +425,77 @@ const PREVIEW_TLS_GROUPS = "X25519MLKEM768:SecP384r1MLKEM1024:P-384:X25519";
 const IPV6_LOOPBACK_HEX = "00000000000000000000000001000000|00000000000000000000000000000000|0000000000000000FFFF00000100007F";
 
 const toPreviewEntry = ({ proc: _proc, closeTls: _closeTls, ...entry }: ActivePreview): PreviewEntry => entry;
+
+const toSandboxStatus = (record: SandboxRecord): SandboxStatus => ({
+  instance: record.instance,
+  mode: record.mode,
+  state: record.state ?? "unknown",
+  ...(record.memoryMb ? { memoryMb: record.memoryMb } : {}),
+  lanAllow: record.lanAllow ?? [],
+  ...(record.imageKey ? { imageKey: record.imageKey } : {}),
+  ...(record.imageDigest ? { imageDigest: record.imageDigest } : {}),
+  ...(record.imageBuilt ? { imageBuilt: record.imageBuilt } : {}),
+  ...(record.specHash ? { specHash: record.specHash } : {}),
+  ...(record.rebuiltAt ? { rebuiltAt: record.rebuiltAt } : {}),
+  createdAt: record.createdAt,
+  recipeOutdated: Boolean(record.recipeOutdated),
+  configOutdated: Boolean(record.configOutdated),
+  nightlyOutdated: Boolean(record.nightlyOutdated),
+  ...(record.latestImageDigest ? { latestImageDigest: record.latestImageDigest } : {}),
+  ...(record.latestImageBuilt ? { latestImageBuilt: record.latestImageBuilt } : {}),
+});
+
+async function getSandboxStatusForWorkspace(
+  workspaceId: string,
+  fresh: boolean,
+  paseo: { workspaces: { list: () => Promise<unknown> } },
+): Promise<SandboxStatus | null> {
+  const dir = await findWorkspaceDir(paseo, workspaceId);
+  if (!dir) return null;
+  await refreshSandboxState(fresh);
+  const record = findSandboxForPath(dir);
+  return record ? toSandboxStatus(record) : null;
+}
+
+async function rebuildSandboxForWorkspace(
+  input: { workspaceId: string; memoryGb?: number; lanAllow?: string[] },
+  paseo: PluginServerContext["paseo"],
+): Promise<SandboxStatus> {
+  const dir = await findWorkspaceDir(paseo, input.workspaceId);
+  const sandbox = await resolveSandbox(dir);
+  if (!sandbox) throw new Error("Workspace is not backed by a microVM sandbox.");
+  if (rebuildingInstances.has(sandbox.instance)) {
+    throw new Error(`Sandbox '${sandbox.instance}' is already rebuilding.`);
+  }
+
+  const helperArgs = ["rebuild", sandbox.instance];
+  if (input.memoryGb !== undefined) {
+    if (sandbox.mode === "bot") throw new Error("Bot microVM RAM cannot be customized.");
+    const gb = parseOptionalMemoryGb(input.memoryGb);
+    if (gb !== undefined) helperArgs.push("--memory-gb", String(gb));
+  }
+  if (input.lanAllow !== undefined) {
+    if (input.lanAllow.length === 0) {
+      helperArgs.push("--clear-lan");
+    } else {
+      const rules = parseOptionalLanAllow(input.lanAllow);
+      helperArgs.push(...rules.flatMap((r) => ["--lan-allow", r]));
+    }
+  }
+
+  rebuildingInstances.add(sandbox.instance);
+  try {
+    stopPreviewsForInstance(sandbox.instance);
+    await runHelper(helperArgs, 180_000);
+    const state = await refreshSandboxState(true);
+    const updated = state[sandbox.projectRoot] ?? findSandboxForPath(dir);
+    if (!updated) throw new Error(`Sandbox '${sandbox.instance}' was rebuilt but could not be reloaded.`);
+    await paseo.workspaces.ref(input.workspaceId).setMetadata({ "paseo-msb": sandboxMeta(updated) }).catch(() => {});
+    return toSandboxStatus(updated);
+  } finally {
+    rebuildingInstances.delete(sandbox.instance);
+  }
+}
 
 function stopPreviewById(id: string): boolean {
   const entry = activePreviews.get(id);
@@ -1034,7 +1127,9 @@ async function createAndRecordSandbox(
   defaults: { instance: string; mode: SandboxMode; forge: string; repo: string; url?: string; branch: string; lanAllow: string[] },
 ): Promise<SandboxRecord> {
   const created = JSON.parse(await runHelper(helperArgs, 28_000)) as {
-    instance?: string; mode?: SandboxMode; url?: string; memoryMb?: number; lanAllow?: string[]; projectRoot: string; sessionsDir?: string; connection: { port: number };
+    instance?: string; mode?: SandboxMode; url?: string; memoryMb?: number; lanAllow?: string[];
+    imageKey?: string; imageDigest?: string; imageBuilt?: string; specHash?: string;
+    projectRoot: string; sessionsDir?: string; connection: { port: number };
   };
   const projectRoot = resolve(created.projectRoot);
   const url = created.url || defaults.url;
@@ -1051,6 +1146,13 @@ async function createAndRecordSandbox(
     branch: defaults.branch,
     ...(created.memoryMb ? { memoryMb: created.memoryMb } : {}),
     ...(effectiveLan.length ? { lanAllow: effectiveLan } : {}),
+    ...(created.imageKey ? { imageKey: created.imageKey } : {}),
+    ...(created.imageDigest ? { imageDigest: created.imageDigest } : {}),
+    ...(created.imageBuilt ? { imageBuilt: created.imageBuilt } : {}),
+    ...(created.specHash ? { specHash: created.specHash } : {}),
+    recipeOutdated: false,
+    configOutdated: false,
+    nightlyOutdated: false,
     state: "running",
     createdAt: new Date().toISOString(),
   };
@@ -1092,6 +1194,12 @@ export default function contribute(server: PluginServerContext) {
     })),
     server.handle(startPreviewRpc, async (input, { paseo }) => ({ preview: await startPreview(input.workspaceId, input.guestPort, paseo) })),
     server.handle(stopPreviewRpc, async (input) => ({ stopped: stopPreviewById(input.id) })),
+    server.handle(getSandboxStatusRpc, async (input, { paseo }) => ({
+      sandbox: await getSandboxStatusForWorkspace(input.workspaceId, Boolean(input.fresh), paseo),
+    })),
+    server.handle(rebuildSandboxRpc, async (input, { paseo }) => ({
+      sandbox: await rebuildSandboxForWorkspace(input, paseo),
+    })),
 
     server.addHook("workspace.create.before", async ({ request }, { paseo }) => {
       let sourcePath: string | null = null;

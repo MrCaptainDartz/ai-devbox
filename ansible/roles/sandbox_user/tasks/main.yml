@@ -65,6 +65,7 @@
       Defaults:{{ sandbox_user_orchestrator_name }} env_reset, !setenv
       {{ sandbox_user_orchestrator_name }} ALL=({{ sandbox_user_name }}) NOPASSWD: \
         {{ sandbox_user_helper }} create *, \
+        {{ sandbox_user_helper }} rebuild *, \
         {{ sandbox_user_helper }} archive *, \
         {{ sandbox_user_helper }} destroy *, \
         {{ sandbox_user_helper }} resume *, \

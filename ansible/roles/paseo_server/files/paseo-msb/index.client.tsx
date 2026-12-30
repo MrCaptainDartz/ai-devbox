@@ -1,4 +1,6 @@
 import {
+  type PluginButtonContentProps,
+  type PluginButtonIconProps,
   type PluginChatFooterItemProps,
   type PluginClientContext,
   type PluginNewWorkspaceItemProps,
@@ -31,6 +33,7 @@ import { sanitizeBranchName } from "./shared/git";
 import { listLanRequestsRpc, parseLanRules, resolveLanRequestRpc, validateLanRules, type LanApprovalRequest } from "./shared/lan";
 import { listPreviewsRpc, startPreviewRpc, stopPreviewRpc } from "./shared/previews";
 import { deleteProjectRpc, importProjectRpc, listProjectsRpc, syncProjectsRpc } from "./shared/projects";
+import { getSandboxStatusRpc, rebuildSandboxRpc } from "./shared/sandbox";
 
 type Colors = PluginScreenProps["theme"]["colors"];
 type SandboxProfile = "worker" | "full" | "bot";
@@ -1306,6 +1309,329 @@ function ProjectsScreen({ theme, host, layout }: PluginScreenProps) {
   );
 }
 
+const shortDate = (iso?: string): string => (iso && iso.length >= 10 ? iso.slice(0, 10) : "");
+const shortDigest = (digest?: string): string => (digest ? digest.replace(/^sha256:/, "").slice(0, 8) : "");
+
+function sameRules(a: readonly string[], b: readonly string[]): boolean {
+  const sa = new Set(a), sb = new Set(b);
+  return sa.size === sb.size && [...sa].every((v) => sb.has(v));
+}
+
+function SandboxHeaderIcon({ theme, host, workspaceId, size, color }: PluginButtonIconProps) {
+  const getStatus = useRpc(getSandboxStatusRpc);
+  const query = useQuery({
+    queryKey: ["devbox-sandbox-status", host.id, workspaceId],
+    queryFn: () => getStatus({ workspaceId }),
+    staleTime: 60_000,
+    refetchInterval: 120_000,
+  });
+  const s = query.data?.sandbox;
+  const needsUpdate = Boolean(s?.recipeOutdated || s?.configOutdated);
+  return (
+    <Icon
+      name={needsUpdate ? "RefreshCw" : "Box"}
+      size={size}
+      color={needsUpdate ? (theme.colors.statusWarning ?? theme.colors.accent) : color}
+    />
+  );
+}
+
+function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButtonContentProps) {
+  const c = theme.colors;
+  const toast = useToast();
+  const queryClient = useQueryClient();
+  const getStatus = useRpc(getSandboxStatusRpc);
+  const rebuildSandbox = useRpc(rebuildSandboxRpc);
+  const isRunning = useWorkspace(workspaceId, (w) => w.indicator === "running");
+
+  const queryKey = ["devbox-sandbox-status", host.id, workspaceId];
+  const query = useQuery({
+    queryKey,
+    queryFn: () => getStatus({ workspaceId, fresh: true }),
+    refetchOnMount: "always",
+  });
+  const sandbox = query.data?.sandbox ?? null;
+
+  const [selectedMemGb, setSelectedMemGb] = useState<number | null>(null);
+  const [lanDraft, setLanDraft] = useState("");
+  const [lanErr, setLanErr] = useState<string | null>(null);
+  const [editingMem, setEditingMem] = useState(false);
+  const [editingLan, setEditingLan] = useState(false);
+  const dirtyRef = useRef(false);
+
+  useEffect(() => {
+    if (!sandbox || dirtyRef.current) return;
+    setSelectedMemGb(sandbox.memoryMb ? Math.round(sandbox.memoryMb / 1024) : WORKER_MEMORY_DEFAULT_GB);
+    setLanDraft(sandbox.lanAllow.join(", "));
+    setLanErr(null);
+  }, [sandbox?.instance, sandbox?.memoryMb, sandbox?.lanAllow.join(",")]);
+
+  const rebuildMut = useMutation({
+    mutationFn: (payload: { memoryGb?: number; lanAllow?: string[] }) =>
+      rebuildSandbox({ workspaceId, ...payload }),
+    onSuccess: (res, vars) => {
+      const changed = vars.memoryGb !== undefined || vars.lanAllow !== undefined;
+      toast.show(changed ? "Settings applied and microVM rebuilt" : "MicroVM rebuilt", { variant: "success" });
+      queryClient.setQueryData(queryKey, { sandbox: res.sandbox });
+      void queryClient.invalidateQueries({ queryKey: ["devbox-previews", host.id, workspaceId] });
+      close();
+    },
+  });
+
+  const popoverWidthStyle = layout.compact ? undefined : { width: 316 };
+
+  if (!sandbox) {
+    return (
+      <View style={{ padding: 14, ...popoverWidthStyle }}>
+        <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>
+          {query.isLoading ? "Loading microVM status…" : "No microVM sandbox found for this workspace."}
+        </Text>
+      </View>
+    );
+  }
+
+  const yellow = c.statusWarning ?? c.accent;
+  const needsUpdate = sandbox.recipeOutdated || sandbox.configOutdated;
+  const currentMemGb = sandbox.memoryMb ? Math.round(sandbox.memoryMb / 1024) : WORKER_MEMORY_DEFAULT_GB;
+  const effectiveMemGb = selectedMemGb ?? currentMemGb;
+  const memChanged = sandbox.mode !== "bot" && effectiveMemGb !== currentMemGb;
+  const showLan = LAN_ENABLED || sandbox.lanAllow.length > 0;
+  const parsedLan = lanDraft.trim() ? parseLanRules(lanDraft) : [];
+  const lanChanged = showLan && !sameRules(parsedLan, sandbox.lanAllow);
+  const lanBlockedByPolicy = !LAN_ENABLED && parsedLan.length > 0;
+  const hasChanges = memChanged || lanChanged;
+  const lanSummary = parsedLan.length === 0 ? "Off" : parsedLan.length === 1 && parsedLan[0] === "private" ? "Private" : parsedLan.join(", ");
+  const modeLabel = sandbox.mode === "full" ? "FULL" : sandbox.mode === "bot" ? "BOT" : "WORKER";
+  const currentImageInfo = [shortDate(sandbox.imageBuilt), shortDigest(sandbox.imageDigest)].filter(Boolean).join(" · ");
+  const latestImageInfo = [shortDate(sandbox.latestImageBuilt), shortDigest(sandbox.latestImageDigest)].filter(Boolean).join(" · ");
+
+  const updateReasons = [
+    ...(sandbox.recipeOutdated ? ["Image recipe updated"] : []),
+    ...(sandbox.configOutdated ? ["Sandbox config or rules updated"] : []),
+  ];
+
+  const setLanValue = (value: string, collapse = false) => {
+    dirtyRef.current = true;
+    setLanDraft(value);
+    setLanErr(null);
+    if (collapse) setEditingLan(false);
+  };
+
+  const closeLanEditor = () => {
+    if (parsedLan.length > 0) {
+      const problem = validateLanRules(parsedLan);
+      if (problem) { setLanErr(problem); return; }
+    }
+    setLanErr(null);
+    setEditingLan(false);
+  };
+
+  const handleRebuild = () => {
+    if (rebuildMut.isPending || lanBlockedByPolicy) return;
+    if (LAN_ENABLED && parsedLan.length > 0) {
+      const problem = validateLanRules(parsedLan);
+      if (problem) { setLanErr(problem); setEditingLan(true); return; }
+    }
+    setLanErr(null);
+    rebuildMut.mutate({
+      ...(memChanged ? { memoryGb: effectiveMemGb } : {}),
+      ...(lanChanged ? { lanAllow: parsedLan } : {}),
+    });
+  };
+
+  const actionLabel = rebuildMut.isPending
+    ? "Rebuilding…"
+    : hasChanges
+      ? "Apply & rebuild"
+      : needsUpdate
+        ? "Update microVM"
+        : "Rebuild microVM";
+
+  return (
+    <View style={{ flex: 1, minHeight: 0, ...popoverWidthStyle }}>
+      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 14, gap: 12 }} keyboardShouldPersistTaps="handled">
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Icon name="Box" size={15} color={c.foreground} />
+            <Text style={{ color: c.foreground, fontSize: 14, fontWeight: "600" }}>Sandbox</Text>
+          </View>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <View style={{ backgroundColor: c.surface2, borderRadius: 999, paddingHorizontal: 8, paddingVertical: 2 }}>
+              <Text style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "600" }}>{modeLabel}</Text>
+            </View>
+            <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{sandbox.state}</Text>
+          </View>
+        </View>
+
+        <View style={{ ...cardStyle(c, needsUpdate ? yellow : undefined), padding: 10, gap: 4 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Icon name={needsUpdate ? "RefreshCw" : "CheckCircle2"} size={14} color={needsUpdate ? yellow : c.statusSuccess} />
+            <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}>
+              {needsUpdate ? "Update available" : "Up to date"}
+            </Text>
+          </View>
+          {updateReasons.length > 0 ? (
+            <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{updateReasons.join(" · ")}</Text>
+          ) : null}
+          {currentImageInfo ? (
+            <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>Image {currentImageInfo}</Text>
+          ) : null}
+          {!sandbox.recipeOutdated && sandbox.nightlyOutdated ? (
+            <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>
+              Newer nightly image available{latestImageInfo ? ` (${latestImageInfo})` : ""}
+            </Text>
+          ) : null}
+        </View>
+
+        {sandbox.mode !== "bot" && WORKER_MEMORY_PRESETS_GB.length > 1 ? (
+          <View style={{ gap: 8 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "500" }}>Memory</Text>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                <Text style={{ color: memChanged ? yellow : c.foreground, fontSize: 12, fontWeight: "600" }}>
+                  {effectiveMemGb}G
+                </Text>
+                <PillButton
+                  c={c}
+                  icon={editingMem ? "ChevronUp" : "Pencil"}
+                  variant="outline"
+                  size="xs"
+                  accessibilityLabel={editingMem ? "Collapse memory options" : "Edit memory limit"}
+                  disabled={rebuildMut.isPending}
+                  onPress={() => setEditingMem((v) => !v)}
+                />
+              </View>
+            </View>
+            {editingMem ? (
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                {WORKER_MEMORY_PRESETS_GB.map((gb) => {
+                  const selected = gb === effectiveMemGb;
+                  return (
+                    <PillButton
+                      key={gb}
+                      c={c}
+                      label={`${gb}G`}
+                      variant={selected ? "primary" : "surface"}
+                      size="xs"
+                      disabled={rebuildMut.isPending}
+                      onPress={() => { dirtyRef.current = true; setSelectedMemGb(gb); setEditingMem(false); }}
+                    />
+                  );
+                })}
+              </View>
+            ) : null}
+          </View>
+        ) : null}
+
+        {showLan ? (
+          <View style={{ gap: 8 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "500", flexShrink: 0 }}>LAN access</Text>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1 }}>
+                <Text style={{ color: lanChanged ? yellow : c.foreground, fontSize: 12, fontWeight: "600", flexShrink: 1 }} numberOfLines={1}>
+                  {lanSummary}
+                </Text>
+                {LAN_ENABLED ? (
+                  <PillButton
+                    c={c}
+                    icon={editingLan ? "ChevronUp" : "Pencil"}
+                    variant="outline"
+                    size="xs"
+                    accessibilityLabel={editingLan ? "Collapse LAN editor" : "Edit LAN access rules"}
+                    disabled={rebuildMut.isPending}
+                    onPress={() => (editingLan ? closeLanEditor() : setEditingLan(true))}
+                  />
+                ) : parsedLan.length > 0 ? (
+                  <PillButton
+                    c={c}
+                    label="Off"
+                    variant="outline"
+                    size="xs"
+                    accessibilityLabel="Clear LAN access rules"
+                    disabled={rebuildMut.isPending}
+                    onPress={() => setLanValue("")}
+                  />
+                ) : null}
+              </View>
+            </View>
+            {lanBlockedByPolicy ? (
+              <Text style={{ color: yellow, fontSize: 11 }}>
+                LAN access is disabled by host policy. Set to Off to rebuild.
+              </Text>
+            ) : null}
+            {LAN_ENABLED && editingLan ? (
+              <View style={{ gap: 10 }}>
+                <View style={{ flexDirection: "row", gap: 6 }}>
+                  <PillButton
+                    c={c}
+                    label="Off"
+                    variant={lanDraft.trim() === "" ? "secondary" : "outline"}
+                    size="xs"
+                    disabled={rebuildMut.isPending}
+                    onPress={() => setLanValue("", true)}
+                  />
+                  <PillButton
+                    c={c}
+                    label="Private"
+                    variant={lanDraft.trim().toLowerCase() === "private" ? "secondary" : "outline"}
+                    size="xs"
+                    disabled={rebuildMut.isPending}
+                    onPress={() => setLanValue("private", true)}
+                  />
+                </View>
+                <TextInput
+                  value={lanDraft}
+                  onChangeText={(text) => setLanValue(text)}
+                  onSubmitEditing={closeLanEditor}
+                  placeholder="private | IP/CIDR[:proto[:port]]"
+                  placeholderTextColor={c.foregroundMuted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  autoFocus
+                  returnKeyType="done"
+                  editable={!rebuildMut.isPending}
+                  style={textInputStyle(c, 12)}
+                />
+                {lanErr ? <Text style={{ color: c.statusDanger, fontSize: 11 }}>{lanErr}</Text> : null}
+              </View>
+            ) : null}
+          </View>
+        ) : null}
+
+        {isRunning ? (
+          <View style={{ ...cardStyle(c, yellow), padding: 9, flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <Icon name="AlertTriangle" size={14} color={yellow} />
+            <Text style={{ color: c.foreground, fontSize: 12, flex: 1 }}>
+              An agent is currently running and will be interrupted.
+            </Text>
+          </View>
+        ) : null}
+
+        <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>
+          {"Preserves workspace data and sessions.\nResets system packages, Docker, and previews."}
+        </Text>
+
+        {rebuildMut.isError ? (
+          <View style={{ ...cardStyle(c, c.statusDanger), padding: 9 }}>
+            <Text style={{ color: c.statusDanger, fontSize: 12 }}>{errMsg(rebuildMut.error)}</Text>
+          </View>
+        ) : null}
+
+        <PillButton
+          c={c}
+          icon="RefreshCw"
+          label={actionLabel}
+          variant="primary"
+          size="sm"
+          flex
+          disabled={rebuildMut.isPending || lanBlockedByPolicy}
+          onPress={handleRebuild}
+        />
+      </ScrollView>
+    </View>
+  );
+}
+
 export default function contribute(client: PluginClientContext) {
   const openPreview = (workspaceId: string) => {
     const wl = client.workspaceLayout(workspaceId);
@@ -1331,43 +1657,73 @@ export default function contribute(client: PluginClientContext) {
     client.addSidebarFooterItem({ id: "projects", title: "Projects", Component: ProjectsSidebarItem }),
   ];
 
-  const headerButtons = new Map<string, { remove(): void }>();
+  const headerButtons = new Map<string, { preview?: { remove(): void }; sandbox?: { remove(): void } }>();
   let disposed = false;
   let unsubscribeWorkspaces: (() => void) | null = null;
   let releaseSubscription: (() => Promise<void>) | null = null;
 
   type WsLike = { id: string; workspaceDirectory?: string; directory?: string; archivingAt?: string | null };
-  const syncPreviewButton = (ws: WsLike) => {
+  const removeWorkspaceButtons = (id: string) => {
+    const entry = headerButtons.get(id);
+    if (!entry) return;
+    entry.preview?.remove();
+    entry.sandbox?.remove();
+    headerButtons.delete(id);
+  };
+
+  const syncWorkspaceButtons = (ws: WsLike) => {
     if (disposed) return;
     const dir = ws.workspaceDirectory ?? ws.directory ?? "";
-    const isWorker = dir.startsWith(WORK_PREFIX) && !isBotPath(dir) && !ws.archivingAt;
+    const isBot = isBotPath(dir);
+    const isWorker = dir.startsWith(WORK_PREFIX) && !isBot && !ws.archivingAt;
+    const isSandbox = (dir.startsWith(WORK_PREFIX) || isBot) && !ws.archivingAt;
+
+    const current = headerButtons.get(ws.id) ?? {};
     if (isWorker) {
-      if (!headerButtons.has(ws.id)) {
-        headerButtons.set(
-          ws.id,
-          client.addHeaderButton({
-            id: "preview",
-            workspaceId: ws.id,
-            button: {
-              title: "HTTP Preview",
-              icon: "Globe",
-              label: "Preview",
-              behavior: { kind: "action", onPress() { openPreview(ws.id); } },
-            },
-          }),
-        );
+      if (!current.preview) {
+        current.preview = client.addHeaderButton({
+          id: "preview",
+          workspaceId: ws.id,
+          button: {
+            title: "HTTP Preview",
+            icon: "Globe",
+            label: "Preview",
+            behavior: { kind: "action", onPress() { openPreview(ws.id); } },
+          },
+        });
       }
-    } else {
-      headerButtons.get(ws.id)?.remove();
-      headerButtons.delete(ws.id);
+    } else if (current.preview) {
+      current.preview.remove();
+      current.preview = undefined;
     }
+
+    if (isSandbox) {
+      if (!current.sandbox) {
+        current.sandbox = client.addHeaderButton({
+          id: "sandbox",
+          workspaceId: ws.id,
+          button: {
+            title: "Sandbox microVM",
+            icon: SandboxHeaderIcon,
+            label: "Sandbox",
+            behavior: { kind: "popover", Content: SandboxPopover },
+          },
+        });
+      }
+    } else if (current.sandbox) {
+      current.sandbox.remove();
+      current.sandbox = undefined;
+    }
+
+    if (current.preview || current.sandbox) headerButtons.set(ws.id, current);
+    else headerButtons.delete(ws.id);
   };
 
   const applySnapshot = (entries: WsLike[]) => {
     const seen = new Set<string>();
-    for (const entry of entries) { seen.add(entry.id); syncPreviewButton(entry); }
-    for (const [id, handle] of headerButtons.entries()) {
-      if (!seen.has(id)) { handle.remove(); headerButtons.delete(id); }
+    for (const entry of entries) { seen.add(entry.id); syncWorkspaceButtons(entry); }
+    for (const id of [...headerButtons.keys()]) {
+      if (!seen.has(id)) removeWorkspaceButtons(id);
     }
   };
 
@@ -1382,11 +1738,8 @@ export default function contribute(client: PluginClientContext) {
           snapshot: (snap) => applySnapshot(snap.entries ?? []),
           update: (message) => {
             if (message.type !== "workspace_update") return;
-            if (message.payload.kind === "upsert") syncPreviewButton(message.payload.workspace);
-            else if (message.payload.kind === "remove") {
-              headerButtons.get(message.payload.id)?.remove();
-              headerButtons.delete(message.payload.id);
-            }
+            if (message.payload.kind === "upsert") syncWorkspaceButtons(message.payload.workspace);
+            else if (message.payload.kind === "remove") removeWorkspaceButtons(message.payload.id);
           },
         });
       }
@@ -1397,7 +1750,7 @@ export default function contribute(client: PluginClientContext) {
     disposed = true;
     unsubscribeWorkspaces?.();
     void releaseSubscription?.().catch(() => {});
-    for (const handle of headerButtons.values()) handle.remove();
+    for (const id of [...headerButtons.keys()]) removeWorkspaceButtons(id);
     headerButtons.clear();
     for (const dispose of disposers) dispose();
   };

@@ -869,6 +869,26 @@
       devbox-workspace did not reject --allow host
       (rc={{ audit_allow_denied.rc }}, stderr={{ audit_allow_denied.stderr | default('') | truncate(200) }}).
 
+- name: Verify devbox-workspace rebuild refuses arbitrary --allow flags from the Paseo account
+  ansible.builtin.command:
+    cmd: >-
+      sudo -n -u {{ audit_sandbox_user }} {{ audit_workspace_helper }}
+      rebuild audit-rebuild-probe --allow host
+  become: true
+  become_user: "{{ audit_dev_name }}"
+  register: audit_rebuild_allow_denied
+  changed_when: false
+  failed_when: false
+
+- name: Assert devbox-workspace rebuild refuses --allow
+  ansible.builtin.assert:
+    that:
+      - audit_rebuild_allow_denied.rc != 0
+      - "'unknown or disallowed rebuild option' in (audit_rebuild_allow_denied.stderr | default('') | lower)"
+    fail_msg: >-
+      devbox-workspace rebuild did not reject --allow host
+      (rc={{ audit_rebuild_allow_denied.rc }}, stderr={{ audit_rebuild_allow_denied.stderr | default('') | truncate(200) }}).
+
 - name: Check idmapped workspace trees mount and scratch layout
   ansible.builtin.shell:
     executable: /bin/bash

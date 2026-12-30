@@ -1,0 +1,42 @@
+import { defineRpc } from "@getpaseo/plugin";
+import { z } from "zod";
+
+export const sandboxStatusSchema = z.object({
+  instance: z.string(),
+  mode: z.enum(["worker", "full", "bot"]),
+  state: z.string(),
+  memoryMb: z.number().int().positive().optional(),
+  lanAllow: z.array(z.string()),
+  imageKey: z.string().optional(),
+  imageDigest: z.string().optional(),
+  imageBuilt: z.string().optional(),
+  specHash: z.string().optional(),
+  rebuiltAt: z.string().optional(),
+  createdAt: z.string(),
+  recipeOutdated: z.boolean(),
+  configOutdated: z.boolean(),
+  nightlyOutdated: z.boolean(),
+  latestImageDigest: z.string().optional(),
+  latestImageBuilt: z.string().optional(),
+});
+
+export type SandboxStatus = z.infer<typeof sandboxStatusSchema>;
+
+export const getSandboxStatusRpc = defineRpc({
+  name: "devbox.sandbox.status",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    fresh: z.boolean().optional(),
+  }),
+  output: z.object({ sandbox: sandboxStatusSchema.nullable() }),
+});
+
+export const rebuildSandboxRpc = defineRpc({
+  name: "devbox.sandbox.rebuild",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    memoryGb: z.number().int().positive().optional(),
+    lanAllow: z.array(z.string()).optional(),
+  }),
+  output: z.object({ sandbox: sandboxStatusSchema }),
+});

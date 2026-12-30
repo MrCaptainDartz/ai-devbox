@@ -148,6 +148,7 @@ ansible-playbook -i inventory/inventory.yml playbook.yml --tags image -e workspa
      - From a **Bot** or **Full Access** agent, `devbox_create_workspace` creates a `Worker`: without `lanAllow` it auto-approves; with `lanAllow` + `reason` it opens an in-chat approval card where you can edit, approve, or deny the rules.
    - **Branches & previews**: name a branch with the pencil icon, and use **Preview** (globe icon) on `Worker` / `Full Access` workspaces to forward a guest port to `127.0.0.1:2400-2499`.
      - **Direct desktop HTTPS** *(optional)*: set `devbox_workspace_preview_direct_cidrs` in `all.yml` (prefer `/32` on a shared LAN — previews have no extra auth beyond the CIDR filter; apply with `--tags firewall,paseo,devbox` and recreate any LAN microVMs to inherit the preview-port deny rule) to also expose `https://<vm-ip>:<port>` over TLS 1.3 (ECDSA P-384 + PQ hybrid key exchange; override bind IP with `devbox_workspace_preview_tls_ip`). Trust the IP-constrained CA exported to `ansible/output/devbox-preview-ca.crt` once (`sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ansible/output/devbox-preview-ca.crt` on macOS, or import into Firefox; re-import if the VM IP changes).
+   - **Sandbox rebuild & settings**: use **Sandbox** in the workspace header (beside **Preview**, available on `Worker`, `Full Access`, `Scratch`, and `Bot`) to rebuild the microVM in place onto the latest image/rules or change its RAM (`Worker`/`Full Access`) and LAN rules. The header icon turns amber when the image recipe or sandbox config/rules changed (nightly image rebuilds appear as a neutral note in the popover). Rebuilding preserves `/workspace`, Pi/Antigravity/Vibe sessions, and Paseo history, while resetting OS packages outside `/workspace`, Docker state, open terminals, and active previews.
    - **Agents & plugins**: configure `devbox_agents` (`pi`, `antigravity`, `mistral-vibe`) and optional host-side UI plugins in `paseo_extra_plugins`. `rpiv-ask-user-question` is on by default for human sessions and off for agent-spawned subagents.
    - **RAM & quotas**: `Worker` / `Full Access` microVMs default to `4 GiB` (`devbox_workspace_memory_mb: 4096`; Bots use `2 GiB`), with selectable presets (`4/8/12/16/32 GiB`, filtered to `≤ host RAM - 2 GiB`) in **New workspace**, `devbox_create_workspace({ memory })`, and `devbox-workspace create --memory-gb`. MicroVM RAM is demand-paged (intentional overcommit), while creation/resume enforces free disk (`>= 15 GiB`) and free host RAM (`>= 3 GiB`). Archiving stops the microVM, revokes its relay key, and keeps up to `devbox_workspace_max_archived` (`40`) restorable archives (auto-evicted down to `4` if disk runs low).
 4. **Maintenance**:
@@ -157,12 +158,9 @@ ansible-playbook -i inventory/inventory.yml playbook.yml --tags image -e workspa
    ssh paseo@<vm> "sudo -n -u devbox devbox-workspace prune --apply"
    ```
 5. **LAN rules on a `@oliexe/paseo-bots` bot** (e.g. a monitoring/SRE bot):
-   `@oliexe/paseo-bots` creates its bot without LAN rules and `msb` fixes `--net-rule` at microVM creation. Recreating only the microVM keeps `SOUL`, `MEMORY.md`, routines, and bot files intact (prefer narrow `IP/CIDR:proto:port` over `private` on a 24/7 bot; omit `--lan-allow` to revoke LAN):
+   `@oliexe/paseo-bots` creates its bot without LAN rules and `msb` fixes `--net-rule` at microVM creation. Open the **Sandbox** popover in the bot's workspace header to set narrow `IP/CIDR:proto:port` LAN rules and rebuild in place (preserving `SOUL`, `MEMORY.md`, routines, bot files, and sessions), or run from SSH:
    ```bash
-   ssh paseo@<vm> "sudo -n -u devbox devbox-workspace ls"   # get <instance>, <bot-id> from _bot/<bot-id>, and <BotName>
-   ssh paseo@<vm> '
-     sudo -n -u devbox devbox-workspace destroy <instance>
-     sudo -n -u devbox devbox-workspace create --mode bot --bot-name <bot-id> --repo _bot/<bot-id> --branch "<BotName>" --instance <instance> --lan-allow 10.20.53.10:tcp:9100
-   '
+   ssh paseo@<vm> "sudo -n -u devbox devbox-workspace ls"   # get <instance>
+   ssh paseo@<vm> "sudo -n -u devbox devbox-workspace rebuild <instance> --lan-allow 10.20.53.10:tcp:9100"
+   # Pass --clear-lan to revoke LAN access.
    ```
-   `paseo-msb` picks up the recreated microVM and updates the workspace badge (`BOT` / `BOT · LAN`) automatically on the next agent open (existing Pi `.jsonl` continuations in `.devbox/sessions/` are cleared by `destroy`, so start a new chat if needed).

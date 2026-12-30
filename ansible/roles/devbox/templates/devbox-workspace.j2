@@ -3,7 +3,9 @@
 set -euo pipefail
 
 MSB={{ devbox_msb_binary | quote }}
+HELPER_PATH={{ devbox_workspace_helper | quote }}
 IMAGE={{ devbox_workspace_image | quote }}
+IMAGE_MANIFEST={{ (workspace_image_state_dir | default('/var/lib/devbox/images/workspace') ~ '/manifest.json') | quote }}
 ROOT={{ devbox_workspace_root | quote }}
 TREES_ROOT={{ devbox_workspace_trees_root | quote }}
 SESSIONS_ROOT={{ devbox_workspace_sessions_root | quote }}
@@ -72,12 +74,15 @@ safe_git() {
 }
 
 ROLLBACK=0 MADE_DIR="" MADE_PARENTS="" MADE_TREE_DIR="" MADE_TREE_PARENTS="" MADE_SESSIONS_DIR="" MADE_SESSION="" MADE_SANDBOX=""
-RESTORE_INST="" RESTORE_DIR="" RESTORE_ARCHIVED_AT=""
+RESTORE_INST="" RESTORE_DIR="" RESTORE_ARCHIVED_AT="" REBUILD_BACKUP_TMP=""
 rollback() {
   local rc=$?
   trap - EXIT
   [ "$ROLLBACK" = 1 ] || return 0
   say "rolling back (exit $rc)"
+  if [ -n "$REBUILD_BACKUP_TMP" ]; then
+    rm -f "$REBUILD_BACKUP_TMP"
+  fi
   if [ -n "$RESTORE_INST" ]; then
     if _stop_and_revoke "$RESTORE_INST" "$RESTORE_DIR" && [ -f "$RESTORE_DIR/meta.json" ]; then
       meta_update "$RESTORE_DIR" --arg ts "$RESTORE_ARCHIVED_AT" '. + {archived: true, archivedAt: $ts}' || true
@@ -116,6 +121,7 @@ trap rollback EXIT
 usage() {
   cat >&2 <<'USAGE'
 usage: devbox-workspace create [--mode <worker|full|bot>] [--memory-gb <GB>] [--lan-allow <rule>]... (--scratch | [--bot-name <slug>] --forge <name|public|none> (--repo <owner/name> | --url <https-url>) [--branch <name>] [--sha <commit>]) --instance <slug>
+       devbox-workspace rebuild <instance> [--memory-gb <GB>] [--lan-allow <rule>]... [--clear-lan]
        devbox-workspace archive|destroy|resume <instance>
        devbox-workspace import --forge <name> --repo <owner/name> | cleanup-import <slug>
        devbox-workspace ls [--json] | prune [--apply] | doctor | exec <instance> -- <cmd...>
@@ -258,6 +264,239 @@ meta_get() { jq -r "$1" "$2/meta.json"; }
 # Keep idle activity markers outside the guest-mounted sessions tree.
 ensure_activity_dir() { install -d -g "$SHARED_GROUP" -m 3770 "$1/.devbox/activity"; }
 
+# Hash runtime config inputs that affect `msb create` (helper, msb network config, forges).
+current_spec_hash() {
+  local f
+  {
+    for f in "$HELPER_PATH" "$MSB_NETWORK_CONFIG" /etc/devbox/forges.detail; do
+      [ -r "$f" ] && sha256sum "$f" || printf 'missing  %s\n' "$f"
+    done
+  } | sha256sum | cut -c1-12
+}
+
+# Print 3 lines from manifest.json: recipe key, OCI digest, build timestamp.
+read_image_manifest() {
+  if [ -r "$IMAGE_MANIFEST" ]; then
+    jq -r '(.key // ""), (.digest // ""), (.built // "")' "$IMAGE_MANIFEST" 2>/dev/null || printf '\n\n\n'
+  else
+    printf '\n\n\n'
+  fi
+}
+
+write_relay_ssh_files() {
+  local sb="$1" key_name="$2"
+  sed "s|^\[$RELAY_HOST\]:$RELAY_PORT|[$HOST_ALIAS]:$RELAY_PORT|" "$RELAY_KNOWN_HOSTS" > "$sb/known_hosts"
+  cat > "$sb/ssh_config" <<CONF
+Host git-broker
+    HostName $HOST_ALIAS
+    Port $RELAY_PORT
+    User git-broker
+    IdentityFile ~/.ssh/$key_name
+    IdentitiesOnly yes
+    UserKnownHostsFile ~/.ssh/known_hosts
+    StrictHostKeyChecking yes
+CONF
+}
+
+# Create the microVM with its mounts, network rules, and forge secret proxy.
+provision_msb_vm() {
+  local instance="$1" mode="$2" forge="$3" dir="$4" clone="$5" guest_root="$6"
+  local sessions_host="$7" sessions="$8" mem_mb="$9" bot_name_arg="${10}" key_file="${11}"
+  shift 11
+  local -a lan_allow=("$@")
+  local sb="$dir/.devbox"
+  local -a msb_mounts=() secret_args=() docker_args=() dns_args=(--dns-nameserver 127.0.0.53)
+  local cpus="$CPUS" no_rebind=0
+  local rules="allow@public,allow@host:tcp:{{ inference_gateway_port | default(4000) }},allow@dns"
+  [ "$VIBE_KEYRING_PORT" -gt 0 ] && rules="$rules,allow@host:tcp:$VIBE_KEYRING_PORT"
+
+  if [ "$mode" = "bot" ]; then
+    [ -d "$PROJECTS_ROOT" ] && msb_mounts+=(--mount-dir "$PROJECTS_ROOT:/projects:ro,uid=0,gid=0")
+    rules="$rules,allow@host:tcp:$PASEO_PORT"
+    [ "$PI_BRIDGE_PORT" -gt 0 ] && rules="$rules,allow@host:tcp:$PI_BRIDGE_PORT"
+    if [ -n "$bot_name_arg" ]; then
+      assert_bot_dir_safe "$clone" "$bot_name_arg"
+      mountpoint -q "$PASEO_BOTS_SKILLS_MOUNT_DIR" \
+        || die "idmapped bots skills mount '$PASEO_BOTS_SKILLS_MOUNT_DIR' is not mounted" 3
+      msb_mounts+=(--mount-dir "$PASEO_BOTS_SKILLS_MOUNT_DIR:$PASEO_BOTS_SKILLS_ROOT:ro,uid=0,gid=0")
+      rules="$rules,allow@host:tcp:$BOTS_RELAY_PORT"
+    fi
+    cpus="$BOT_CPUS"
+    mem_mb="$BOT_MEMORY_MB"
+  else
+    docker_args=(--mount-owned "/var/lib/docker:kind=disk,size=${DOCKER_GB}G")
+    if [ "$forge" != "none" ] && [ "$forge" != "public" ]; then
+      local key_name; key_name="$(basename "$key_file")"
+      write_relay_ssh_files "$sb" "$key_name"
+      msb_mounts+=(--mount-file "$key_file:/root/.ssh/$key_name" --mount-file "$sb/known_hosts:/root/.ssh/known_hosts" --mount-file "$sb/ssh_config:/root/.ssh/config")
+
+      local fhost fapi_hosts secret_hosts api_host
+      fhost="$(forge_detail "$forge" 2 || true)"
+      fapi_hosts="$(forge_detail "$forge" 5 || true)"
+      fapi_hosts="${fapi_hosts//[[:space:]]/}"
+      [ -n "$fhost" ] || die "forge '$forge' has no host in /etc/devbox/forges.detail" 3
+      rules="$rules,allow@host:tcp:$RELAY_PORT,allow@$fhost:tcp:443"
+      secret_hosts="$fhost${fapi_hosts:+,$fapi_hosts}"
+      local -a forge_dns_hosts=("$fhost")
+      if [ -n "$fapi_hosts" ]; then
+        local -a api_hosts=()
+        IFS=',' read -r -a api_hosts <<< "$fapi_hosts"
+        for api_host in "${api_hosts[@]}"; do
+          [ -n "$api_host" ] && rules="$rules,allow@$api_host:tcp:443" && forge_dns_hosts+=("$api_host")
+        done
+      fi
+      # Enable private DNS answers only when a declared forge host actually resolves to an internal address.
+      hosts_resolve_private "${forge_dns_hosts[@]}" 8>&- && no_rebind=1 || true
+      # --tls-intercept blocks QUIC/HTTP3 on intercepted ports by default so HTTPS falls back to TCP for token substitution.
+      if [ -r "$TOKEN_DIR/$forge.token" ]; then
+        secret_args+=(--tls-intercept --secret "FORGE_TOKEN:passthrough=$HOST_ALIAS@$secret_hosts" --secret-violation-action block-and-log)
+      else
+        say "warning: $TOKEN_DIR/$forge.token absent — booting without forge API token"
+      fi
+    fi
+    if [ "$mode" = "full" ]; then
+      rules="$rules,allow@host:tcp:$PASEO_PORT"
+      [ "$PI_BRIDGE_PORT" -gt 0 ] && rules="$rules,allow@host:tcp:$PI_BRIDGE_PORT"
+    fi
+  fi
+
+  if [ -n "${lan_allow[0]:-}" ]; then
+    local r suffix
+    if [ "$PREVIEW_PORT_SPAN" -gt 0 ]; then
+      local preview_range="$PREVIEW_PORT_BASE-$((PREVIEW_PORT_BASE + PREVIEW_PORT_SPAN - 1))"
+      [ "$PREVIEW_PORT_SPAN" -eq 1 ] && preview_range="$PREVIEW_PORT_BASE"
+      rules="deny@host:tcp:$preview_range,deny@private:tcp:$preview_range,$rules"
+    fi
+    if [ "$mode" = "worker" ]; then
+      # Block Worker (LAN) from reaching Paseo, bots relay, or Pi tool bridge on gateway or host LAN IPs.
+      rules="deny@host:tcp:$PASEO_PORT,deny@private:tcp:$PASEO_PORT,deny@host:tcp:$BOTS_RELAY_PORT,deny@private:tcp:$BOTS_RELAY_PORT,$rules"
+      [ "$PI_BRIDGE_PORT" -gt 0 ] && rules="deny@host:tcp:$PI_BRIDGE_PORT,deny@private:tcp:$PI_BRIDGE_PORT,$rules"
+    elif [ -z "$bot_name_arg" ]; then
+      # Only paseo-bots (--bot-name) may reach the bots relay; block it for Full Access and native Bots.
+      rules="deny@host:tcp:$BOTS_RELAY_PORT,deny@private:tcp:$BOTS_RELAY_PORT,$rules"
+    fi
+    for r in "${lan_allow[@]}"; do
+      if [[ "$r" == "private" || "$r" == private:* ]]; then
+        # Expand "private" strictly to RFC1918 CIDRs (never 169.254/16 or 100.64/10).
+        suffix="${r#private}"
+        rules="$rules,allow@10.0.0.0/8${suffix},allow@172.16.0.0/12${suffix},allow@192.168.0.0/16${suffix}"
+      else
+        rules="$rules,allow@$r"
+      fi
+    done
+    # Private DNS answers are accepted globally; the IP/CIDR/port rules above still enforce access.
+    no_rebind=1
+  fi
+  [ "$no_rebind" = 1 ] && dns_args+=(--no-dns-rebind-protection)
+
+  if [ "$PI_ENABLED" = "1" ]; then
+    [ -r "$PI_MODELS_FILE" ] || die "missing Pi models catalog $PI_MODELS_FILE" 3
+    msb_mounts+=(--mount-file "$PI_MODELS_FILE:/root/.pi/agent/models.json:ro")
+    if [ -r "$PI_WEB_SEARCH_FILE" ]; then
+      msb_mounts+=(--mount-file "$PI_WEB_SEARCH_FILE:/root/.pi/agent/web-search.json:ro")
+    else
+      say "warning: $PI_WEB_SEARCH_FILE absent; booting without Pi web-search config"
+    fi
+  fi
+
+  local root_disk_spec="${ROOT_DISK_GB}G"
+  [ "$(stat -f -c %T "$MSB_HOME" 2>/dev/null 8>&- || true)" = "xfs" ] && root_disk_spec="flat:${ROOT_DISK_GB}G"
+  local -a msb_cmd=(
+    "$MSB" create "$IMAGE" --name "$instance" --pull never
+    --mount-dir "$clone:$guest_root" --mount-dir "$sessions_host:$sessions"
+    "${docker_args[@]}" "${msb_mounts[@]}"
+    --conf "$MSB_NETWORK_CONFIG"
+    --root-disk "$root_disk_spec"
+    --net-default-egress deny --net-rule "$rules" "${dns_args[@]}" "${secret_args[@]}"
+    --cpus "$cpus" --memory "${mem_mb}M" --thp madvise --nested-virt false
+  )
+  run_msb_vm "$forge" "$instance" "${msb_cmd[@]}" >&2 8>&- || die "msb create failed" 3
+}
+
+# Stream agy/vibe guest sessions into an opaque host tar (never unpacked on host, capped at 256 MiB).
+backup_guest_sessions() {
+  local instance="$1" backup_tar="$2"
+  [ "$AGY_ENABLED" = "1" ] || [ "$VIBE_ENABLED" = "1" ] || return 0
+  local backup_tmp="${backup_tar}.tmp" max_bytes=$((256 * 1024 * 1024)) tar_rc=0 sz=0
+  rm -f "$backup_tmp"
+  install -m 600 /dev/null "$backup_tmp"
+  set +e
+  "$MSB" exec "$instance" -- sh -c '
+    set -e
+    paths=""
+    [ -d /root/.gemini/antigravity-cli ] && paths="$paths root/.gemini/antigravity-cli"
+    [ -d /root/.vibe ] && paths="$paths root/.vibe"
+    [ -n "$paths" ] || exit 0
+    rc=0
+    tar -cf - -C / \
+      --exclude="root/.gemini/antigravity-cli/antigravity-oauth-token*" \
+      --exclude="root/.gemini/antigravity-cli/settings.json" \
+      --exclude="root/.gemini/antigravity-cli/cache/onboarding.json" \
+      --exclude="root/.vibe/config.toml" \
+      --exclude="root/.vibe/auth_mechanism.json" \
+      $paths || rc=$?
+    [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ] || exit "$rc"
+  ' </dev/null 8>&- | head -c $((max_bytes + 1)) > "$backup_tmp"
+  tar_rc="${PIPESTATUS[0]}"
+  set -e
+  [ -f "$backup_tmp" ] && sz="$(stat -c %s "$backup_tmp" 2>/dev/null || echo 0)"
+  if [ "$sz" -gt "$max_bytes" ]; then
+    say "warning: guest session archive in $instance exceeded 256 MiB limit; skipping session backup"
+    rm -f "$backup_tmp"
+    return 0
+  fi
+  if [ "$sz" -gt 0 ] && [ "$tar_rc" -eq 0 ]; then
+    mv -f "$backup_tmp" "$backup_tar"
+  else
+    [ "$tar_rc" -eq 0 ] || say "warning: guest session backup failed in $instance (exit $tar_rc); skipping"
+    rm -f "$backup_tmp"
+  fi
+}
+
+restore_guest_sessions() {
+  local instance="$1" backup_tar="$2"
+  [ -s "$backup_tar" ] || return 0
+  if "$MSB" exec "$instance" -- tar --no-overwrite-dir -xf - --no-same-owner -C / < "$backup_tar" >&2 8>&-; then
+    return 0
+  fi
+  say "warning: failed to restore guest agent sessions in $instance (backup kept at $backup_tar)"
+  return 1
+}
+
+# Validate/clamp requested memory (GiB) or return the clamped current/default memory in MiB.
+resolve_memory_mb() {
+  local mode="$1" mem_gb_arg="$2" cur_mb="${3:-}"
+  if [ "$mode" = "bot" ]; then
+    [ -z "$mem_gb_arg" ] || die "--memory-gb is only valid with worker or full" 2
+    printf '%s' "$BOT_MEMORY_MB"
+    return 0
+  fi
+  local host_gb max_gb mem_mb
+  host_gb="$(host_mem_gb)"
+  max_gb=$(( host_gb > 4 ? host_gb - 2 : 2 ))
+  if [ -n "$mem_gb_arg" ]; then
+    [[ "$mem_gb_arg" =~ ^[1-9][0-9]{0,3}$ ]] || die "--memory-gb must be a positive integer in GiB (got '$mem_gb_arg')" 2
+    if [ "$mem_gb_arg" -lt 2 ] || [ "$mem_gb_arg" -gt "$max_gb" ]; then
+      die "--memory-gb ${mem_gb_arg} must be between 2 and ${max_gb} GiB on this ${host_gb} GiB host" 2
+    fi
+    mem_mb=$(( mem_gb_arg * 1024 ))
+  else
+    mem_mb="$MEMORY_MB"
+    [[ "$cur_mb" =~ ^[0-9]+$ ]] && [ "$cur_mb" -gt 0 ] && mem_mb="$cur_mb"
+    [ "$mem_mb" -gt $(( max_gb * 1024 )) ] && mem_mb=$(( max_gb * 1024 ))
+  fi
+  printf '%s' "$mem_mb"
+}
+
+post_boot_guest() {
+  local instance="$1" mode="$2" guest_root="$3"
+  local post_cmd='rmdir /workspace 2>/dev/null || true; ln -sfn "$1" /workspace'
+  if [ "$mode" = "worker" ] || [ "$mode" = "full" ]; then
+    post_cmd="$post_cmd; nohup sh -c 'sleep 15 && exec /usr/local/bin/devbox-warmup' >/var/log/devbox-warmup.log 2>&1 </dev/null &"
+  fi
+  "$MSB" exec "$instance" -- sh -c "$post_cmd" _ "$guest_root" </dev/null >&2 8>&- || say "warning: post-boot setup failed in $instance"
+}
+
 # Wait until msb ssh serve and guest sshd emit an SSH banner on loopback.
 wait_ssh_ready() {
   local instance="$1" port="$2" i
@@ -348,6 +587,7 @@ json_connection() {
                   username: "root", identityFile: .keyFile, identitiesOnly: true}}
     + (if ((.lanAllow // []) | length) > 0 then {lanAllow: .lanAllow} else {} end)
     + (if .memoryMb != null then {memoryMb: .memoryMb} else {} end)
+    + ({imageKey, imageDigest, imageBuilt, specHash, rebuiltAt} | with_entries(select((.value // "") != "")))
   ' "$1/meta.json"
 }
 
@@ -396,22 +636,8 @@ cmd_create() {
   [ -z "$sha" ] || sha_ok "$sha" || die "sha must be 7 to 40 lowercase hex characters" 2
   [ -r "$MSB_NETWORK_CONFIG" ] || die "missing msb network config $MSB_NETWORK_CONFIG" 3
 
-  local host_gb max_gb mem_override_mb=""
-  if [ "$mode" != "bot" ]; then
-    host_gb="$(host_mem_gb)"
-    max_gb=$(( host_gb > 4 ? host_gb - 2 : 2 ))
-    if [ -n "$mem_gb_arg" ]; then
-      [[ "$mem_gb_arg" =~ ^[1-9][0-9]{0,3}$ ]] || die "--memory-gb must be a positive integer in GiB (got '$mem_gb_arg')" 2
-      if [ "$mem_gb_arg" -lt 2 ] || [ "$mem_gb_arg" -gt "$max_gb" ]; then
-        die "--memory-gb ${mem_gb_arg} must be between 2 and ${max_gb} GiB on this ${host_gb} GiB host" 2
-      fi
-      mem_override_mb=$(( mem_gb_arg * 1024 ))
-    elif [ "$MEMORY_MB" -gt $(( max_gb * 1024 )) ]; then
-      mem_override_mb=$(( max_gb * 1024 ))
-    fi
-  elif [ -n "$mem_gb_arg" ]; then
-    die "--memory-gb is only valid with worker or full" 2
-  fi
+  local mem_mb
+  mem_mb="$(resolve_memory_mb "$mode" "$mem_gb_arg")" || exit 2
 
   local lan_allow_json="[]"
   if [ -n "${lan_allow[0]:-}" ]; then
@@ -516,132 +742,42 @@ cmd_create() {
   jq -n --arg repo "$repo" --arg mode "$mode" --arg forge "$forge" --arg url "$url" \
         --arg branch "$branch" --arg instance "$instance" --arg port "$port" \
         --arg root "$guest_root" --arg sessions "$sessions" --arg key "$ENDPOINT_KEY" --arg dir "$dir" \
-        --arg tree_dir "$tree_dir" --arg image "$IMAGE" --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg pid "$$" \
+        --arg tree_dir "$tree_dir" --arg bot_name "$bot_name_arg" --arg image "$IMAGE" \
+        --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg pid "$$" \
         --argjson lan "$lan_allow_json" \
         '{repo: $repo, mode: $mode, forge: $forge, url: $url, branch: $branch, sha: "", instance: $instance,
           port: ($port | tonumber), projectRoot: $root, sessionsDir: $sessions, keyFile: $key, dir: $dir,
           created: $created, image: $image, creating: true, creatorPid: ($pid | tonumber)}
          + (if ($tree_dir | length) > 0 then {treeDir: $tree_dir} else {} end)
+         + (if ($bot_name | length) > 0 then {botName: $bot_name} else {} end)
          + (if ($lan | length) > 0 then {lanAllow: $lan} else {} end)' \
     > "$dir/meta.json.tmp" && mv -f "$dir/meta.json.tmp" "$dir/meta.json"
   exec 8>&-
 
-  local -a msb_mounts=() secret_args=() docker_args=() dns_args=(--dns-nameserver 127.0.0.53)
-  local cpus="$CPUS" mem_mb="${mem_override_mb:-$MEMORY_MB}" no_rebind=0
-  local rules="allow@public,allow@host:tcp:{{ inference_gateway_port | default(4000) }},allow@dns"
-  [ "$VIBE_KEYRING_PORT" -gt 0 ] && rules="$rules,allow@host:tcp:$VIBE_KEYRING_PORT"
-
+  local key_file=""
   if [ "$mode" = "bot" ]; then
-    if [ -z "$bot_dir" ]; then
-      mkdir -p "$clone"
-      chmod 0700 "$clone"
-    fi
-    [ -d "$PROJECTS_ROOT" ] && msb_mounts+=(--mount-dir "$PROJECTS_ROOT:/projects:ro,uid=0,gid=0")
-    rules="$rules,allow@host:tcp:$PASEO_PORT"
-    [ "$PI_BRIDGE_PORT" -gt 0 ] && rules="$rules,allow@host:tcp:$PI_BRIDGE_PORT"
-    if [ -n "$bot_name_arg" ]; then
-      mountpoint -q "$PASEO_BOTS_SKILLS_MOUNT_DIR" \
-        || die "idmapped bots skills mount '$PASEO_BOTS_SKILLS_MOUNT_DIR' is not mounted" 3
-      msb_mounts+=(--mount-dir "$PASEO_BOTS_SKILLS_MOUNT_DIR:$PASEO_BOTS_SKILLS_ROOT:ro,uid=0,gid=0")
-      rules="$rules,allow@host:tcp:$BOTS_RELAY_PORT"
-    fi
-    cpus="$BOT_CPUS"
-    mem_mb="$BOT_MEMORY_MB"
+    [ -n "$bot_dir" ] || { mkdir -p "$clone" && chmod 0700 "$clone"; }
   elif [ "$scratch" = 1 ]; then
     mkdir -p "$clone"
     chmod 0700 "$clone"
-    docker_args=(--mount-owned "/var/lib/docker:kind=disk,size=${DOCKER_GB}G")
   elif [ "$forge" = "public" ]; then
     GIT_LFS_SKIP_SMUDGE=1 GIT_TERMINAL_PROMPT=0 \
       git -c core.hooksPath=/dev/null -c http.followRedirects=false clone --quiet "$url" "$clone" >&2 \
       || die "public clone failed for $url" 3
     sha="$(checkout_branch "$clone" "$branch" "$sha")"
-    docker_args=(--mount-owned "/var/lib/docker:kind=disk,size=${DOCKER_GB}G")
   else
-    local key="$sb/id_ecdsa"
-    ssh-keygen -q -t ecdsa -b 384 -N '' -C "devbox-session:$instance" -f "$key"
-    sudo -n "$RELAY_KEY_HELPER" add "$instance" "$forge" "$repo.git" < "$key.pub" >&2 || die "could not register session key" 3
+    key_file="$sb/id_ecdsa"
+    ssh-keygen -q -t ecdsa -b 384 -N '' -C "devbox-session:$instance" -f "$key_file"
+    sudo -n "$RELAY_KEY_HELPER" add "$instance" "$forge" "$repo.git" < "$key_file.pub" >&2 || die "could not register session key" 3
     MADE_SESSION="$instance"
 
-    local ssh_cmd="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RELAY_KNOWN_HOSTS -p $RELAY_PORT"
+    local ssh_cmd="ssh -i $key_file -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RELAY_KNOWN_HOSTS -p $RELAY_PORT"
     GIT_LFS_SKIP_SMUDGE=1 GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$ssh_cmd" \
       git -c core.hooksPath=/dev/null clone --quiet "ssh://git-broker@$RELAY_HOST:$RELAY_PORT/$repo.git" "$clone" >&2 \
       || die "clone failed: forge or relay refused" 3
     sha="$(checkout_branch "$clone" "$branch" "$sha" "$ssh_cmd")"
     safe_git -C "$clone" remote set-url origin "ssh://git-broker/$repo.git"
-
-    sed "s|^\[$RELAY_HOST\]:$RELAY_PORT|[$HOST_ALIAS]:$RELAY_PORT|" "$RELAY_KNOWN_HOSTS" > "$sb/known_hosts"
-    cat > "$sb/ssh_config" <<CONF
-Host git-broker
-    HostName $HOST_ALIAS
-    Port $RELAY_PORT
-    User git-broker
-    IdentityFile ~/.ssh/id_ecdsa
-    IdentitiesOnly yes
-    UserKnownHostsFile ~/.ssh/known_hosts
-    StrictHostKeyChecking yes
-CONF
-    msb_mounts+=(--mount-file "$key:/root/.ssh/id_ecdsa" --mount-file "$sb/known_hosts:/root/.ssh/known_hosts" --mount-file "$sb/ssh_config:/root/.ssh/config")
-
-    local fhost fapi_hosts secret_hosts api_host
-    fhost="$(forge_detail "$forge" 2 || true)"
-    fapi_hosts="$(forge_detail "$forge" 5 || true)"
-    fapi_hosts="${fapi_hosts//[[:space:]]/}"
-    [ -n "$fhost" ] || die "forge '$forge' has no host in /etc/devbox/forges.detail" 3
-    rules="$rules,allow@host:tcp:$RELAY_PORT,allow@$fhost:tcp:443"
-    secret_hosts="$fhost${fapi_hosts:+,$fapi_hosts}"
-    local -a forge_dns_hosts=("$fhost")
-    if [ -n "$fapi_hosts" ]; then
-      local -a api_hosts=()
-      IFS=',' read -r -a api_hosts <<< "$fapi_hosts"
-      for api_host in "${api_hosts[@]}"; do
-        [ -n "$api_host" ] && rules="$rules,allow@$api_host:tcp:443" && forge_dns_hosts+=("$api_host")
-      done
-    fi
-    # Enable private DNS answers only when a declared forge host actually resolves to an internal address.
-    hosts_resolve_private "${forge_dns_hosts[@]}" && no_rebind=1 || true
-    # --tls-intercept blocks QUIC/HTTP3 on intercepted ports by default so HTTPS falls back to TCP for token substitution.
-    if [ -r "$TOKEN_DIR/$forge.token" ]; then
-      secret_args+=(--tls-intercept --secret "FORGE_TOKEN:passthrough=$HOST_ALIAS@$secret_hosts" --secret-violation-action block-and-log)
-    else
-      say "warning: $TOKEN_DIR/$forge.token absent — booting without forge API token"
-    fi
-    docker_args=(--mount-owned "/var/lib/docker:kind=disk,size=${DOCKER_GB}G")
   fi
-
-  if [ "$mode" = "full" ]; then
-    rules="$rules,allow@host:tcp:$PASEO_PORT"
-    [ "$PI_BRIDGE_PORT" -gt 0 ] && rules="$rules,allow@host:tcp:$PI_BRIDGE_PORT"
-  fi
-
-  if [ -n "${lan_allow[0]:-}" ]; then
-    local r suffix
-    if [ "$PREVIEW_PORT_SPAN" -gt 0 ]; then
-      local preview_range="$PREVIEW_PORT_BASE-$((PREVIEW_PORT_BASE + PREVIEW_PORT_SPAN - 1))"
-      [ "$PREVIEW_PORT_SPAN" -eq 1 ] && preview_range="$PREVIEW_PORT_BASE"
-      rules="deny@host:tcp:$preview_range,deny@private:tcp:$preview_range,$rules"
-    fi
-    if [ "$mode" = "worker" ]; then
-      # Block Worker (LAN) from reaching Paseo, bots relay, or Pi tool bridge on gateway or host LAN IPs.
-      rules="deny@host:tcp:$PASEO_PORT,deny@private:tcp:$PASEO_PORT,deny@host:tcp:$BOTS_RELAY_PORT,deny@private:tcp:$BOTS_RELAY_PORT,$rules"
-      [ "$PI_BRIDGE_PORT" -gt 0 ] && rules="deny@host:tcp:$PI_BRIDGE_PORT,deny@private:tcp:$PI_BRIDGE_PORT,$rules"
-    elif [ -z "$bot_name_arg" ]; then
-      # Only paseo-bots (--bot-name) may reach the bots relay; block it for Full Access and native Bots.
-      rules="deny@host:tcp:$BOTS_RELAY_PORT,deny@private:tcp:$BOTS_RELAY_PORT,$rules"
-    fi
-    for r in "${lan_allow[@]}"; do
-      if [[ "$r" == "private" || "$r" == private:* ]]; then
-        # Expand "private" strictly to RFC1918 CIDRs (never 169.254/16 or 100.64/10).
-        suffix="${r#private}"
-        rules="$rules,allow@10.0.0.0/8${suffix},allow@172.16.0.0/12${suffix},allow@192.168.0.0/16${suffix}"
-      else
-        rules="$rules,allow@$r"
-      fi
-    done
-    # Private DNS answers are accepted globally; the IP/CIDR/port rules above still enforce access.
-    no_rebind=1
-  fi
-  [ "$no_rebind" = 1 ] && dns_args+=(--no-dns-rebind-protection)
 
   if { [ "$mode" = "worker" ] || [ "$mode" = "full" ]; } && [ "$scratch" = 0 ]; then
     safe_git -C "$clone" config core.hooksPath /nonexistent-hooks
@@ -649,44 +785,226 @@ CONF
     safe_git -C "$clone" config user.email {{ devbox_git_user_email | quote }}
   fi
 
-  if [ "$PI_ENABLED" = "1" ]; then
-    [ -r "$PI_MODELS_FILE" ] || die "missing Pi models catalog $PI_MODELS_FILE" 3
-    msb_mounts+=(--mount-file "$PI_MODELS_FILE:/root/.pi/agent/models.json:ro")
-    if [ -r "$PI_WEB_SEARCH_FILE" ]; then
-      msb_mounts+=(--mount-file "$PI_WEB_SEARCH_FILE:/root/.pi/agent/web-search.json:ro")
-    else
-      say "warning: $PI_WEB_SEARCH_FILE absent; booting without Pi web-search config"
-    fi
-  fi
-  [ -n "$bot_name_arg" ] && assert_bot_dir_safe "$bot_dir" "$bot_name_arg"
-  local root_disk_spec="${ROOT_DISK_GB}G"
-  [ "$(stat -f -c %T "$MSB_HOME" 2>/dev/null || true)" = "xfs" ] && root_disk_spec="flat:${ROOT_DISK_GB}G"
-  local -a msb_cmd=(
-    "$MSB" create "$IMAGE" --name "$instance" --pull never
-    --mount-dir "$clone:$guest_root" --mount-dir "$sessions_host:$sessions"
-    "${docker_args[@]}" "${msb_mounts[@]}"
-    --conf "$MSB_NETWORK_CONFIG"
-    --root-disk "$root_disk_spec"
-    --net-default-egress deny --net-rule "$rules" "${dns_args[@]}" "${secret_args[@]}"
-    --cpus "$cpus" --memory "${mem_mb}M" --thp madvise --nested-virt false
-  )
-  run_msb_vm "$forge" "$instance" "${msb_cmd[@]}" >&2 || die "msb create failed" 3
+  local -a img_meta=()
+  mapfile -t img_meta < <(read_image_manifest)
+  local img_key="${img_meta[0]:-}" img_digest="${img_meta[1]:-}" img_built="${img_meta[2]:-}"
+  local spec_hash; spec_hash="$(current_spec_hash)"
+
+  provision_msb_vm "$instance" "$mode" "$forge" "$dir" "$clone" "$guest_root" "$sessions_host" "$sessions" "$mem_mb" "$bot_name_arg" "$key_file" "${lan_allow[@]}"
   MADE_SANDBOX="$instance"
 
   # Start SSH endpoint immediately so msb ssh serve initializes in parallel with guest setup.
   systemctl --user start "devbox-workspace@$instance" >&2 || { journalctl --user -u "devbox-workspace@$instance" -n 20 >&2 || true; die "SSH endpoint failed to start" 3; }
-  local post_cmd='rmdir /workspace 2>/dev/null || true; ln -sfn "$1" /workspace'
-  if [ "$mode" = "worker" ] || [ "$mode" = "full" ]; then
-    post_cmd="$post_cmd; nohup sh -c 'sleep 15 && exec /usr/local/bin/devbox-warmup' >/var/log/devbox-warmup.log 2>&1 </dev/null &"
-  fi
-  "$MSB" exec "$instance" -- sh -c "$post_cmd" _ "$guest_root" </dev/null >&2 || say "warning: post-boot setup failed in $instance"
+  post_boot_guest "$instance" "$mode" "$guest_root"
   sync_agy_auth "$instance" "$guest_root"
 
   meta_update "$dir" --arg sha "$sha" --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg mem_mb "$mem_mb" \
-    'del(.creating, .creatorPid) + {sha: $sha, memoryMb: ($mem_mb | tonumber), created: $created}'
+    --arg img_key "$img_key" --arg img_digest "$img_digest" --arg img_built "$img_built" --arg spec_hash "$spec_hash" \
+    'del(.creating, .creatorPid) + {sha: $sha, memoryMb: ($mem_mb | tonumber), created: $created, specHash: $spec_hash}
+     + ({imageKey: $img_key, imageDigest: $img_digest, imageBuilt: $img_built} | with_entries(select(.value != "")))'
 
   wait_ssh_ready "$instance" "$port" || { journalctl --user -u "devbox-workspace@$instance" -n 20 >&2 || true; die "SSH endpoint is not ready" 3; }
   ROLLBACK=0
+  json_connection "$dir"
+}
+
+cmd_rebuild() {
+  local instance="${1:-}"; [ -n "$instance" ] || usage; shift
+  instance_ok "$instance" || die "instance must match [a-z0-9][a-z0-9-]*" 2
+  local mem_gb_arg="" clear_lan=0
+  local -a lan_allow_arg=()
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --memory-gb) mem_gb_arg="${2:-}"; shift 2 ;;
+      --lan-allow) lan_allow_arg+=("${2:-}"); shift 2 ;;
+      --clear-lan) clear_lan=1; shift ;;
+      *) die "unknown or disallowed rebuild option: $1" 2 ;;
+    esac
+  done
+  [ "$clear_lan" = 0 ] || [ -z "${lan_allow_arg[0]:-}" ] || die "--clear-lan and --lan-allow are mutually exclusive" 2
+  [ -r "$MSB_NETWORK_CONFIG" ] || die "missing msb network config $MSB_NETWORK_CONFIG" 3
+
+  mkdir -p "$ROOT"; exec 8>"$LOCK_FILE"; flock 8
+  local dir; dir="$(find_instance "$instance")"
+  [ -n "$dir" ] || { exec 8>&-; die "unknown instance: $instance" 2; }
+  assert_not_creating "$dir" "$instance"
+  ensure_activity_dir "$dir"
+
+  local -a rmeta=()
+  mapfile -t rmeta < <(
+    jq -r '.mode // "worker", .forge // "", .repo // "", (.port // "" | tostring), .projectRoot // "", .sessionsDir // "", .treeDir // "", .botName // "", (.memoryMb // "" | tostring), (.archived // false | tostring), .archivedAt // ""' "$dir/meta.json"
+  )
+  local mode="${rmeta[0]:-worker}" forge="${rmeta[1]:-}" repo="${rmeta[2]:-}" port="${rmeta[3]:-}"
+  local guest_root="${rmeta[4]:-}" sessions="${rmeta[5]:-}" tree_dir="${rmeta[6]:-}" bot_name_arg="${rmeta[7]:-}"
+  local cur_mem_mb="${rmeta[8]:-}" was_archived="${rmeta[9]:-false}" prev_archived_at="${rmeta[10]:-}"
+  [ -n "$forge" ] && [[ "$port" =~ ^[0-9]+$ ]] && [ -n "$guest_root" ] || { exec 8>&-; die "corrupt meta.json for $instance" 3; }
+
+  local mem_mb
+  mem_mb="$(resolve_memory_mb "$mode" "$mem_gb_arg" "$cur_mem_mb" 8>&-)" || { exec 8>&-; exit 2; }
+
+  local -a lan_allow=()
+  local lan_allow_json="[]"
+  if [ "$clear_lan" = 1 ]; then
+    lan_allow=()
+    lan_allow_json="[]"
+  elif [ -n "${lan_allow_arg[0]:-}" ]; then
+    [ "$LAN_ENABLED" = "1" ] || { exec 8>&-; die "LAN access is disabled by host policy" 2; }
+    lan_allow_json="$(normalize_and_validate_lan_rules "${lan_allow_arg[@]}" 8>&-)" || { exec 8>&-; exit 2; }
+    mapfile -t lan_allow < <(printf '%s\n' "$lan_allow_json" | jq -r '.[]')
+  else
+    mapfile -t lan_allow < <(jq -r '(.lanAllow // [])[]' "$dir/meta.json" 2>/dev/null || true)
+    if [ -n "${lan_allow[0]:-}" ]; then
+      [ "$LAN_ENABLED" = "1" ] || { exec 8>&-; die "LAN access is disabled by host policy (pass --clear-lan to remove existing LAN rules)" 2; }
+      lan_allow_json="$(normalize_and_validate_lan_rules "${lan_allow[@]}" 8>&-)" || { exec 8>&-; exit 2; }
+      mapfile -t lan_allow < <(printf '%s\n' "$lan_allow_json" | jq -r '.[]')
+    fi
+  fi
+
+  # Resolve persistent host paths for /workspace and Pi sessions without moving them.
+  local clone=""
+  if [ -z "$bot_name_arg" ] && [ "$mode" = "bot" ] && [ -z "$tree_dir" ] && [[ "$guest_root" == "$PASEO_BOTS_ROOT/"* ]]; then
+    bot_name_arg="${guest_root#"$PASEO_BOTS_ROOT/"}"
+  fi
+  if [ -n "$bot_name_arg" ]; then
+    [ "$PASEO_BOTS_ENABLED" = "1" ] || { exec 8>&-; die "--bot-name is disabled by host policy" 2; }
+    bot_name_ok "$bot_name_arg" || { exec 8>&-; die "invalid bot name '$bot_name_arg'" 2; }
+    clone="$PASEO_BOTS_MOUNT_DIR/$bot_name_arg"
+    assert_bot_dir_safe "$clone" "$bot_name_arg"
+    mountpoint -q "$PASEO_BOTS_SKILLS_MOUNT_DIR" || { exec 8>&-; die "idmapped bots skills mount '$PASEO_BOTS_SKILLS_MOUNT_DIR' is not mounted" 3; }
+  else
+    mountpoint -q "$WORK_MOUNT" || { exec 8>&-; die "idmapped workspace mount '$WORK_MOUNT' is not mounted" 3; }
+    local leaf="repo"
+    [ "$repo" = "_scratch/ws" ] && leaf="scratch"
+    if [ -n "$tree_dir" ] && [ -d "$tree_dir/$leaf" ]; then
+      clone="$tree_dir/$leaf"
+    elif [[ "$guest_root" == "$WORK_MOUNT/"* ]] && [ -d "$TREES_ROOT/${guest_root#"$WORK_MOUNT/"}" ]; then
+      clone="$TREES_ROOT/${guest_root#"$WORK_MOUNT/"}"
+    elif [ -d "$guest_root" ]; then
+      clone="$guest_root"
+    fi
+    [ -n "$clone" ] && [ -d "$clone" ] || { exec 8>&-; die "cannot locate workspace directory for $instance" 3; }
+  fi
+
+  local sessions_host=""
+  [ -n "$sessions" ] || sessions="$dir/.devbox/sessions"
+  if [[ "$sessions" == "$SESSIONS_MOUNT/"* ]]; then
+    mountpoint -q "$SESSIONS_MOUNT" || { exec 8>&-; die "idmapped sessions mount '$SESSIONS_MOUNT' is not mounted" 3; }
+    sessions_host="$SESSIONS_ROOT/${sessions#"$SESSIONS_MOUNT/"}"
+    mkdir -p "$sessions_host"
+    chmod 0700 "$sessions_host"
+  else
+    sessions_host="$sessions"
+    mkdir -p "$sessions_host"
+    chgrp "$SHARED_GROUP" "$sessions_host"
+    chmod 3770 "$sessions_host"
+  fi
+
+  local key_file=""
+  if [ "$mode" != "bot" ] && [ "$forge" != "public" ] && [ "$forge" != "none" ]; then
+    forge_exists "$forge" || { exec 8>&-; die "forge '$forge' is not declared" 3; }
+    if [ -f "$dir/.devbox/id_ecdsa" ] && [ -f "$dir/.devbox/id_ecdsa.pub" ]; then
+      key_file="$dir/.devbox/id_ecdsa"
+    elif [ -f "$dir/.devbox/id_ed25519" ] && [ -f "$dir/.devbox/id_ed25519.pub" ]; then
+      key_file="$dir/.devbox/id_ed25519"
+    else
+      exec 8>&-
+      die "missing relay keypair in $dir/.devbox for $instance" 3
+    fi
+  fi
+
+  "$MSB" image inspect "$IMAGE" >/dev/null 2>&1 8>&- || { exec 8>&-; die "image $IMAGE is not loaded" 3; }
+
+  local cur_state
+  cur_state="$("$MSB" list 2>/dev/null 8>&- | awk -v n="$instance" '$1 == n { print $3 }' || true)"
+  [[ "$cur_state" == "running" || "$cur_state" == "paused" ]] || assert_host_mem
+  ensure_host_disk "$instance"
+  [ -f "$dir/meta.json" ] || { exec 8>&-; die "metadata missing for $instance" 3; }
+
+  if [ "$was_archived" = "true" ]; then
+    if [ -n "$key_file" ]; then
+      sudo -n "$RELAY_KEY_HELPER" add "$instance" "$forge" "$repo.git" < "${key_file}.pub" >&2 8>&- \
+        || { exec 8>&-; die "could not re-register relay key for $instance" 3; }
+    fi
+    ROLLBACK=1
+    RESTORE_INST="$instance"
+    RESTORE_DIR="$dir"
+    RESTORE_ARCHIVED_AT="${prev_archived_at:-$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)}"
+    meta_update "$dir" 'del(.archived, .archivedAt)'
+  fi
+
+  local backup_tar="$dir/.devbox/rebuild-sessions.tar" have_backup=0 restore_ok=0
+  rm -f "${backup_tar}.tmp"
+  ROLLBACK=1
+  REBUILD_BACKUP_TMP="${backup_tar}.tmp"
+  if [ "$AGY_ENABLED" = "1" ] || [ "$VIBE_ENABLED" = "1" ]; then
+    if [ -n "$cur_state" ]; then
+      rm -f "$backup_tar"
+      if [ "$cur_state" != "running" ]; then
+        if [ "$cur_state" = "paused" ]; then
+          run_msb_vm "$forge" "$instance" "$MSB" resume "$instance" >/dev/null 2>&1 8>&- \
+            || run_msb_vm "$forge" "$instance" "$MSB" start "$instance" >/dev/null 2>&1 8>&- || true
+        else
+          run_msb_vm "$forge" "$instance" "$MSB" start "$instance" >/dev/null 2>&1 8>&- || true
+        fi
+        cur_state="$("$MSB" list 2>/dev/null 8>&- | awk -v n="$instance" '$1 == n { print $3 }' || true)"
+      fi
+      if [ "$cur_state" = "running" ]; then
+        backup_guest_sessions "$instance" "$backup_tar"
+        [ -s "$backup_tar" ] && have_backup=1
+      else
+        say "warning: could not start old microVM $instance to back up agy/vibe sessions; continuing rebuild"
+      fi
+    elif [ -s "$backup_tar" ]; then
+      # Reuse completed backup left behind if a previous rebuild failed after msb rm.
+      have_backup=1
+    fi
+  else
+    rm -f "$backup_tar"
+  fi
+
+  systemctl --user stop "devbox-workspace@$instance" >/dev/null 2>&1 8>&- || true
+  "$MSB" stop "$instance" >/dev/null 2>&1 8>&- || true
+  "$MSB" rm -f "$instance" >/dev/null 2>&1 8>&- || true
+  local list_out
+  list_out="$("$MSB" list 2>/dev/null 8>&-)" || { exec 8>&-; die "could not verify msb removal for $instance" 3; }
+  if printf '%s\n' "$list_out" | awk -v n="$instance" '$1 == n { found=1 } END { exit !found }'; then
+    exec 8>&-
+    die "old microVM $instance still exists in msb after rm" 3
+  fi
+
+  local -a img_meta=()
+  mapfile -t img_meta < <(read_image_manifest)
+  local img_key="${img_meta[0]:-}" img_digest="${img_meta[1]:-}" img_built="${img_meta[2]:-}"
+  local spec_hash; spec_hash="$(current_spec_hash)"
+
+  provision_msb_vm "$instance" "$mode" "$forge" "$dir" "$clone" "$guest_root" "$sessions_host" "$sessions" "$mem_mb" "$bot_name_arg" "$key_file" "${lan_allow[@]}"
+  MADE_SANDBOX="$instance"
+
+  systemctl --user restart "devbox-workspace@$instance" >&2 8>&- || { journalctl --user -u "devbox-workspace@$instance" -n 20 >&2 8>&- || true; die "SSH endpoint failed to start for $instance" 3; }
+  post_boot_guest "$instance" "$mode" "$guest_root"
+  if [ "$have_backup" = 1 ]; then
+    restore_guest_sessions "$instance" "$backup_tar" && restore_ok=1 || true
+  fi
+  sync_agy_auth "$instance" "$guest_root"
+
+  meta_update "$dir" \
+    --arg image "$IMAGE" --arg mem_mb "$mem_mb" --arg rebuilt "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --arg img_key "$img_key" --arg img_digest "$img_digest" --arg img_built "$img_built" \
+    --arg spec_hash "$spec_hash" --arg bot_name "$bot_name_arg" --argjson lan "$lan_allow_json" \
+    'del(.creating, .creatorPid, .archived, .archivedAt, .lanAllow)
+     + {image: $image, memoryMb: ($mem_mb | tonumber), specHash: $spec_hash, rebuiltAt: $rebuilt}
+     + (if ($lan | length) > 0 then {lanAllow: $lan} else {} end)
+     + ({botName: $bot_name, imageKey: $img_key, imageDigest: $img_digest, imageBuilt: $img_built} | with_entries(select(.value != "")))'
+
+  wait_ssh_ready "$instance" "$port" 8>&- || { journalctl --user -u "devbox-workspace@$instance" -n 20 >&2 8>&- || true; die "SSH endpoint is not ready for $instance" 3; }
+  touch "$dir/.devbox/last_active" 2>/dev/null || true
+  ROLLBACK=0
+  RESTORE_INST=""
+  MADE_SANDBOX=""
+  REBUILD_BACKUP_TMP=""
+  [ "$restore_ok" = 1 ] && rm -f "$backup_tar"
+  _prune_image_cache
+  exec 8>&-
   json_connection "$dir"
 }
 
@@ -763,14 +1081,14 @@ avail_disk_gb() {
   df -Pk "$p1" "$p2" | awk 'NR>1 { g = int($4 / 1048576); if (m == "" || g < m) m = g } END { print m + 0 }'
 }
 
-# Prints archived instances eligible for eviction (oldest first), keeping the $1 newest.
+# Print archived instances eligible for eviction (oldest first), keeping $1 newest (excluding optional $2).
 archived_evictable() {
-  local keep="$1" out
+  local keep="$1" exclude="${2:-}" out
   local -a metas=()
   collect_metas metas
   [ -n "${metas[0]:-}" ] || return 0
-  if ! out="$(jq -rs --argjson keep "$keep" '
-    map(select((.creating // false | not) and (.archived // false)))
+  if ! out="$(jq -rs --argjson keep "$keep" --arg exclude "$exclude" '
+    map(select((.creating // false | not) and (.archived // false) and (.instance != $exclude)))
     | sort_by(.archivedAt // .created // "")
     | .[0:([length - $keep, 0] | max)][].instance
   ' "${metas[@]}" 8>&-)"; then
@@ -809,6 +1127,7 @@ _prune_image_cache() {
 
 # Caller must hold flock 8 on $LOCK_FILE; evicts oldest archives down to MIN_ARCHIVED if disk is low.
 ensure_host_disk() {
+  local exclude="${1:-}"
   [ "$MIN_FREE_DISK_GB" -gt 0 ] || return 0
   local free_gb; free_gb="$(avail_disk_gb)"
   if [ "${free_gb:-0}" -lt "$MIN_FREE_DISK_GB" ]; then
@@ -817,7 +1136,7 @@ ensure_host_disk() {
   fi
   if [ "${free_gb:-0}" -lt "$MIN_FREE_DISK_GB" ]; then
     local -a evictable=()
-    mapfile -t evictable < <(archived_evictable "$MIN_ARCHIVED")
+    mapfile -t evictable < <(archived_evictable "$MIN_ARCHIVED" "$exclude")
     local inst
     for inst in "${evictable[@]}"; do
       [ -n "$inst" ] || continue
@@ -1000,6 +1319,9 @@ cmd_resume() {
   fi
   sync_agy_auth "$instance" "$rroot"
   wait_ssh_ready "$instance" "$rport" 8>&- || die "SSH endpoint did not become ready for $instance" 3
+  if [ "$(meta_get '.creating // false' "$dir" 2>/dev/null || echo false)" = "true" ]; then
+    meta_update "$dir" 'del(.creating, .creatorPid)'
+  fi
   touch "$dir/.devbox/last_active" 2>/dev/null || true
   ROLLBACK=0
   RESTORE_INST=""
@@ -1018,7 +1340,23 @@ cmd_ls() {
   msb_table="$("$MSB" list 2>/dev/null || true)"
   local st_map='($tbl | split("\n") | map(split(" ") | map(select(length > 0))) | map(select(length >= 3 and .[0] != "NAME") | {key: .[0], value: .[2]}) | from_entries) as $st'
   if [ "$json" = "--json" ]; then
-    jq -cs --arg tbl "$msb_table" "$st_map"' | map(select(.creating // false | not) | . + {state: ($st[.instance] // "missing")})' "${metas[@]}"
+    local -a img_meta=()
+    mapfile -t img_meta < <(read_image_manifest)
+    local cur_key="${img_meta[0]:-}" cur_digest="${img_meta[1]:-}" cur_built="${img_meta[2]:-}"
+    local cur_spec; cur_spec="$(current_spec_hash)"
+    jq -cs --arg tbl "$msb_table" --arg cur_key "$cur_key" --arg cur_digest "$cur_digest" \
+           --arg cur_built "$cur_built" --arg cur_spec "$cur_spec" "$st_map"'
+      | map(
+          select(.creating // false | not)
+          | . + {
+              state: ($st[.instance] // "missing"),
+              recipeOutdated: (($cur_key != "") and ((.imageKey // "") != $cur_key)),
+              configOutdated: ((.specHash // "") != $cur_spec),
+              nightlyOutdated: (($cur_digest != "") and ((.imageDigest // "") != $cur_digest)),
+              latestImageDigest: $cur_digest,
+              latestImageBuilt: $cur_built
+            }
+        )' "${metas[@]}"
   else
     jq -rs --arg tbl "$msb_table" "$st_map"' | .[] | select(.creating // false | not) | (($st[.instance] // "missing") + (if (.archived // false) then "(archived)" else "" end)) as $s | [.instance, (.mode // "worker"), .forge, .repo, .branch, (.port | tostring), $s] | join("\t")' "${metas[@]}"
   fi
@@ -1108,6 +1446,7 @@ cmd_exec() {
 
 case "${1:-}" in
   create)         shift; cmd_create "$@" ;;
+  rebuild)        shift; cmd_rebuild "$@" ;;
   archive)        shift; cmd_archive "$@" ;;
   destroy)        shift; cmd_destroy "$@" ;;
   resume)         shift; cmd_resume "$@" ;;

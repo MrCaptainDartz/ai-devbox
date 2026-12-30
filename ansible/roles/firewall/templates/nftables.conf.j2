@@ -80,6 +80,9 @@ table inet devbox {
 
   chain output {
     type filter hook output priority 0; policy accept;
+
+    # Block outbound SMTP (TCP 25) to prevent spam/IP blacklisting from compromised workloads.
+    oifname != "lo" tcp dport 25 counter drop
 {% if dev_egress_filter_enabled | default(true) %}
 {% set egress_uids = [firewall_paseo_uid | int]
    + ([firewall_infer_uid | int] if (inference_gateway_enabled | default(true)) else [])

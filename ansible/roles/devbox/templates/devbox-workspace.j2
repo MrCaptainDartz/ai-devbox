@@ -307,7 +307,7 @@ provision_msb_vm() {
   local sb="$dir/.devbox"
   local -a msb_mounts=() secret_args=() docker_args=() dns_args=(--dns-nameserver 127.0.0.53)
   local cpus="$CPUS" no_rebind=0
-  local rules="allow@public{% if inference_gateway_enabled | default(true) %},allow@host:tcp:{{ inference_gateway_port | default(4000) }}{% endif %},allow@dns"
+  local rules="deny@public:tcp:25,allow@public{% if inference_gateway_enabled | default(true) %},allow@host:tcp:{{ inference_gateway_port | default(4000) }}{% endif %},allow@dns"
   [ "$VIBE_KEYRING_PORT" -gt 0 ] && rules="$rules,allow@host:tcp:$VIBE_KEYRING_PORT"
 
   if [ "$mode" = "bot" ]; then

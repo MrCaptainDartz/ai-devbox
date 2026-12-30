@@ -32,6 +32,13 @@ if [ -f /etc/devbox-agents ] && grep -qx mistral-vibe /etc/devbox-agents; then
   check vibe-acp   vibe-acp --version
 fi
 check python3    python3 --version
+check uv         uv --version
+check sqlite3    sqlite3 --version
+check zip        command -v zip
+check tree       tree --version
+check pdftotext  pdftotext -v
+check chromium   chromium --version
+check xvfb       command -v Xvfb
 check ansible-lint ansible-lint --version
 check tofu       tofu version
 check tflint     tflint --version

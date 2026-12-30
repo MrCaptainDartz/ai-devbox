@@ -3,15 +3,18 @@
 ARG BASE=debian:bookworm-slim
 FROM ${BASE}
 
-ENV DEBIAN_FRONTEND=noninteractive
+ENV DEBIAN_FRONTEND=noninteractive \
+    CHROME_BIN=/usr/bin/chromium \
+    PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium
 
-# Base system and Docker daemon (per-workspace storage via msb --mount-owned).
+# Base system, Docker daemon (per-workspace storage via msb --mount-owned), and headless Chromium.
 RUN apt-get update -qq \
  && apt-get install -y -qq --no-install-recommends \
       bash ca-certificates coreutils curl fd-find file git git-lfs gnupg iputils-ping jq less libcap2-bin \
       iproute2 traceroute bind9-dnsutils netcat-openbsd tcpdump lsof wget rsync \
       openssh-client procps python3 python3-venv python3-pip \
-      ripgrep unzip nano xz-utils build-essential make \
+      ripgrep unzip zip tree sqlite3 poppler-utils nano xz-utils build-essential make \
+      chromium xvfb fonts-dejavu-core fonts-liberation fonts-noto-color-emoji \
       docker.io containerd iptables \
  && apt-get clean \
  && rm -rf /var/lib/apt/lists/* \
@@ -63,7 +66,15 @@ RUN set -eu; cd /tmp; \
     python3 -m venv /opt/ansible-lint; \
     /opt/ansible-lint/bin/pip install --quiet --no-cache-dir ansible-lint; \
     ln -sf /opt/ansible-lint/bin/ansible-lint /usr/local/bin/ansible-lint; \
-    ln -sf /opt/ansible-lint/bin/ansible-playbook /usr/local/bin/ansible-playbook
+    ln -sf /opt/ansible-lint/bin/ansible-playbook /usr/local/bin/ansible-playbook; \
+    uv_ver="$(curl -fsSLI --retry 3 -o /dev/null -w '%{url_effective}' "https://github.com/astral-sh/uv/releases/latest" | sed 's|.*/tag/v\?||')"; \
+    uv_asset="uv-x86_64-unknown-linux-gnu.tar.gz"; \
+    uv_base="https://github.com/astral-sh/uv/releases/download/${uv_ver}"; \
+    curl -fsSL --retry 3 -o "/tmp/${uv_asset}" "${uv_base}/${uv_asset}"; \
+    curl -fsSL --retry 3 -o "/tmp/${uv_asset}.sha256" "${uv_base}/${uv_asset}.sha256"; \
+    (cd /tmp && sha256sum -c --quiet "${uv_asset}.sha256"); \
+    tar -xzf "/tmp/${uv_asset}" -C /usr/local/bin --strip-components=1; \
+    rm -f "/tmp/${uv_asset}" "/tmp/${uv_asset}.sha256"
 
 # Latest coding agents (separate layers so config edits do not invalidate heavy tool downloads).
 RUN : > /etc/devbox-agents
@@ -88,14 +99,6 @@ RUN set -eu; \
 ARG INSTALL_VIBE=0
 RUN set -eu; \
     if [ "${INSTALL_VIBE}" = "1" ]; then \
-      uv_ver="$(curl -fsSLI --retry 3 -o /dev/null -w '%{url_effective}' "https://github.com/astral-sh/uv/releases/latest" | sed 's|.*/tag/v\?||')"; \
-      uv_asset="uv-x86_64-unknown-linux-gnu.tar.gz"; \
-      uv_base="https://github.com/astral-sh/uv/releases/download/${uv_ver}"; \
-      curl -fsSL --retry 3 -o "/tmp/${uv_asset}" "${uv_base}/${uv_asset}"; \
-      curl -fsSL --retry 3 -o "/tmp/${uv_asset}.sha256" "${uv_base}/${uv_asset}.sha256"; \
-      (cd /tmp && sha256sum -c --quiet "${uv_asset}.sha256"); \
-      tar -xzf "/tmp/${uv_asset}" -C /usr/local/bin --strip-components=1; \
-      rm -f "/tmp/${uv_asset}" "/tmp/${uv_asset}.sha256"; \
       UV_TOOL_DIR=/opt/vibe-tools UV_TOOL_BIN_DIR=/usr/local/bin UV_PYTHON_INSTALL_DIR=/opt/vibe-python \
         /usr/local/bin/uv tool install --python 3.14 --compile-bytecode --quiet mistral-vibe; \
       /usr/local/bin/uv cache clean; \

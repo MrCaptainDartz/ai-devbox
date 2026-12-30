@@ -62,7 +62,7 @@
       - "{{ item.cidrs | to_json }}"
   loop:
     - { set: paseo_direct_cidrs, cidrs: "{{ paseo_server_direct_cidrs | default([], true) }}" }
-    - { set: preview_direct_cidrs, cidrs: "{{ (devbox_workspace_preview_direct_cidrs | default([], true)) if ((devbox_workspace_preview_port_span | default(100) | int) > 0) else [] }}" }
+    - { set: forward_direct_cidrs, cidrs: "{{ (devbox_workspace_forward_direct_cidrs | default([], true)) if ((devbox_workspace_forward_port_span | default(100) | int) > 0) else [] }}" }
   loop_control:
     label: "{{ item.set }}"
   register: audit_direct_cidrs
@@ -78,59 +78,59 @@
   loop_control:
     label: "{{ item.item.set }}"
 
-- name: Verify P-384 preview TLS CA and leaf certificate when direct HTTPS previews are enabled
+- name: Verify P-384 port-forward TLS CA and leaf certificate when direct HTTPS forwarding is enabled
   ansible.builtin.shell:
     executable: /bin/bash
     cmd: |
       set -euo pipefail
       dir={{ paseo_server_config_dir | default('/etc/paseo') | quote }}
       paseo_grp={{ paseo_server_user | default(audit_dev_name) | quote }}
-      tls_ip={{ (devbox_workspace_preview_tls_ip | default('', true) | trim) | quote }}
+      tls_ip={{ (devbox_workspace_forward_tls_ip | default('', true) | trim) | quote }}
       if [ -z "$tls_ip" ]; then
         tls_ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}' || true)"
       fi
       [ -n "$tls_ip" ] || tls_ip={{ ansible_host | quote }}
-      base={{ devbox_workspace_preview_port_base | default(2400) | int }}
-      end=$((base + {{ devbox_workspace_preview_port_span | default(100) | int }} - 1))
+      base={{ devbox_workspace_forward_port_base | default(2400) | int }}
+      end=$((base + {{ devbox_workspace_forward_port_span | default(100) | int }} - 1))
       key_matches() {
         local kp cp
         kp="$(openssl pkey -in "$1" -pubout)"
         cp="$(openssl x509 -in "$2" -pubkey -noout)"
         [ -n "$kp" ] && [ "$kp" = "$cp" ]
       }
-      [ "$(stat -c '%U:%G %a' "$dir/preview-ca.key")" = "root:root 600" ]
-      [ "$(stat -c '%U:%G %a' "$dir/preview-tls.key")" = "root:${paseo_grp} 640" ]
-      [ "$(stat -c '%U:%G %a' "$dir/preview-tls.crt")" = "root:${paseo_grp} 640" ]
-      key_matches "$dir/preview-ca.key" "$dir/preview-ca.crt"
-      key_matches "$dir/preview-tls.key" "$dir/preview-tls.crt"
-      openssl x509 -in "$dir/preview-ca.crt" -noout -checkend 86400 >/dev/null
-      openssl x509 -in "$dir/preview-tls.crt" -noout -checkend 86400 >/dev/null
-      openssl x509 -in "$dir/preview-tls.crt" -noout -checkip "$tls_ip" >/dev/null
-      openssl verify -CAfile "$dir/preview-ca.crt" "$dir/preview-tls.crt" >/dev/null
-      ca_txt="$(openssl x509 -in "$dir/preview-ca.crt" -noout -text)"
-      leaf_txt="$(openssl x509 -in "$dir/preview-tls.crt" -noout -text)"
+      [ "$(stat -c '%U:%G %a' "$dir/forward-ca.key")" = "root:root 600" ]
+      [ "$(stat -c '%U:%G %a' "$dir/forward-tls.key")" = "root:${paseo_grp} 640" ]
+      [ "$(stat -c '%U:%G %a' "$dir/forward-tls.crt")" = "root:${paseo_grp} 640" ]
+      key_matches "$dir/forward-ca.key" "$dir/forward-ca.crt"
+      key_matches "$dir/forward-tls.key" "$dir/forward-tls.crt"
+      openssl x509 -in "$dir/forward-ca.crt" -noout -checkend 86400 >/dev/null
+      openssl x509 -in "$dir/forward-tls.crt" -noout -checkend 86400 >/dev/null
+      openssl x509 -in "$dir/forward-tls.crt" -noout -checkip "$tls_ip" >/dev/null
+      openssl verify -CAfile "$dir/forward-ca.crt" "$dir/forward-tls.crt" >/dev/null
+      ca_txt="$(openssl x509 -in "$dir/forward-ca.crt" -noout -text)"
+      leaf_txt="$(openssl x509 -in "$dir/forward-tls.crt" -noout -text)"
       grep -Fq "ASN1 OID: secp384r1" <<< "$ca_txt"
       grep -Fq "ASN1 OID: secp384r1" <<< "$leaf_txt"
       grep -Fq "IP:${tls_ip}/255.255.255.255" <<< "$ca_txt"
-      # Active preview TLS listeners must bind strictly to tls_ip, never wildcard 0.0.0.0/[::].
+      # Active port-forward TLS listeners must bind strictly to tls_ip, never wildcard 0.0.0.0/[::].
       ! ss -H -tlnp | awk -v lo="$base" -v hi="$end" '
         $4 ~ /^(0\.0\.0\.0|\*|\[::\]):/ { n=split($4,a,":"); p=a[n]+0; if (p>=lo && p<=hi) found=1 }
         END { exit(found ? 0 : 1) }'
-  register: audit_preview_tls
+  register: audit_forward_tls
   changed_when: false
   failed_when: false
   when:
-    - (devbox_workspace_preview_direct_cidrs | default([], true)) | length > 0
-    - (devbox_workspace_preview_port_span | default(100) | int) > 0
+    - (devbox_workspace_forward_direct_cidrs | default([], true)) | length > 0
+    - (devbox_workspace_forward_port_span | default(100) | int) > 0
 
-- name: Assert preview TLS CA and leaf certificate are valid P-384 and properly scoped
+- name: Assert port-forward TLS CA and leaf certificate are valid P-384 and properly scoped
   ansible.builtin.assert:
     that:
-      - audit_preview_tls.rc | default(1) == 0
-    fail_msg: "Preview TLS certificate audit failed: {{ audit_preview_tls.stderr | default('') | trim }}"
+      - audit_forward_tls.rc | default(1) == 0
+    fail_msg: "Port-forward TLS certificate audit failed: {{ audit_forward_tls.stderr | default('') | trim }}"
   when:
-    - (devbox_workspace_preview_direct_cidrs | default([], true)) | length > 0
-    - (devbox_workspace_preview_port_span | default(100) | int) > 0
+    - (devbox_workspace_forward_direct_cidrs | default([], true)) | length > 0
+    - (devbox_workspace_forward_port_span | default(100) | int) > 0
 
 - name: Probe egress policy for paseo, ollama, and infer-gateway
   ansible.builtin.shell:

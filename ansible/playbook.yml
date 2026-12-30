@@ -81,11 +81,11 @@
           - (dev_egress_loopback_allowed_udp_ports | default([]) | map('string') | intersect(['22', '53'])) | length == 0
           - (inference_gateway_upstream_url | default('http://127.0.0.1:11434') | urlsplit('port') | default(11434, true) | string) not in ['22', '53']
           - ((devbox_workspace_ssh_port_span | default(100) | int) == 0) or ((devbox_workspace_ssh_port_base | default(2300) | int) > 53)
-          - ((devbox_workspace_preview_port_span | default(100) | int) == 0) or ((devbox_workspace_preview_port_base | default(2400) | int) > 53)
+          - ((devbox_workspace_forward_port_span | default(100) | int) == 0) or ((devbox_workspace_forward_port_base | default(2400) | int) > 53)
         fail_msg: >-
           Port 22 (the host's sshd) and port 53 (name resolution) are never doors for the agent zone:
           remove them from dev_egress_loopback_extra_ports, dev_egress_loopback_allowed_udp_ports,
-          the gateway upstream URL, or the devbox workspace/preview port ranges.
+          the gateway upstream URL, or the devbox workspace SSH/forward port ranges.
       when: dev_egress_filter_enabled | default(true)
 
     - name: Pre-flight check that Paseo auxiliary ports are valid and do not collide
@@ -102,8 +102,8 @@
              + ([{'name': 'paseo_vibe_keyring_port', 'port': vibe_keyring_port | int}] if (vibe_keyring_needed | bool) else []) }}
         ssh_base: "{{ devbox_workspace_ssh_port_base | default(2300) | int }}"
         ssh_end: "{{ (devbox_workspace_ssh_port_base | default(2300) | int) + (devbox_workspace_ssh_port_span | default(100) | int) }}"
-        preview_base: "{{ devbox_workspace_preview_port_base | default(2400) | int }}"
-        preview_end: "{{ (devbox_workspace_preview_port_base | default(2400) | int) + (devbox_workspace_preview_port_span | default(100) | int) }}"
+        forward_base: "{{ devbox_workspace_forward_port_base | default(2400) | int }}"
+        forward_end: "{{ (devbox_workspace_forward_port_base | default(2400) | int) + (devbox_workspace_forward_port_span | default(100) | int) }}"
       ansible.builtin.assert:
         that:
           - 1024 <= (item.port | int) <= 65535
@@ -112,8 +112,8 @@
           - (not (inference_gateway_enabled | default(true))) or ((item.port | int) not in [inference_gateway_port | default(4000) | int, inference_gateway_upstream_url | default('http://127.0.0.1:11434') | urlsplit('port') | default(11434, true) | int])
           - (not (git_broker_enabled | default(false))) or ((item.port | int) != (git_broker_ssh_port | default(2222) | int))
           - not ((ssh_base | int) <= (item.port | int) < (ssh_end | int))
-          - not ((preview_base | int) <= (item.port | int) < (preview_end | int))
-        fail_msg: "{{ item.name }} ({{ item.port }}) must be in 1024..65535 and distinct from active service ports and SSH/preview ranges."
+          - not ((forward_base | int) <= (item.port | int) < (forward_end | int))
+        fail_msg: "{{ item.name }} ({{ item.port }}) must be in 1024..65535 and distinct from active service ports and SSH/forward ranges."
       loop: "{{ active_aux_ports }}"
       tags: [always]
 
@@ -140,7 +140,7 @@
           - "{{ item.cidrs | to_json }}"
       loop:
         - { name: paseo_server_direct_cidrs, cidrs: "{{ paseo_server_direct_cidrs | default([], true) }}" }
-        - { name: devbox_workspace_preview_direct_cidrs, cidrs: "{{ devbox_workspace_preview_direct_cidrs | default([], true) }}" }
+        - { name: devbox_workspace_forward_direct_cidrs, cidrs: "{{ devbox_workspace_forward_direct_cidrs | default([], true) }}" }
       loop_control:
         label: "{{ item.name }}"
       changed_when: false

@@ -12,9 +12,9 @@ audit_inference_alias: "{{ (inference_gateway_models | default([{'alias': 'fast-
 audit_public_expected_ports: >-
   {{ (['22']
       + ([paseo_server_port | default(6767)] if ((paseo_server_direct_cidrs | default([], true)) | length > 0) else [])
-      + (range(devbox_workspace_preview_port_base | default(2400) | int,
-               (devbox_workspace_preview_port_base | default(2400) | int) + (devbox_workspace_preview_port_span | default(100) | int)) | list
-         if ((devbox_workspace_preview_direct_cidrs | default([], true)) | length > 0) else [])
+      + (range(devbox_workspace_forward_port_base | default(2400) | int,
+               (devbox_workspace_forward_port_base | default(2400) | int) + (devbox_workspace_forward_port_span | default(100) | int)) | list
+         if ((devbox_workspace_forward_direct_cidrs | default([], true)) | length > 0) else [])
      ) | map('string') | unique | list }}
 
 audit_expected_ports: >-
@@ -29,8 +29,8 @@ audit_expected_ports: >-
       + ([paseo_vibe_keyring_port | default(6770)] if ('mistral-vibe' in (devbox_agents | default(['pi']))) else [])
       + (range(devbox_workspace_ssh_port_base | default(2300) | int,
                 (devbox_workspace_ssh_port_base | default(2300) | int) + (devbox_workspace_ssh_port_span | default(100) | int)) | list)
-      + (range(devbox_workspace_preview_port_base | default(2400) | int,
-               (devbox_workspace_preview_port_base | default(2400) | int) + (devbox_workspace_preview_port_span | default(100) | int)) | list)
+      + (range(devbox_workspace_forward_port_base | default(2400) | int,
+               (devbox_workspace_forward_port_base | default(2400) | int) + (devbox_workspace_forward_port_span | default(100) | int)) | list)
       + (dev_egress_loopback_extra_ports | default([]))
       ) | map('string') | unique | list }}
 

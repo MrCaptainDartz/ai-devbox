@@ -19,7 +19,7 @@ import {
   validateLanRules,
   type LanApprovalRequest,
 } from "./shared/lan";
-import { listPreviewsRpc, startPreviewRpc, stopPreviewRpc, type PreviewEntry } from "./shared/previews";
+import { listPortsRpc, startPortForwardRpc, stopPortForwardRpc, type PortForward } from "./shared/ports";
 import { getSandboxStatusRpc, rebuildSandboxRpc, type SandboxStatus } from "./shared/sandbox";
 import {
   deleteProjectRpc,
@@ -42,11 +42,11 @@ const {
   sshHost: SSH_HOST,
   endpointKey: ENDPOINT_KEY,
   lanEnabled: LAN_ENABLED,
-  previewPortBase: PREVIEW_PORT_BASE,
-  previewPortSpan: PREVIEW_PORT_SPAN,
-  previewTlsHost: PREVIEW_TLS_HOST,
-  previewTlsCertFile: PREVIEW_TLS_CERT_FILE,
-  previewTlsKeyFile: PREVIEW_TLS_KEY_FILE,
+  forwardPortBase: FORWARD_PORT_BASE,
+  forwardPortSpan: FORWARD_PORT_SPAN,
+  forwardTlsHost: FORWARD_TLS_HOST,
+  forwardTlsCertFile: FORWARD_TLS_CERT_FILE,
+  forwardTlsKeyFile: FORWARD_TLS_KEY_FILE,
   agents: ENABLED_AGENTS,
   models: MODEL_ALIASES,
 } = RUNTIME_CONFIG;
@@ -108,11 +108,11 @@ interface SyncResult { project: string; ok: boolean; sha?: string; error?: strin
 interface PendingLanRequest extends LanApprovalRequest {
   resolve: (decision: { approved: boolean; lanAllow?: string[]; reason?: string }) => void;
 }
-interface ActivePreview extends PreviewEntry { proc: ChildProcess; closeTls?: () => void; }
+interface ActivePortForward extends PortForward { proc: ChildProcess; closeTls?: () => void; }
 
 const pendingLanRequests = new Map<string, PendingLanRequest>();
-const activePreviews = new Map<string, ActivePreview>();
-const reservedPreviewPorts = new Set<number>();
+const activePortForwards = new Map<string, ActivePortForward>();
+const reservedForwardPorts = new Set<number>();
 const rebuildingInstances = new Set<string>();
 
 const errMsg = (err: unknown): string => (err instanceof Error ? err.message : String(err));
@@ -421,10 +421,10 @@ function parseOptionalMemoryGb(raw: unknown): number | undefined {
   return gb;
 }
 
-const PREVIEW_TLS_GROUPS = "X25519MLKEM768:SecP384r1MLKEM1024:P-384:X25519";
+const FORWARD_TLS_GROUPS = "X25519MLKEM768:SecP384r1MLKEM1024:P-384:X25519";
 const IPV6_LOOPBACK_HEX = "00000000000000000000000001000000|00000000000000000000000000000000|0000000000000000FFFF00000100007F";
 
-const toPreviewEntry = ({ proc: _proc, closeTls: _closeTls, ...entry }: ActivePreview): PreviewEntry => entry;
+const toPortForward = ({ proc: _proc, closeTls: _closeTls, ...entry }: ActivePortForward): PortForward => entry;
 
 const toSandboxStatus = (record: SandboxRecord): SandboxStatus => ({
   instance: record.instance,
@@ -485,7 +485,7 @@ async function rebuildSandboxForWorkspace(
 
   rebuildingInstances.add(sandbox.instance);
   try {
-    stopPreviewsForInstance(sandbox.instance);
+    stopPortForwardsForInstance(sandbox.instance);
     await runHelper(helperArgs, 180_000);
     const state = await refreshSandboxState(true);
     const updated = state[sandbox.projectRoot] ?? findSandboxForPath(dir);
@@ -497,18 +497,18 @@ async function rebuildSandboxForWorkspace(
   }
 }
 
-function stopPreviewById(id: string): boolean {
-  const entry = activePreviews.get(id);
+function stopPortForwardById(id: string): boolean {
+  const entry = activePortForwards.get(id);
   if (!entry) return false;
-  activePreviews.delete(id);
+  activePortForwards.delete(id);
   try { entry.closeTls?.(); } catch {}
   try { entry.proc.kill("SIGTERM"); } catch {}
   return true;
 }
 
-function stopPreviewsForInstance(instance: string): void {
-  for (const [id, entry] of activePreviews.entries()) {
-    if (entry.instance === instance) stopPreviewById(id);
+function stopPortForwardsForInstance(instance: string): void {
+  for (const [id, entry] of activePortForwards.entries()) {
+    if (entry.instance === instance) stopPortForwardById(id);
   }
 }
 
@@ -530,21 +530,21 @@ function isPortListening(port: number, loopbackOnly: boolean): boolean | null {
 }
 
 // Bind LAN-side TLS on the same port as the loopback HTTP tunnel (distinct IPv4 binds).
-function startPreviewTlsProxy(bindHost: string, port: number): Promise<() => void> {
+function startForwardTlsProxy(bindHost: string, port: number): Promise<() => void> {
   return new Promise((resolveReady, rejectReady) => {
     let cert: Buffer;
     let key: Buffer;
     try {
-      cert = readFileSync(PREVIEW_TLS_CERT_FILE);
-      key = readFileSync(PREVIEW_TLS_KEY_FILE);
+      cert = readFileSync(FORWARD_TLS_CERT_FILE);
+      key = readFileSync(FORWARD_TLS_KEY_FILE);
     } catch (err) {
-      rejectReady(new Error(`Preview TLS certificate unreadable: ${errMsg(err)}`));
+      rejectReady(new Error(`Port-forward TLS certificate unreadable: ${errMsg(err)}`));
       return;
     }
 
     const sockets = new Set<TLSSocket>();
     const server = createTlsServer(
-      { cert, key, minVersion: "TLSv1.3", ecdhCurve: PREVIEW_TLS_GROUPS, ALPNProtocols: ["http/1.1"], handshakeTimeout: 10_000 },
+      { cert, key, minVersion: "TLSv1.3", ecdhCurve: FORWARD_TLS_GROUPS, ALPNProtocols: ["http/1.1"], handshakeTimeout: 10_000 },
       (clientSock) => {
         sockets.add(clientSock);
         const upstream = createConnection({ host: SSH_HOST, port });
@@ -572,7 +572,7 @@ function startPreviewTlsProxy(bindHost: string, port: number): Promise<() => voi
     );
     server.maxConnections = 64;
     server.on("tlsClientError", (err) => {
-      console.error(`[paseo-msb] preview TLS error on ${bindHost}:${port}: ${err.message}`);
+      console.error(`[paseo-msb] port-forward TLS error on ${bindHost}:${port}: ${err.message}`);
     });
 
     const close = () => {
@@ -586,9 +586,9 @@ function startPreviewTlsProxy(bindHost: string, port: number): Promise<() => voi
       close();
       if (!settled) {
         settled = true;
-        rejectReady(new Error(`Preview TLS listener failed on ${bindHost}:${port}: ${errMsg(err)}`));
+        rejectReady(new Error(`Port-forward TLS listener failed on ${bindHost}:${port}: ${errMsg(err)}`));
       } else {
-        console.error(`[paseo-msb] preview TLS server error on ${bindHost}:${port}: ${errMsg(err)}`);
+        console.error(`[paseo-msb] port-forward TLS server error on ${bindHost}:${port}: ${errMsg(err)}`);
       }
     });
     server.listen(port, bindHost, () => {
@@ -599,20 +599,20 @@ function startPreviewTlsProxy(bindHost: string, port: number): Promise<() => voi
   });
 }
 
-async function pickFreePreviewPort(): Promise<number> {
-  if (PREVIEW_PORT_SPAN <= 0) {
-    throw new Error(`HTTP previews are disabled (base=${PREVIEW_PORT_BASE}, span=${PREVIEW_PORT_SPAN}).`);
+async function pickFreeForwardPort(): Promise<number> {
+  if (FORWARD_PORT_SPAN <= 0) {
+    throw new Error(`HTTP port forwarding is disabled (base=${FORWARD_PORT_BASE}, span=${FORWARD_PORT_SPAN}).`);
   }
-  const used = new Set([...activePreviews.values()].map((p) => p.hostPort));
-  for (let p = PREVIEW_PORT_BASE; p < PREVIEW_PORT_BASE + PREVIEW_PORT_SPAN; p++) {
-    if (used.has(p) || reservedPreviewPorts.has(p)) continue;
+  const used = new Set([...activePortForwards.values()].map((p) => p.hostPort));
+  for (let p = FORWARD_PORT_BASE; p < FORWARD_PORT_BASE + FORWARD_PORT_SPAN; p++) {
+    if (used.has(p) || reservedForwardPorts.has(p)) continue;
     const listening = isPortListening(p, false);
     if (listening === false || (listening === null && !(await isTcpReachable(p, 120)))) {
-      reservedPreviewPorts.add(p);
+      reservedForwardPorts.add(p);
       return p;
     }
   }
-  throw new Error(`No free preview port in ${PREVIEW_PORT_BASE}-${PREVIEW_PORT_BASE + PREVIEW_PORT_SPAN - 1}.`);
+  throw new Error(`No free forward port in ${FORWARD_PORT_BASE}-${FORWARD_PORT_BASE + FORWARD_PORT_SPAN - 1}.`);
 }
 
 function extractWorkspaceDir(raw: unknown, workspaceId: string): string | null {
@@ -636,22 +636,22 @@ async function findWorkspaceDir(paseo: { workspaces: { list: () => Promise<unkno
   }
 }
 
-async function startPreview(
+async function startPortForward(
   workspaceId: string,
   guestPort: number,
   paseo: { workspaces: { list: () => Promise<unknown> } },
-): Promise<PreviewEntry> {
-  for (const existing of activePreviews.values()) {
+): Promise<PortForward> {
+  for (const existing of activePortForwards.values()) {
     if (existing.workspaceId === workspaceId && existing.guestPort === guestPort && existing.proc.exitCode === null) {
-      return toPreviewEntry(existing);
+      return toPortForward(existing);
     }
   }
   const sandbox = await resolveSandbox(await findWorkspaceDir(paseo, workspaceId));
   if (!sandbox) throw new Error("Workspace is not backed by an active microVM sandbox.");
-  if (!isProjectSandboxMode(sandbox.mode)) throw new Error("HTTP previews are only supported on Worker and Full Access workspaces.");
+  if (!isProjectSandboxMode(sandbox.mode)) throw new Error("Port forwarding is only supported on Worker and Full Access workspaces.");
 
   const live = await ensureSandboxRunning(sandbox);
-  const hostPort = await pickFreePreviewPort();
+  const hostPort = await pickFreeForwardPort();
   let id = "";
   try {
     const proc = spawn(
@@ -669,49 +669,49 @@ async function startPreview(
     let stderr = "";
     proc.stderr?.on("data", (chunk: Buffer) => { if (stderr.length < 2048) stderr += chunk.toString("utf8"); });
 
-    id = `prv-${randomBytes(6).toString("hex")}`;
-    const externalUrl = PREVIEW_TLS_HOST ? `https://${PREVIEW_TLS_HOST}:${hostPort}` : undefined;
-    const entry: ActivePreview = {
+    id = `fwd-${randomBytes(6).toString("hex")}`;
+    const externalUrl = FORWARD_TLS_HOST ? `https://${FORWARD_TLS_HOST}:${hostPort}` : undefined;
+    const entry: ActivePortForward = {
       id, workspaceId, instance: live.instance, guestPort, hostPort,
       url: `http://127.0.0.1:${hostPort}`,
       ...(externalUrl ? { externalUrl } : {}),
       createdAt: new Date().toISOString(), proc,
     };
-    activePreviews.set(id, entry);
+    activePortForwards.set(id, entry);
     proc.once("exit", () => {
       try { entry.closeTls?.(); } catch {}
-      if (activePreviews.get(id) === entry) activePreviews.delete(id);
+      if (activePortForwards.get(id) === entry) activePortForwards.delete(id);
     });
 
     const deadline = Date.now() + 4_000;
     while (Date.now() < deadline) {
       if (proc.exitCode !== null) {
-        activePreviews.delete(id);
+        activePortForwards.delete(id);
         throw new Error(`SSH port forward exited early: ${stderr.trim() || `code ${proc.exitCode}`}`);
       }
       const listening = isPortListening(hostPort, true);
       if (listening === true || (listening === null && (await isTcpReachable(hostPort, 150)))) {
-        if (PREVIEW_TLS_HOST) {
+        if (FORWARD_TLS_HOST) {
           try {
-            const closeTls = await startPreviewTlsProxy(PREVIEW_TLS_HOST, hostPort);
-            if (proc.exitCode !== null || activePreviews.get(id) !== entry) {
+            const closeTls = await startForwardTlsProxy(FORWARD_TLS_HOST, hostPort);
+            if (proc.exitCode !== null || activePortForwards.get(id) !== entry) {
               closeTls();
-              throw new Error("SSH port forward exited while starting preview TLS listener.");
+              throw new Error("SSH port forward exited while starting TLS listener.");
             }
             entry.closeTls = closeTls;
           } catch (err) {
-            stopPreviewById(id);
+            stopPortForwardById(id);
             throw err;
           }
         }
-        return toPreviewEntry(entry);
+        return toPortForward(entry);
       }
       await new Promise((r) => setTimeout(r, 100));
     }
-    stopPreviewById(id);
-    throw new Error(`Timed out waiting for preview tunnel on 127.0.0.1:${hostPort}.`);
+    stopPortForwardById(id);
+    throw new Error(`Timed out waiting for port forward on 127.0.0.1:${hostPort}.`);
   } finally {
-    reservedPreviewPorts.delete(hostPort);
+    reservedForwardPorts.delete(hostPort);
   }
 }
 
@@ -815,7 +815,7 @@ async function runDeleteProject(
   let destroyed = 0;
   for (const rec of liveList) {
     if (rec.forge !== forge || rec.repo !== repo) continue;
-    stopPreviewsForInstance(rec.instance);
+    stopPortForwardsForInstance(rec.instance);
     await runHelper(["destroy", rec.instance], 25_000)
       .then(() => { destroyed += 1; })
       .catch((err) => destroyErrors.push(`${rec.instance}: ${errMsg(err)}`));
@@ -927,7 +927,7 @@ async function reconcileDeletedPluginBots(isDisposed: () => boolean, force = fal
 
       for (const instance of staleSandboxes.get(botId) ?? []) {
         if (isDisposed()) break;
-        stopPreviewsForInstance(instance);
+        stopPortForwardsForInstance(instance);
         try { await runHelper(["destroy", instance], 25_000); destroyedAny = true; }
         catch (err) { ok = false; anyFailed = true; console.error(`[paseo-msb] failed to destroy deleted bot sandbox ${instance} (${botId}):`, errMsg(err)); }
       }
@@ -1187,13 +1187,13 @@ export default function contribute(server: PluginServerContext) {
       req.resolve({ approved: true, lanAllow: finalRules });
       return { ok: true, lanAllow: finalRules };
     }),
-    server.handle(listPreviewsRpc, async (input) => ({
-      previews: [...activePreviews.values()]
+    server.handle(listPortsRpc, async (input) => ({
+      forwards: [...activePortForwards.values()]
         .filter((p) => p.proc.exitCode === null && (!input.workspaceId || p.workspaceId === input.workspaceId))
-        .map(toPreviewEntry),
+        .map(toPortForward),
     })),
-    server.handle(startPreviewRpc, async (input, { paseo }) => ({ preview: await startPreview(input.workspaceId, input.guestPort, paseo) })),
-    server.handle(stopPreviewRpc, async (input) => ({ stopped: stopPreviewById(input.id) })),
+    server.handle(startPortForwardRpc, async (input, { paseo }) => ({ forward: await startPortForward(input.workspaceId, input.guestPort, paseo) })),
+    server.handle(stopPortForwardRpc, async (input) => ({ stopped: stopPortForwardById(input.id) })),
     server.handle(getSandboxStatusRpc, async (input, { paseo }) => ({
       sandbox: await getSandboxStatusForWorkspace(input.workspaceId, Boolean(input.fresh), paseo),
     })),
@@ -1422,7 +1422,7 @@ export default function contribute(server: PluginServerContext) {
     server.addHook("workspace.archive.after", async ({ workspace }) => {
       const instance = (await resolveSandbox(workspace.cwd))?.instance;
       if (!instance) return;
-      stopPreviewsForInstance(instance);
+      stopPortForwardsForInstance(instance);
       try { await runHelper(["archive", instance], 25_000); }
       catch (err) { console.error(`[paseo-msb] failed to archive sandbox ${instance}:`, err); }
       await refreshSandboxState(true);
@@ -1465,9 +1465,9 @@ export default function contribute(server: PluginServerContext) {
     if (botsDebounce) clearTimeout(botsDebounce);
     if (botsInterval) clearInterval(botsInterval);
     botsWatcher?.close();
-    for (const id of [...activePreviews.keys()]) stopPreviewById(id);
+    for (const id of [...activePortForwards.keys()]) stopPortForwardById(id);
     for (const req of [...pendingLanRequests.values()]) req.resolve({ approved: false, reason: "Plugin reloaded." });
-    reservedPreviewPorts.clear();
+    reservedForwardPorts.clear();
     for (const dispose of disposers) if (typeof dispose === "function") dispose();
   };
 }

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Stop idle Workers after IDLE_SECONDS, except Bots and Workers with active SSH/preview sessions.
+# Stop idle Workers after IDLE_SECONDS, except Bots and Workers with active SSH/port-forward sessions.
 set -euo pipefail
 
 MSB={{ devbox_msb_binary | quote }}

@@ -16,10 +16,10 @@ table inet devbox {
   }
 
 {% set direct_cidrs = paseo_server_direct_cidrs | default([], true) | unique | list %}
-{% set preview_cidrs = devbox_workspace_preview_direct_cidrs | default([], true) | unique | list %}
-{% set preview_base = devbox_workspace_preview_port_base | default(2400) | int %}
-{% set preview_span = devbox_workspace_preview_port_span | default(100) | int %}
-{% for set_name, cidrs in [('paseo_direct_cidrs', direct_cidrs), ('preview_direct_cidrs', preview_cidrs if preview_span > 0 else [])] if cidrs | length > 0 %}
+{% set forward_cidrs = devbox_workspace_forward_direct_cidrs | default([], true) | unique | list %}
+{% set forward_base = devbox_workspace_forward_port_base | default(2400) | int %}
+{% set forward_span = devbox_workspace_forward_port_span | default(100) | int %}
+{% for set_name, cidrs in [('paseo_direct_cidrs', direct_cidrs), ('forward_direct_cidrs', forward_cidrs if forward_span > 0 else [])] if cidrs | length > 0 %}
   set {{ set_name }} {
     type ipv4_addr
     flags interval
@@ -65,9 +65,9 @@ table inet devbox {
     # Direct Paseo access strictly from declared VPN/LAN IPv4 CIDRs (/8../32).
     ip saddr @paseo_direct_cidrs tcp dport {{ paseo_server_port | default(6767) | int }} ct state new accept
 {% endif %}
-{% if preview_cidrs | length > 0 and preview_span > 0 %}
-    # Direct HTTPS microVM preview access strictly from declared VPN/LAN IPv4 CIDRs (/8../32).
-    ip saddr @preview_direct_cidrs tcp dport {{ (preview_base | string) ~ '-' ~ ((preview_base + preview_span - 1) | string) if preview_span > 1 else preview_base }} ct state new accept
+{% if forward_cidrs | length > 0 and forward_span > 0 %}
+    # Direct HTTPS microVM port forwarding strictly from declared VPN/LAN IPv4 CIDRs (/8../32).
+    ip saddr @forward_direct_cidrs tcp dport {{ (forward_base | string) ~ '-' ~ ((forward_base + forward_span - 1) | string) if forward_span > 1 else forward_base }} ct state new accept
 {% endif %}
 
     limit rate 5/minute burst 10 packets log prefix "nft-input-drop: "

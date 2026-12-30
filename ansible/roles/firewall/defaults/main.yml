@@ -15,7 +15,7 @@ dev_egress_loopback_allowed_ports: >-
      + ([paseo_bots_relay_port | default(6769)] if (paseo_bots_plugin_enabled | default(false)) else [])
      + (dev_egress_loopback_extra_ports | default([]))
      + ([((devbox_workspace_ssh_port_base | default(2300) | int) | string) ~ '-' ~ (((devbox_workspace_ssh_port_base | default(2300) | int) + (devbox_workspace_ssh_port_span | default(100) | int) - 1) | string)] if (devbox_workspace_ssh_port_span | default(100) | int) > 0 else [])
-     + ([((devbox_workspace_preview_port_base | default(2400) | int) | string) ~ '-' ~ (((devbox_workspace_preview_port_base | default(2400) | int) + (devbox_workspace_preview_port_span | default(100) | int) - 1) | string)] if (devbox_workspace_preview_port_span | default(100) | int) > 0 else [])
+     + ([((devbox_workspace_forward_port_base | default(2400) | int) | string) ~ '-' ~ (((devbox_workspace_forward_port_base | default(2400) | int) + (devbox_workspace_forward_port_span | default(100) | int) - 1) | string)] if (devbox_workspace_forward_port_span | default(100) | int) > 0 else [])
     ) | map('string') | list }}
 
 # Internal, multicast, broadcast, and NAT64 ranges blocked for filtered service accounts.

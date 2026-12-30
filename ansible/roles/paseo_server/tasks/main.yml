@@ -692,25 +692,25 @@
     - shared/projects.ts
     - shared/git.ts
     - shared/lan.ts
-    - shared/previews.ts
+    - shared/ports.ts
     - shared/sandbox.ts
     - index.client.tsx
     - index.server.ts
   notify: Reload paseo-msb plugin
 
-- name: Resolve direct HTTPS preview bind IP
+- name: Resolve direct HTTPS port-forward bind IP
   ansible.builtin.set_fact:
-    paseo_preview_tls_ip: >-
-      {{ ((devbox_workspace_preview_tls_ip | default('', true) | trim)
+    paseo_forward_tls_ip: >-
+      {{ ((devbox_workspace_forward_tls_ip | default('', true) | trim)
           or (ansible_facts['default_ipv4']['address'] | default(ansible_host, true)))
-         if (((devbox_workspace_preview_direct_cidrs | default([], true)) | length > 0)
-             and ((devbox_workspace_preview_port_span | default(100) | int) > 0))
+         if (((devbox_workspace_forward_direct_cidrs | default([], true)) | length > 0)
+             and ((devbox_workspace_forward_port_span | default(100) | int) > 0))
          else '' }}
 
-- name: Configure P-384 CA and leaf certificate for direct HTTPS microVM previews
-  when: paseo_preview_tls_ip | length > 0
+- name: Configure P-384 CA and leaf certificate for direct HTTPS microVM port forwarding
+  when: paseo_forward_tls_ip | length > 0
   block:
-    - name: Validate direct HTTPS preview bind IP is a non-loopback IPv4 address
+    - name: Validate direct HTTPS port-forward bind IP is a non-loopback IPv4 address
       ansible.builtin.command:
         argv:
           - /usr/bin/python3
@@ -720,26 +720,26 @@
             try:
                 ip = ipaddress.IPv4Address(sys.argv[1])
             except ValueError as exc:
-                sys.stderr.write(f"invalid preview bind IP {sys.argv[1]!r}: {exc}\n")
+                sys.stderr.write(f"invalid port-forward bind IP {sys.argv[1]!r}: {exc}\n")
                 sys.exit(1)
             if ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_link_local or ip.is_reserved:
-                sys.stderr.write(f"disallowed preview bind IP: {ip}\n")
+                sys.stderr.write(f"disallowed port-forward bind IP: {ip}\n")
                 sys.exit(1)
-          - "{{ paseo_preview_tls_ip }}"
+          - "{{ paseo_forward_tls_ip }}"
       changed_when: false
       check_mode: false
 
-    - name: Generate or renew P-384 preview CA and IP-constrained leaf certificate
+    - name: Generate or renew P-384 port-forward CA and IP-constrained leaf certificate
       ansible.builtin.shell:
         executable: /bin/bash
         cmd: |
           set -euo pipefail
-          tls_ip={{ paseo_preview_tls_ip | quote }}
+          tls_ip={{ paseo_forward_tls_ip | quote }}
           host_label={{ inventory_hostname | quote }}
-          ca_key={{ (paseo_server_config_dir ~ '/preview-ca.key') | quote }}
-          ca_crt={{ (paseo_server_config_dir ~ '/preview-ca.crt') | quote }}
-          tls_key={{ (paseo_server_config_dir ~ '/preview-tls.key') | quote }}
-          tls_crt={{ (paseo_server_config_dir ~ '/preview-tls.crt') | quote }}
+          ca_key={{ (paseo_server_config_dir ~ '/forward-ca.key') | quote }}
+          ca_crt={{ (paseo_server_config_dir ~ '/forward-ca.crt') | quote }}
+          tls_key={{ (paseo_server_config_dir ~ '/forward-tls.key') | quote }}
+          tls_crt={{ (paseo_server_config_dir ~ '/forward-tls.crt') | quote }}
           paseo_grp={{ paseo_server_user | quote }}
 
           tmp="$(mktemp -d)"
@@ -780,7 +780,7 @@
             umask 077
             openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out "$tmp/ca.key" 2>/dev/null
             openssl req -new -x509 -sha384 -days 3650 -key "$tmp/ca.key" \
-              -subj "/CN=Devbox Preview CA (${host_label})" \
+              -subj "/CN=Devbox Ports CA (${host_label})" \
               -config "$tmp/ca.cnf" -extensions v3_ca -out "$tmp/ca.crt" 2>/dev/null
             install -o root -g root -m 0600 "$tmp/ca.key" "$ca_key"
             install -o root -g root -m 0644 "$tmp/ca.crt" "$ca_crt"
@@ -824,21 +824,21 @@
           chown root:root "$ca_key" "$ca_crt" && chmod 0600 "$ca_key" && chmod 0644 "$ca_crt"
           chown "root:${paseo_grp}" "$tls_key" "$tls_crt" && chmod 0640 "$tls_key" "$tls_crt"
           [ "$changed" -eq 1 ] && echo CHANGED || true
-      register: paseo_preview_tls_gen
-      changed_when: "'CHANGED' in (paseo_preview_tls_gen.stdout | default(''))"
+      register: paseo_forward_tls_gen
+      changed_when: "'CHANGED' in (paseo_forward_tls_gen.stdout | default(''))"
 
-    - name: Ensure local output directory exists for preview CA certificate
+    - name: Ensure local output directory exists for port-forward CA certificate
       ansible.builtin.file:
-        path: "{{ (devbox_workspace_preview_ca_output_file | default(playbook_dir ~ '/output/devbox-preview-ca.crt')) | dirname }}"
+        path: "{{ (devbox_workspace_forward_ca_output_file | default(playbook_dir ~ '/output/devbox-forward-ca.crt')) | dirname }}"
         state: directory
         mode: '0700'
       delegate_to: localhost
       become: false
 
-    - name: Export preview CA public certificate to control node output directory
+    - name: Export port-forward CA public certificate to control node output directory
       ansible.builtin.fetch:
-        src: "{{ paseo_server_config_dir }}/preview-ca.crt"
-        dest: "{{ devbox_workspace_preview_ca_output_file | default(playbook_dir ~ '/output/devbox-preview-ca.crt') }}"
+        src: "{{ paseo_server_config_dir }}/forward-ca.crt"
+        dest: "{{ devbox_workspace_forward_ca_output_file | default(playbook_dir ~ '/output/devbox-forward-ca.crt') }}"
         flat: true
 
 - name: Deploy the generated paseo-msb plugin runtime configuration

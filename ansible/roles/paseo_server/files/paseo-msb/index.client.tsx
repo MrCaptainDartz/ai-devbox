@@ -6,7 +6,6 @@ import {
   type PluginNewWorkspaceItemProps,
   type PluginScreenProps,
   type PluginSidebarItemProps,
-  type PluginWorkspacePanelProps,
   type PluginWorkspaceRowBadgeItemProps,
   useAgent,
   useComposer,
@@ -31,7 +30,7 @@ import { KeyboardAvoidingView, Linking, Modal as RNModal, Platform, Pressable, T
 import { BOTS_PLUGIN_ROOTS, LAN_ENABLED, WORK_ROOT, WORKER_MEMORY_DEFAULT_GB, WORKER_MEMORY_PRESETS_GB } from "./shared/config";
 import { sanitizeBranchName } from "./shared/git";
 import { listLanRequestsRpc, parseLanRules, resolveLanRequestRpc, validateLanRules, type LanApprovalRequest } from "./shared/lan";
-import { listPreviewsRpc, startPreviewRpc, stopPreviewRpc } from "./shared/previews";
+import { listPortsRpc, startPortForwardRpc, stopPortForwardRpc } from "./shared/ports";
 import { deleteProjectRpc, importProjectRpc, listProjectsRpc, syncProjectsRpc } from "./shared/projects";
 import { getSandboxStatusRpc, rebuildSandboxRpc } from "./shared/sandbox";
 
@@ -47,7 +46,7 @@ const workSlug = (path: string | null | undefined): string =>
 const isBotPath = (path: string | null | undefined): boolean =>
   Boolean(path && (path.startsWith(BOT_PREFIX) || BOTS_PLUGIN_PREFIXES.some((prefix) => path.startsWith(prefix))));
 const isFullPath = (path: string | null | undefined): boolean => workSlug(path).startsWith("wfull");
-const COMMON_PREVIEW_PORTS = [3000, 5173, 8000, 8080] as const;
+const COMMON_FORWARD_PORTS = [80, 3000, 5173, 8000, 8080] as const;
 
 const PROFILE_OPTIONS: readonly { value: SandboxProfile; label: string; description: string; icon: string; warning?: boolean }[] = [
   { value: "worker", label: "Worker", description: "Git + Docker microVM, no Paseo control", icon: "Shield" },
@@ -885,34 +884,50 @@ function LanApprovalFooter({ agentId, host, theme }: PluginChatFooterItemProps) 
   );
 }
 
-function PreviewPanel({ workspaceId, host, theme, navigation }: PluginWorkspacePanelProps) {
+const portsQueryKey = (hostId: string, workspaceId: string) => ["devbox-ports", hostId, workspaceId] as const;
+
+function PortsHeaderIcon({ theme, host, workspaceId, size, color }: PluginButtonIconProps) {
+  const listPorts = useRpc(listPortsRpc);
+  const query = useQuery({
+    queryKey: portsQueryKey(host.id, workspaceId),
+    queryFn: () => listPorts({ workspaceId }),
+    staleTime: 15_000,
+    refetchInterval: 30_000,
+  });
+  const active = (query.data?.forwards.length ?? 0) > 0;
+  return <Icon name="Globe" size={size} color={active ? (theme.colors.statusWarning ?? theme.colors.accent) : color} />;
+}
+
+function PortsPopover({ workspaceId, host, theme, layout, navigation, close }: PluginButtonContentProps) {
   const c = theme.colors;
   const toast = useToast();
   const queryClient = useQueryClient();
-  const directory = useWorkspace(workspaceId, (w) => w.directory);
-  const listPreviews = useRpc(listPreviewsRpc);
-  const startPreview = useRpc(startPreviewRpc);
-  const stopPreview = useRpc(stopPreviewRpc);
+  const listPorts = useRpc(listPortsRpc);
+  const startPortForward = useRpc(startPortForwardRpc);
+  const stopPortForward = useRpc(stopPortForwardRpc);
   const [portInput, setPortInput] = useState("3000");
 
-  const isBot = isBotPath(directory);
-  const queryKey = ["devbox-previews", host.id, workspaceId];
-
-  const query = useQuery({ queryKey, queryFn: () => listPreviews({ workspaceId }), enabled: !isBot, refetchInterval: 5_000 });
+  const queryKey = portsQueryKey(host.id, workspaceId);
+  const query = useQuery({
+    queryKey,
+    queryFn: () => listPorts({ workspaceId }),
+    refetchOnMount: "always",
+    refetchInterval: 5_000,
+  });
 
   const startMut = useMutation({
-    mutationFn: (guestPort: number) => startPreview({ workspaceId, guestPort }),
-    onSuccess: ({ preview }) => {
-      toast.show(`Forwarding :${preview.guestPort} → ${preview.externalUrl ?? preview.url}`, { variant: "success" });
+    mutationFn: (guestPort: number) => startPortForward({ workspaceId, guestPort }),
+    onSuccess: ({ forward }) => {
+      toast.show(`Forwarding :${forward.guestPort} → ${forward.externalUrl ?? forward.url}`, { variant: "success" });
       void queryClient.invalidateQueries({ queryKey });
     },
     onError: (err) => toast.error(errMsg(err)),
   });
 
   const stopMut = useMutation({
-    mutationFn: (id: string) => stopPreview({ id }),
+    mutationFn: (id: string) => stopPortForward({ id }),
     onSuccess: () => {
-      toast.show("Preview tunnel stopped", { variant: "info" });
+      toast.show("Port forward stopped", { variant: "info" });
       void queryClient.invalidateQueries({ queryKey });
     },
     onError: (err) => toast.error(errMsg(err)),
@@ -923,36 +938,55 @@ function PreviewPanel({ workspaceId, host, theme, navigation }: PluginWorkspaceP
     startMut.mutate(port);
   };
 
-  if (isBot) {
-    return (
-      <View style={{ flex: 1, backgroundColor: c.surface0, padding: 16 }}>
-        <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>HTTP previews are available on Worker and Full Access workspaces.</Text>
-      </View>
-    );
-  }
-
-  const previews = query.data?.previews ?? [];
+  const forwards = query.data?.forwards ?? [];
+  const popoverWidthStyle = layout.compact ? undefined : { width: 340 };
 
   return (
-    <View style={{ flex: 1, backgroundColor: c.surface0 }}>
-      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 14, gap: 14 }}>
+    <View style={{ flex: 1, minHeight: 0, ...popoverWidthStyle }}>
+      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 14, gap: 12 }} keyboardShouldPersistTaps="handled">
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Icon name="Globe" size={15} color={c.foreground} />
+            <Text style={{ color: c.foreground, fontSize: 14, fontWeight: "600" }}>Ports</Text>
+          </View>
+          {forwards.length > 0 ? (
+            <View style={{ backgroundColor: c.surface2, borderRadius: 999, paddingHorizontal: 8, paddingVertical: 2 }}>
+              <Text style={{ color: c.statusWarning ?? c.accent, fontSize: 11, fontWeight: "600" }}>
+                {forwards.length} active
+              </Text>
+            </View>
+          ) : null}
+        </View>
+
         <View style={{ gap: 8 }}>
-          <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}>Forward microVM port</Text>
           <View style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
             <View style={{ flex: 1 }}>
               <TextInput
                 value={portInput}
                 onChangeText={setPortInput}
+                onSubmitEditing={() => {
+                  const raw = portInput.trim();
+                  if (!startMut.isPending && raw) launchPort(Number(raw));
+                }}
                 placeholder="3000"
                 placeholderTextColor={c.foregroundMuted}
                 keyboardType="numeric"
-                style={textInputStyle(c)}
+                returnKeyType="done"
+                style={textInputStyle(c, 12)}
               />
             </View>
-            <PillButton c={c} icon="Play" label={startMut.isPending ? "Starting…" : "Forward"} variant="primary" disabled={startMut.isPending} onPress={() => launchPort(Number(portInput.trim()))} />
+            <PillButton
+              c={c}
+              icon="Play"
+              label={startMut.isPending ? "Starting…" : "Forward"}
+              variant="primary"
+              size="sm"
+              disabled={startMut.isPending}
+              onPress={() => launchPort(Number(portInput.trim()))}
+            />
           </View>
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-            {COMMON_PREVIEW_PORTS.map((p) => (
+            {COMMON_FORWARD_PORTS.map((p) => (
               <PillButton
                 key={p}
                 c={c}
@@ -967,21 +1001,22 @@ function PreviewPanel({ workspaceId, host, theme, navigation }: PluginWorkspaceP
         </View>
 
         <View style={{ gap: 8 }}>
-          <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "500" }}>Active previews ({previews.length})</Text>
-          {previews.length === 0 ? (
-            <View style={cardStyle(c)}>
+          {forwards.length === 0 ? (
+            <View style={{ ...cardStyle(c), padding: 10 }}>
               <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
-                Start a dev server inside the microVM (binding 127.0.0.1 or 0.0.0.0), then forward its port here.
+                {query.isLoading ? "Loading forwarded ports…" : "Forward a microVM HTTP port above."}
               </Text>
             </View>
           ) : (
-            previews.map((item) => {
+            forwards.map((item) => {
               const displayUrl = item.externalUrl ?? item.url;
               return (
                 <View key={item.id} style={{ ...cardStyle(c), padding: 10, gap: 8 }}>
                   <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
                     <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1 }}>
-                      <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "600", flexShrink: 1 }} numberOfLines={1}>{displayUrl}</Text>
+                      <Text style={{ color: c.foreground, fontSize: 12, fontWeight: "600", flexShrink: 1 }} numberOfLines={1}>
+                        {displayUrl}
+                      </Text>
                       <PillButton
                         c={c}
                         icon="Copy"
@@ -994,11 +1029,22 @@ function PreviewPanel({ workspaceId, host, theme, navigation }: PluginWorkspaceP
                         }}
                       />
                     </View>
-                    <Text style={{ color: c.foregroundMuted, fontSize: 12, flexShrink: 0 }}>guest :{item.guestPort}</Text>
+                    <Text style={{ color: c.foregroundMuted, fontSize: 11, flexShrink: 0 }}>guest :{item.guestPort}</Text>
                   </View>
-                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
                     {navigation?.openBrowser ? (
-                      <PillButton c={c} icon="Globe" label="Open" accessibilityLabel="Open in Paseo Browser" variant="primary" size="xs" onPress={() => navigation.openBrowser?.({ url: item.url, workspaceId, serverId: host.id })} />
+                      <PillButton
+                        c={c}
+                        icon="Globe"
+                        label="Open"
+                        accessibilityLabel="Open in Paseo Browser"
+                        variant="primary"
+                        size="xs"
+                        onPress={() => {
+                          navigation.openBrowser?.({ url: item.url, workspaceId, serverId: host.id });
+                          close();
+                        }}
+                      />
                     ) : null}
                     {item.externalUrl ? (
                       <PillButton
@@ -1010,14 +1056,24 @@ function PreviewPanel({ workspaceId, host, theme, navigation }: PluginWorkspaceP
                         size="xs"
                         onPress={() => {
                           try {
-                            void Linking.openURL(item.externalUrl!).catch(() => toast.error("Could not open external URL"));
+                            void Linking.openURL(item.externalUrl!)
+                              .then(() => close())
+                              .catch(() => toast.error("Could not open external URL"));
                           } catch {
                             toast.error("Could not open external URL");
                           }
                         }}
                       />
                     ) : null}
-                    <PillButton c={c} icon="Square" label="Stop" variant="dangerText" size="xs" disabled={stopMut.isPending} onPress={() => stopMut.mutate(item.id)} />
+                    <PillButton
+                      c={c}
+                      icon="Square"
+                      label="Stop"
+                      variant="dangerText"
+                      size="xs"
+                      disabled={stopMut.isPending}
+                      onPress={() => stopMut.mutate(item.id)}
+                    />
                   </View>
                 </View>
               );
@@ -1373,7 +1429,7 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
       const changed = vars.memoryGb !== undefined || vars.lanAllow !== undefined;
       toast.show(changed ? "Settings applied and microVM rebuilt" : "MicroVM rebuilt", { variant: "success" });
       queryClient.setQueryData(queryKey, { sandbox: res.sandbox });
-      void queryClient.invalidateQueries({ queryKey: ["devbox-previews", host.id, workspaceId] });
+      void queryClient.invalidateQueries({ queryKey: portsQueryKey(host.id, workspaceId) });
       close();
     },
   });
@@ -1608,7 +1664,7 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
         ) : null}
 
         <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>
-          {"Preserves workspace data and sessions.\nResets system packages, Docker, and previews."}
+          {"Preserves workspace data and sessions.\nResets system packages, Docker, and forwarded ports."}
         </Text>
 
         {rebuildMut.isError ? (
@@ -1633,31 +1689,16 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
 }
 
 export default function contribute(client: PluginClientContext) {
-  const openPreview = (workspaceId: string) => {
-    const wl = client.workspaceLayout(workspaceId);
-    wl.open({ panelId: "preview" }, { placement: { type: "explorer" } });
-    wl.explorer.show();
-  };
-
   const disposers = [
     client.addNewWorkspaceItem({ id: "sandbox-controls", Component: SandboxControlsField }),
     ...(LAN_ENABLED ? [client.addChatFooterItem({ id: "lan-approval", Component: LanApprovalFooter })] : []),
     client.addComposerItem({ id: "ask-questions", Component: AskQuestionsToggle }),
     client.addWorkspaceRowBadgeItem({ id: "sandbox-profile-badge", title: "Sandbox profile", icon: "Shield", Component: SandboxProfileBadge }),
-    client.addWorkspacePanel({ id: "preview", title: "Preview", icon: "Globe", locations: ["explorer", "workspace"], Component: PreviewPanel }),
-    client.addCommandCenterItem({
-      id: "open-preview",
-      title: "Open HTTP Preview",
-      icon: "Globe",
-      keywords: ["preview", "port", "tunnel", "http", "forward", "browser"],
-      context: "workspace",
-      onSelect({ workspace }) { openPreview(workspace.id); },
-    }),
     client.addScreen({ id: "projects", title: "Projects", Component: ProjectsScreen }),
     client.addSidebarFooterItem({ id: "projects", title: "Projects", Component: ProjectsSidebarItem }),
   ];
 
-  const headerButtons = new Map<string, { preview?: { remove(): void }; sandbox?: { remove(): void } }>();
+  const headerButtons = new Map<string, { ports?: { remove(): void }; sandbox?: { remove(): void } }>();
   let disposed = false;
   let unsubscribeWorkspaces: (() => void) | null = null;
   let releaseSubscription: (() => Promise<void>) | null = null;
@@ -1666,7 +1707,7 @@ export default function contribute(client: PluginClientContext) {
   const removeWorkspaceButtons = (id: string) => {
     const entry = headerButtons.get(id);
     if (!entry) return;
-    entry.preview?.remove();
+    entry.ports?.remove();
     entry.sandbox?.remove();
     headerButtons.delete(id);
   };
@@ -1680,21 +1721,21 @@ export default function contribute(client: PluginClientContext) {
 
     const current = headerButtons.get(ws.id) ?? {};
     if (isWorker) {
-      if (!current.preview) {
-        current.preview = client.addHeaderButton({
-          id: "preview",
+      if (!current.ports) {
+        current.ports = client.addHeaderButton({
+          id: "ports",
           workspaceId: ws.id,
           button: {
-            title: "HTTP Preview",
-            icon: "Globe",
-            label: "Preview",
-            behavior: { kind: "action", onPress() { openPreview(ws.id); } },
+            title: "Port forwarding",
+            icon: PortsHeaderIcon,
+            label: "Ports",
+            behavior: { kind: "popover", Content: PortsPopover },
           },
         });
       }
-    } else if (current.preview) {
-      current.preview.remove();
-      current.preview = undefined;
+    } else if (current.ports) {
+      current.ports.remove();
+      current.ports = undefined;
     }
 
     if (isSandbox) {
@@ -1715,7 +1756,7 @@ export default function contribute(client: PluginClientContext) {
       current.sandbox = undefined;
     }
 
-    if (current.preview || current.sandbox) headerButtons.set(ws.id, current);
+    if (current.ports || current.sandbox) headerButtons.set(ws.id, current);
     else headerButtons.delete(ws.id);
   };
 

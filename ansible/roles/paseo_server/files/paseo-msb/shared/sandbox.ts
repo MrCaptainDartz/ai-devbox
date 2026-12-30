@@ -22,6 +22,7 @@ export const sandboxStatusSchema = z.object({
   internet: internetPolicySchema,
   hasForge: z.boolean(),
   forgeAccess: z.boolean(),
+  keepAlive: z.boolean(),
   imageKey: z.string().optional(),
   imageDigest: z.string().optional(),
   imageBuilt: z.string().optional(),
@@ -57,4 +58,25 @@ export const rebuildSandboxRpc = defineRpc({
     forgeAccess: z.boolean().optional(),
   }),
   output: z.object({ sandbox: sandboxStatusSchema }),
+});
+
+export const setSandboxPowerRpc = defineRpc({
+  name: "devbox.sandbox.power",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    action: z.enum(["sleep", "wake"]),
+  }),
+  output: z.object({ sandbox: sandboxStatusSchema }),
+});
+
+export const setSandboxKeepAliveRpc = defineRpc({
+  name: "devbox.sandbox.keep_alive",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    keepAlive: z.boolean(),
+  }),
+  output: z.object({
+    sandbox: sandboxStatusSchema,
+    wakeError: z.string().optional(),
+  }),
 });

@@ -20,7 +20,15 @@ import {
   type LanApprovalRequest,
 } from "./shared/lan";
 import { listPortsRpc, startPortForwardRpc, stopPortForwardRpc, type PortForward } from "./shared/ports";
-import { getSandboxStatusRpc, rebuildSandboxRpc, type InternetPolicy, type SandboxRebuildState, type SandboxStatus } from "./shared/sandbox";
+import {
+  getSandboxStatusRpc,
+  rebuildSandboxRpc,
+  setSandboxKeepAliveRpc,
+  setSandboxPowerRpc,
+  type InternetPolicy,
+  type SandboxRebuildState,
+  type SandboxStatus,
+} from "./shared/sandbox";
 import {
   deleteProjectRpc,
   FORGE_RE,
@@ -89,6 +97,7 @@ interface SandboxRecord {
   lanAllow?: string[];
   internet?: InternetPolicy;
   forgeAccess?: boolean;
+  keepAlive?: boolean;
   state?: string;
   archived?: boolean;
   imageKey?: string;
@@ -291,9 +300,9 @@ function isTcpReachable(port: number, timeoutMs = 400): Promise<boolean> {
 
 let refreshInFlight: Promise<StateMap> | null = null;
 
-async function refreshSandboxState(fresh = false): Promise<StateMap> {
+async function refreshSandboxState(fresh = false, throwOnError = false): Promise<StateMap> {
   if (!fresh && stateCache && Date.now() - lastStateRefreshAt < STATE_REFRESH_TTL_MS) return stateCache;
-  if (refreshInFlight && !fresh) return refreshInFlight;
+  if (refreshInFlight && !fresh) return refreshInFlight.catch(() => readState());
   while (refreshInFlight) await refreshInFlight.catch(() => undefined);
   const run = (async () => {
     const startedAt = Date.now();
@@ -322,6 +331,7 @@ async function refreshSandboxState(fresh = false): Promise<StateMap> {
           ...(Array.isArray(item.lanAllow) && item.lanAllow.length > 0 ? { lanAllow: item.lanAllow } : {}),
           ...(item.internet === "inference" || item.internet === "deny" ? { internet: item.internet } : {}),
           ...(item.forgeAccess === false ? { forgeAccess: false } : {}),
+          ...(item.keepAlive === true ? { keepAlive: true } : {}),
           ...(item.state ? { state: item.state } : {}),
           ...(item.archived ? { archived: true } : {}),
           ...(item.imageKey ? { imageKey: item.imageKey } : {}),
@@ -344,7 +354,8 @@ async function refreshSandboxState(fresh = false): Promise<StateMap> {
       lastStateRefreshAt = Date.now();
       writeState(next);
       return next;
-    } catch {
+    } catch (err) {
+      if (throwOnError) throw err;
       return readState();
     }
   })();
@@ -471,6 +482,7 @@ const toSandboxStatus = (record: SandboxRecord): SandboxStatus => {
     internet: record.internet ?? "allow",
     hasForge: hasDeclaredForge(record),
     forgeAccess: hasDeclaredForge(record) && record.forgeAccess !== false,
+    keepAlive: Boolean(record.keepAlive),
     ...(record.imageKey ? { imageKey: record.imageKey } : {}),
     ...(record.imageDigest ? { imageDigest: record.imageDigest } : {}),
     ...(record.imageBuilt ? { imageBuilt: record.imageBuilt } : {}),
@@ -502,6 +514,61 @@ async function getSandboxStatusForWorkspace(
   return record ? toSandboxStatus(record) : null;
 }
 
+async function requireWorkspaceSandbox(
+  paseo: PluginServerContext["paseo"],
+  workspaceId: string,
+): Promise<{ dir: string; sandbox: SandboxRecord }> {
+  const dir = await findWorkspaceDir(paseo, workspaceId);
+  const sandbox = await resolveSandbox(dir);
+  if (!dir || !sandbox) throw new Error("Workspace is not backed by a microVM sandbox.");
+  if (getRebuildState(sandbox.instance)?.status === "running") {
+    throw new Error(`Sandbox '${sandbox.instance}' is currently rebuilding.`);
+  }
+  return { dir, sandbox };
+}
+
+async function reloadSandboxStatus(dir: string, instance: string): Promise<SandboxStatus> {
+  await refreshSandboxState(true, true);
+  const updated = findSandboxForPath(dir);
+  if (!updated) throw new Error(`Sandbox '${instance}' could not be reloaded.`);
+  return toSandboxStatus(updated);
+}
+
+async function setSandboxPowerForWorkspace(
+  workspaceId: string,
+  action: "sleep" | "wake",
+  paseo: PluginServerContext["paseo"],
+): Promise<SandboxStatus> {
+  const { dir, sandbox } = await requireWorkspaceSandbox(paseo, workspaceId);
+  if (action === "sleep") {
+    await runHelper(["stop", sandbox.instance], 25_000);
+    stopPortForwardsForInstance(sandbox.instance);
+  } else {
+    await runHelper(["resume", sandbox.instance], 25_000);
+  }
+  return reloadSandboxStatus(dir, sandbox.instance);
+}
+
+async function setSandboxKeepAliveForWorkspace(
+  workspaceId: string,
+  keepAlive: boolean,
+  paseo: PluginServerContext["paseo"],
+): Promise<{ sandbox: SandboxStatus; wakeError?: string }> {
+  const { dir, sandbox } = await requireWorkspaceSandbox(paseo, workspaceId);
+  if (sandbox.mode === "bot") throw new Error("Bot sandboxes never auto-stop.");
+  await runHelper(["keep-alive", sandbox.instance, keepAlive ? "on" : "off"], 10_000);
+  let wakeError: string | undefined;
+  if (keepAlive && sandbox.state !== "running") {
+    try {
+      await runHelper(["resume", sandbox.instance], 25_000);
+    } catch (err) {
+      wakeError = errMsg(err);
+    }
+  }
+  const updated = await reloadSandboxStatus(dir, sandbox.instance);
+  return { sandbox: updated, ...(wakeError ? { wakeError } : {}) };
+}
+
 // Run rebuild asynchronously so long operations never hit Paseo's 30s plugin RPC timeout.
 async function startSandboxRebuildForWorkspace(
   input: { workspaceId: string; memoryGb?: number; lanAllow?: string[]; internet?: InternetPolicy; forgeAccess?: boolean },
@@ -509,12 +576,7 @@ async function startSandboxRebuildForWorkspace(
   bgPaseo: PluginServerContext["paseo"],
   isDisposed: () => boolean,
 ): Promise<SandboxStatus> {
-  const dir = await findWorkspaceDir(callerPaseo, input.workspaceId);
-  const sandbox = await resolveSandbox(dir);
-  if (!sandbox) throw new Error("Workspace is not backed by a microVM sandbox.");
-  if (getRebuildState(sandbox.instance)?.status === "running") {
-    throw new Error(`Sandbox '${sandbox.instance}' is already rebuilding.`);
-  }
+  const { dir, sandbox } = await requireWorkspaceSandbox(callerPaseo, input.workspaceId);
 
   const helperArgs = ["rebuild", sandbox.instance];
   if (input.memoryGb !== undefined) {
@@ -1324,6 +1386,11 @@ export default function contribute(server: PluginServerContext) {
     server.handle(rebuildSandboxRpc, async (input, { paseo }) => ({
       sandbox: await startSandboxRebuildForWorkspace(input, paseo, server.paseo, isDisposed),
     })),
+    server.handle(setSandboxPowerRpc, async (input, { paseo }) => ({
+      sandbox: await setSandboxPowerForWorkspace(input.workspaceId, input.action, paseo),
+    })),
+    server.handle(setSandboxKeepAliveRpc, async (input, { paseo }) =>
+      setSandboxKeepAliveForWorkspace(input.workspaceId, input.keepAlive, paseo)),
 
     server.addHook("workspace.create.before", async ({ request }, { paseo }) => {
       let sourcePath: string | null = null;

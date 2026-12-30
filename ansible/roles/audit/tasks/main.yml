@@ -686,6 +686,7 @@
       grep -qx 'passwordauthentication no' <<< "$sshd_cfg"
       grep -qx 'authenticationmethods publickey' <<< "$sshd_cfg"
       [ "$(sysctl -n kernel.core_pattern)" = "|/bin/false" ]
+      [ "$(sysctl -n fs.suid_dumpable)" -eq 0 ]
       [ "$(sysctl -n kernel.perf_event_paranoid)" -ge 4 ]
   register: audit_host_hardening
   changed_when: false
@@ -695,7 +696,7 @@
   ansible.builtin.assert:
     that:
       - audit_host_hardening.rc | default(1) == 0
-    fail_msg: "Host SSH/kernel hardening check failed (expected permitrootlogin=no, passwordauthentication=no, core_pattern=|/bin/false, perf_event_paranoid>=4)."
+    fail_msg: "Host SSH/kernel hardening check failed (expected permitrootlogin=no, passwordauthentication=no, core_pattern=|/bin/false, fs.suid_dumpable=0, perf_event_paranoid>=4)."
 
 - name: Read the clock synchronization state
   ansible.builtin.command:

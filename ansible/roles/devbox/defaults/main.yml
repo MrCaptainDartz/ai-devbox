@@ -33,7 +33,7 @@ devbox_workspace_min_free_disk_gb: 15
 devbox_workspace_min_free_mem_mb: 3072
 devbox_workspace_max_archived: 40
 devbox_workspace_min_archived: 4
-devbox_workspace_idle_stop_hours: 4
+devbox_workspace_idle_stop_minutes: 30
 devbox_workspace_lan_enabled: true
 # Cloud endpoints allowed over :443 when a workspace uses `--internet inference` (overridable in all.yml).
 devbox_workspace_inference_agy_hosts:

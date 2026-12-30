@@ -49,7 +49,7 @@ devbox_agents:
   - antigravity
 #  - mistral-vibe
 devbox_workspace_lan_enabled: true
-devbox_workspace_idle_stop_hours: 4
+devbox_workspace_idle_stop_minutes: 30
 # Optional resource & capacity overrides (defaults shown):
 # devbox_workspace_cpus: 4          # default: max(2, host vCPUs - 2)
 # devbox_workspace_bot_cpus: 2

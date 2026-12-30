@@ -35,6 +35,34 @@
   when: security_hardening_sysctl_enabled | default(true)
   notify: Reload sysctl
 
+- name: Check whether Ubuntu Apport crash handler is installed
+  ansible.builtin.stat:
+    path: /usr/share/apport/apport
+  register: security_hardening_apport
+  when: security_hardening_sysctl_enabled | default(true)
+
+- name: Disable Ubuntu Apport in /etc/default/apport so it does not overwrite core_pattern
+  ansible.builtin.copy:
+    content: "enabled=0\n"
+    dest: /etc/default/apport
+    owner: root
+    group: root
+    mode: '0644'
+  when:
+    - security_hardening_sysctl_enabled | default(true)
+    - security_hardening_apport.stat.exists | default(false)
+
+- name: Stop and mask apport.service to preserve core_pattern and suid_dumpable across reboots
+  ansible.builtin.systemd_service:
+    name: apport.service
+    state: stopped
+    enabled: false
+    masked: true
+  when:
+    - security_hardening_sysctl_enabled | default(true)
+    - security_hardening_apport.stat.exists | default(false)
+  notify: Reload sysctl
+
 - name: Lock root user account password
   ansible.builtin.user:
     name: root

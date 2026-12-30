@@ -1,5 +1,5 @@
 #!/bin/bash
-# Stop idle Workers after IDLE_SECONDS, except Bots and Workers with active SSH/port-forward sessions.
+# Stop idle Workers after IDLE_SECONDS, except Bots, keepAlive workspaces, and Workers with active SSH/port-forward sessions.
 set -euo pipefail
 
 MSB={{ devbox_msb_binary | quote }}
@@ -7,7 +7,7 @@ ROOT={{ devbox_workspace_root | quote }}
 SHARED_GROUP={{ devbox_shared_group | quote }}
 IMPORTS_DIR="$ROOT/_imports"
 LOCK_FILE="$ROOT/.lock"
-IDLE_SECONDS={{ ((devbox_workspace_idle_stop_hours | default(4)) | int) * 3600 }}
+IDLE_SECONDS={{ ((devbox_workspace_idle_stop_minutes | default(30)) | int) * 60 }}
 export MSB_LIBKRUNFW_PATH={{ devbox_msb_libkrunfw | quote }}
 export XDG_RUNTIME_DIR="/run/user/$(id -u)"
 unset DBUS_SESSION_BUS_ADDRESS
@@ -38,7 +38,7 @@ while IFS=$'\t' read -r meta inst port; do
   [ "$(idle_age "$meta" "$sb_dir")" -ge "$IDLE_SECONDS" ] || continue
 
   exec 8>"$LOCK_FILE"; flock 8
-  if [ -f "$meta" ] && [ "$(jq -r '(.creating // false) or (.archived // false)' "$meta" 2>/dev/null || echo true)" = "false" ] && ! is_busy "$port"; then
+  if [ -f "$meta" ] && [ "$(jq -r '(.creating // false) or (.archived // false) or (.keepAlive // false)' "$meta" 2>/dev/null || echo true)" = "false" ] && ! is_busy "$port"; then
     age="$(idle_age "$meta" "$sb_dir")"
     if [ "$age" -ge "$IDLE_SECONDS" ]; then
       printf 'devbox-idle-stop: stopping idle worker %s (idle %ss >= %ss)\n' "$inst" "$age" "$IDLE_SECONDS" >&2
@@ -52,7 +52,7 @@ done < <(
     ($tbl | split("\n") | map(split(" ") | map(select(length > 0)))
      | map(select(length >= 3 and .[0] != "NAME" and .[2] == "running") | {key: .[0], value: true}) | from_entries) as $run
     | select(((.mode // "worker") == "worker" or .mode == "full")
-             and ((.creating // false) | not) and ((.archived // false) | not)
+             and ((.creating // false) | not) and ((.archived // false) | not) and ((.keepAlive // false) | not)
              and (.instance | type == "string") and (.port | type == "number") and ($run[.instance] == true))
     | [input_filename, .instance, (.port | tostring)] | @tsv
   ' "${metas[@]}" 2>/dev/null

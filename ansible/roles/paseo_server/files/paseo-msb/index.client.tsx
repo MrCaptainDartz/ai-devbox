@@ -32,7 +32,14 @@ import { sanitizeBranchName } from "./shared/git";
 import { listLanRequestsRpc, parseLanRules, resolveLanRequestRpc, validateLanRules, type LanApprovalRequest } from "./shared/lan";
 import { listPortsRpc, startPortForwardRpc, stopPortForwardRpc } from "./shared/ports";
 import { deleteProjectRpc, importProjectRpc, listProjectsRpc, syncProjectsRpc } from "./shared/projects";
-import { getSandboxStatusRpc, rebuildSandboxRpc, type InternetPolicy } from "./shared/sandbox";
+import {
+  getSandboxStatusRpc,
+  rebuildSandboxRpc,
+  setSandboxKeepAliveRpc,
+  setSandboxPowerRpc,
+  type InternetPolicy,
+  type SandboxStatus,
+} from "./shared/sandbox";
 
 type Colors = PluginScreenProps["theme"]["colors"];
 type SandboxProfile = "worker" | "full" | "bot";
@@ -1643,9 +1650,10 @@ function SandboxHeaderIcon({ theme, host, workspaceId, size, color }: PluginButt
   const s = query.data?.sandbox;
   const failed = s?.rebuild?.status === "failed";
   const activeOrOutdated = s?.rebuild?.status === "running" || Boolean(s?.recipeOutdated || s?.configOutdated);
+  const sleeping = s?.state === "stopped";
   return (
     <Icon
-      name={failed ? "AlertTriangle" : activeOrOutdated ? "RefreshCw" : "Box"}
+      name={failed ? "AlertTriangle" : activeOrOutdated ? "RefreshCw" : sleeping ? "Moon" : "Box"}
       size={size}
       color={failed ? theme.colors.statusDanger : activeOrOutdated ? (theme.colors.statusWarning ?? theme.colors.accent) : color}
     />
@@ -1658,6 +1666,8 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
   const queryClient = useQueryClient();
   const getStatus = useRpc(getSandboxStatusRpc);
   const rebuildSandbox = useRpc(rebuildSandboxRpc);
+  const setSandboxPower = useRpc(setSandboxPowerRpc);
+  const setSandboxKeepAlive = useRpc(setSandboxKeepAliveRpc);
   const isRunning = useWorkspace(workspaceId, (w) => w.indicator === "running");
 
   const queryKey = sandboxQueryKey(host.id, workspaceId);
@@ -1741,7 +1751,40 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
     },
   });
 
+  const powerMut = useMutation({
+    mutationFn: (action: "sleep" | "wake") => setSandboxPower({ workspaceId, action }),
+    onSuccess: (res, action) => {
+      queryClient.setQueryData(queryKey, { sandbox: res.sandbox });
+      if (action === "sleep") {
+        void queryClient.invalidateQueries({ queryKey: portsQueryKey(host.id, workspaceId) });
+      }
+      toast.show(action === "sleep" ? "MicroVM is sleeping" : "MicroVM is awake", { variant: "success" });
+    },
+  });
+
+  const keepAliveMut = useMutation({
+    mutationFn: (keepAlive: boolean) => setSandboxKeepAlive({ workspaceId, keepAlive }),
+    onMutate: (keepAlive) => {
+      const prev = queryClient.getQueryData<{ sandbox: SandboxStatus | null }>(queryKey);
+      if (prev?.sandbox) {
+        queryClient.setQueryData(queryKey, { sandbox: { ...prev.sandbox, keepAlive } });
+      }
+      return { prev };
+    },
+    onSuccess: (res, keepAlive) => {
+      queryClient.setQueryData(queryKey, { sandbox: res.sandbox });
+      if (keepAlive && res.wakeError) {
+        toast.show(`Keep alive enabled, could not wake: ${res.wakeError}`, { variant: "info" });
+      }
+    },
+    onError: (_err, _vars, ctx) => {
+      if (ctx?.prev !== undefined) queryClient.setQueryData(queryKey, ctx.prev);
+    },
+  });
+
   const isRebuilding = rebuildMut.isPending || isServerRebuilding;
+  const isPowerBusy = isRebuilding || powerMut.isPending;
+  const isBusy = isPowerBusy || keepAliveMut.isPending;
 
   const popoverWidthStyle = layout.compact ? undefined : { width: 332 };
 
@@ -1793,13 +1836,20 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
     setEditingNet(false);
   };
 
+  const resetActionErrors = () => {
+    rebuildMut.reset();
+    powerMut.reset();
+    keepAliveMut.reset();
+  };
+
   const handleRebuild = () => {
-    if (isRebuilding || lanBlockedByPolicy) return;
+    if (isBusy || lanBlockedByPolicy) return;
     if (LAN_ENABLED && parsedLan.length > 0) {
       const problem = validateLanRules(parsedLan);
       if (problem) { setLanErr(problem); setEditingNet(true); return; }
     }
     setLanErr(null);
+    resetActionErrors();
     rebuildMut.mutate({
       ...(memChanged ? { memoryGb: effectiveMemGb } : {}),
       ...(internetChanged ? { internet: internetDraft } : {}),
@@ -1807,6 +1857,9 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
       ...(forgeChanged ? { forgeAccess: forgeDraft } : {}),
     });
   };
+
+  const isSandboxRunning = sandbox.state === "running";
+  const displayState = sandbox.state === "stopped" ? "sleeping" : sandbox.state;
 
   const actionLabel = isRebuilding
     ? (elapsedSec > 0 ? `Rebuilding… (${elapsedSec}s)` : "Rebuilding…")
@@ -1816,9 +1869,15 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
         ? "Update microVM"
         : "Rebuild microVM";
 
-  const rebuildError = rebuildMut.isError
+  const actionError = rebuildMut.isError
     ? errMsg(rebuildMut.error)
-    : (rebuildState?.status === "failed" ? (rebuildState.error ?? "Rebuild failed.") : null);
+    : (rebuildState?.status === "failed"
+      ? (rebuildState.error ?? "Rebuild failed.")
+      : powerMut.isError
+        ? errMsg(powerMut.error)
+        : keepAliveMut.isError
+          ? errMsg(keepAliveMut.error)
+          : null);
 
   return (
     <View style={{ flex: 1, minHeight: 0, ...popoverWidthStyle }}>
@@ -1832,9 +1891,75 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
             <View style={{ backgroundColor: c.surface2, borderRadius: 999, paddingHorizontal: 8, paddingVertical: 2 }}>
               <Text style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "600" }}>{modeLabel}</Text>
             </View>
-            <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{sandbox.state}</Text>
+            <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{displayState}</Text>
           </View>
         </View>
+
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <PillButton
+            c={c}
+            icon={isSandboxRunning ? "Moon" : "Play"}
+            iconTint={isSandboxRunning ? c.foregroundMuted : c.statusSuccess}
+            label={powerMut.isPending ? (isSandboxRunning ? "Sleeping…" : "Waking…") : (isSandboxRunning ? "Sleep" : "Wake")}
+            variant="surface"
+            size="xs"
+            disabled={isPowerBusy}
+            onPress={() => {
+              if (isBusy) return;
+              resetActionErrors();
+              powerMut.mutate(isSandboxRunning ? "sleep" : "wake");
+            }}
+          />
+          {sandbox.mode !== "bot" ? (
+            <Pressable
+              accessibilityRole="switch"
+              accessibilityLabel="Keep alive"
+              accessibilityState={{ checked: sandbox.keepAlive }}
+              hitSlop={6}
+              disabled={isPowerBusy}
+              onPress={() => {
+                if (isBusy) return;
+                resetActionErrors();
+                keepAliveMut.mutate(!sandbox.keepAlive);
+              }}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+                opacity: isPowerBusy ? 0.45 : 1,
+              }}
+            >
+              <Icon name="Coffee" size={13} color={sandbox.keepAlive ? yellow : c.foregroundMuted} />
+              <Text style={{ color: sandbox.keepAlive ? c.foreground : c.foregroundMuted, fontSize: 12, fontWeight: "500" }}>
+                Keep alive
+              </Text>
+              <View
+                style={{
+                  width: 32,
+                  height: 18,
+                  borderRadius: 999,
+                  padding: 2,
+                  justifyContent: "center",
+                  backgroundColor: sandbox.keepAlive ? c.accent : c.surface2,
+                  borderWidth: 1,
+                  borderColor: sandbox.keepAlive ? c.accent : c.border,
+                }}
+              >
+                <View
+                  style={{
+                    width: 12,
+                    height: 12,
+                    borderRadius: 999,
+                    backgroundColor: sandbox.keepAlive ? c.accentForeground : c.foregroundMuted,
+                    alignSelf: sandbox.keepAlive ? "flex-end" : "flex-start",
+                  }}
+                />
+              </View>
+            </Pressable>
+          ) : null}
+        </View>
+
+        <View style={{ height: 1, backgroundColor: c.foregroundMuted, opacity: 0.28 }} />
 
         <View style={{ ...cardStyle(c, (isRebuilding || needsUpdate) ? yellow : undefined), padding: 10, gap: 4 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
@@ -1952,7 +2077,7 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
           ) : null}
         </View>
 
-        {isRunning && !isRebuilding ? (
+        {isRunning && isSandboxRunning && !isRebuilding ? (
           <View style={{ ...cardStyle(c, yellow), padding: 9, flexDirection: "row", alignItems: "center", gap: 8 }}>
             <Icon name="AlertTriangle" size={14} color={yellow} />
             <Text style={{ color: c.foreground, fontSize: 12, flex: 1 }}>
@@ -1962,14 +2087,14 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
         ) : null}
 
         <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>
-          {"Preserves workspace data and sessions.\nResets system packages, Docker, and forwarded ports."}
+          {"Rebuild preserves workspace data and sessions.\nResets system packages, Docker, and forwarded ports."}
         </Text>
       </ScrollView>
 
       <View style={{ flexShrink: 0, borderTopWidth: 1, borderTopColor: c.border, paddingHorizontal: 12, paddingVertical: 10, gap: 8 }}>
-        {rebuildError ? (
+        {actionError ? (
           <View style={{ ...cardStyle(c, c.statusDanger), padding: 8 }}>
-            <Text style={{ color: c.statusDanger, fontSize: 12 }}>{rebuildError}</Text>
+            <Text style={{ color: c.statusDanger, fontSize: 12 }}>{actionError}</Text>
           </View>
         ) : null}
 
@@ -1981,7 +2106,7 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
             variant="primary"
             size="sm"
             flex
-            disabled={isRebuilding || lanBlockedByPolicy}
+            disabled={isPowerBusy || lanBlockedByPolicy}
             onPress={handleRebuild}
           />
         </View>

@@ -419,8 +419,8 @@
   ansible.builtin.systemd_service:
     name: devbox-idle-stop.timer
     scope: user
-    enabled: "{{ (devbox_workspace_idle_stop_hours | default(4) | int) > 0 }}"
-    state: "{{ 'started' if (devbox_workspace_idle_stop_hours | default(4) | int) > 0 else 'stopped' }}"
+    enabled: "{{ (devbox_workspace_idle_stop_minutes | default(30) | int) > 0 }}"
+    state: "{{ 'started' if (devbox_workspace_idle_stop_minutes | default(30) | int) > 0 else 'stopped' }}"
     daemon_reload: "{{ (devbox_workspace_units.changed | default(false)) or (devbox_pi_bridge_unit.changed | default(false)) }}"
   become: true
   become_user: "{{ devbox_msb_dev_name }}"

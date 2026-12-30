@@ -1373,21 +1373,24 @@ function sameRules(a: readonly string[], b: readonly string[]): boolean {
   return sa.size === sb.size && [...sa].every((v) => sb.has(v));
 }
 
+const sandboxQueryKey = (hostId: string, workspaceId: string) => ["devbox-sandbox-status", hostId, workspaceId] as const;
+
 function SandboxHeaderIcon({ theme, host, workspaceId, size, color }: PluginButtonIconProps) {
   const getStatus = useRpc(getSandboxStatusRpc);
   const query = useQuery({
-    queryKey: ["devbox-sandbox-status", host.id, workspaceId],
+    queryKey: sandboxQueryKey(host.id, workspaceId),
     queryFn: () => getStatus({ workspaceId }),
     staleTime: 60_000,
-    refetchInterval: 120_000,
+    refetchInterval: (q) => (q.state.data?.sandbox?.rebuild?.status === "running" ? 3_000 : 120_000),
   });
   const s = query.data?.sandbox;
-  const needsUpdate = Boolean(s?.recipeOutdated || s?.configOutdated);
+  const failed = s?.rebuild?.status === "failed";
+  const activeOrOutdated = s?.rebuild?.status === "running" || Boolean(s?.recipeOutdated || s?.configOutdated);
   return (
     <Icon
-      name={needsUpdate ? "RefreshCw" : "Box"}
+      name={failed ? "AlertTriangle" : activeOrOutdated ? "RefreshCw" : "Box"}
       size={size}
-      color={needsUpdate ? (theme.colors.statusWarning ?? theme.colors.accent) : color}
+      color={failed ? theme.colors.statusDanger : activeOrOutdated ? (theme.colors.statusWarning ?? theme.colors.accent) : color}
     />
   );
 }
@@ -1400,11 +1403,12 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
   const rebuildSandbox = useRpc(rebuildSandboxRpc);
   const isRunning = useWorkspace(workspaceId, (w) => w.indicator === "running");
 
-  const queryKey = ["devbox-sandbox-status", host.id, workspaceId];
+  const queryKey = sandboxQueryKey(host.id, workspaceId);
   const query = useQuery({
     queryKey,
     queryFn: () => getStatus({ workspaceId, fresh: true }),
     refetchOnMount: "always",
+    refetchInterval: (q) => (q.state.data?.sandbox?.rebuild?.status === "running" ? 2_000 : false),
   });
   const sandbox = query.data?.sandbox ?? null;
 
@@ -1413,7 +1417,9 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
   const [lanErr, setLanErr] = useState<string | null>(null);
   const [editingMem, setEditingMem] = useState(false);
   const [editingLan, setEditingLan] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
   const dirtyRef = useRef(false);
+  const watchedRebuildRef = useRef<{ startedAt: string; changed: boolean; local: boolean } | null>(null);
 
   useEffect(() => {
     if (!sandbox || dirtyRef.current) return;
@@ -1422,17 +1428,55 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
     setLanErr(null);
   }, [sandbox?.instance, sandbox?.memoryMb, sandbox?.lanAllow.join(",")]);
 
+  const rebuildState = sandbox?.rebuild;
+  const isServerRebuilding = rebuildState?.status === "running";
+
+  useEffect(() => {
+    if (!rebuildState) return;
+    if (rebuildState.status === "running") {
+      if (!watchedRebuildRef.current || watchedRebuildRef.current.startedAt !== rebuildState.startedAt) {
+        watchedRebuildRef.current = { startedAt: rebuildState.startedAt, changed: false, local: false };
+      }
+      return;
+    }
+    const watched = watchedRebuildRef.current;
+    if (!watched || watched.startedAt !== rebuildState.startedAt) return;
+    watchedRebuildRef.current = null;
+    if (rebuildState.status === "succeeded") {
+      void queryClient.invalidateQueries({ queryKey: portsQueryKey(host.id, workspaceId) });
+      if (watched.local) {
+        dirtyRef.current = false;
+        toast.show(watched.changed ? "Settings applied and microVM rebuilt" : "MicroVM rebuilt", { variant: "success" });
+        close();
+      }
+    }
+  }, [rebuildState?.status, rebuildState?.startedAt, rebuildState?.finishedAt, host.id, workspaceId, queryClient, toast, close]);
+
+  useEffect(() => {
+    if (!isServerRebuilding || !rebuildState?.startedAt) {
+      setElapsedSec(0);
+      return;
+    }
+    const startMs = Date.parse(rebuildState.startedAt) || Date.now();
+    const tick = () => setElapsedSec(Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
+    tick();
+    const timer = setInterval(tick, 1_000);
+    return () => clearInterval(timer);
+  }, [isServerRebuilding, rebuildState?.startedAt]);
+
   const rebuildMut = useMutation({
     mutationFn: (payload: { memoryGb?: number; lanAllow?: string[] }) =>
       rebuildSandbox({ workspaceId, ...payload }),
     onSuccess: (res, vars) => {
       const changed = vars.memoryGb !== undefined || vars.lanAllow !== undefined;
-      toast.show(changed ? "Settings applied and microVM rebuilt" : "MicroVM rebuilt", { variant: "success" });
+      if (res.sandbox.rebuild?.status === "running") {
+        watchedRebuildRef.current = { startedAt: res.sandbox.rebuild.startedAt, changed, local: true };
+      }
       queryClient.setQueryData(queryKey, { sandbox: res.sandbox });
-      void queryClient.invalidateQueries({ queryKey: portsQueryKey(host.id, workspaceId) });
-      close();
     },
   });
+
+  const isRebuilding = rebuildMut.isPending || isServerRebuilding;
 
   const popoverWidthStyle = layout.compact ? undefined : { width: 316 };
 
@@ -1483,7 +1527,7 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
   };
 
   const handleRebuild = () => {
-    if (rebuildMut.isPending || lanBlockedByPolicy) return;
+    if (isRebuilding || lanBlockedByPolicy) return;
     if (LAN_ENABLED && parsedLan.length > 0) {
       const problem = validateLanRules(parsedLan);
       if (problem) { setLanErr(problem); setEditingLan(true); return; }
@@ -1495,13 +1539,17 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
     });
   };
 
-  const actionLabel = rebuildMut.isPending
-    ? "Rebuilding…"
+  const actionLabel = isRebuilding
+    ? (elapsedSec > 0 ? `Rebuilding… (${elapsedSec}s)` : "Rebuilding…")
     : hasChanges
       ? "Apply & rebuild"
       : needsUpdate
         ? "Update microVM"
         : "Rebuild microVM";
+
+  const rebuildError = rebuildMut.isError
+    ? errMsg(rebuildMut.error)
+    : (rebuildState?.status === "failed" ? (rebuildState.error ?? "Rebuild failed.") : null);
 
   return (
     <View style={{ flex: 1, minHeight: 0, ...popoverWidthStyle }}>
@@ -1519,14 +1567,18 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
           </View>
         </View>
 
-        <View style={{ ...cardStyle(c, needsUpdate ? yellow : undefined), padding: 10, gap: 4 }}>
+        <View style={{ ...cardStyle(c, (isRebuilding || needsUpdate) ? yellow : undefined), padding: 10, gap: 4 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Icon name={needsUpdate ? "RefreshCw" : "CheckCircle2"} size={14} color={needsUpdate ? yellow : c.statusSuccess} />
+            <Icon name={(isRebuilding || needsUpdate) ? "RefreshCw" : "CheckCircle2"} size={14} color={(isRebuilding || needsUpdate) ? yellow : c.statusSuccess} />
             <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}>
-              {needsUpdate ? "Update available" : "Up to date"}
+              {isRebuilding ? "Rebuilding microVM…" : needsUpdate ? "Update available" : "Up to date"}
             </Text>
           </View>
-          {updateReasons.length > 0 ? (
+          {isRebuilding ? (
+            <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
+              Backing up sessions and recreating the microVM. You can close this popover.
+            </Text>
+          ) : updateReasons.length > 0 ? (
             <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{updateReasons.join(" · ")}</Text>
           ) : null}
           {currentImageInfo ? (
@@ -1553,7 +1605,7 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
                   variant="outline"
                   size="xs"
                   accessibilityLabel={editingMem ? "Collapse memory options" : "Edit memory limit"}
-                  disabled={rebuildMut.isPending}
+                  disabled={isRebuilding}
                   onPress={() => setEditingMem((v) => !v)}
                 />
               </View>
@@ -1569,7 +1621,7 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
                       label={`${gb}G`}
                       variant={selected ? "primary" : "surface"}
                       size="xs"
-                      disabled={rebuildMut.isPending}
+                      disabled={isRebuilding}
                       onPress={() => { dirtyRef.current = true; setSelectedMemGb(gb); setEditingMem(false); }}
                     />
                   );
@@ -1594,7 +1646,7 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
                     variant="outline"
                     size="xs"
                     accessibilityLabel={editingLan ? "Collapse LAN editor" : "Edit LAN access rules"}
-                    disabled={rebuildMut.isPending}
+                    disabled={isRebuilding}
                     onPress={() => (editingLan ? closeLanEditor() : setEditingLan(true))}
                   />
                 ) : parsedLan.length > 0 ? (
@@ -1604,7 +1656,7 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
                     variant="outline"
                     size="xs"
                     accessibilityLabel="Clear LAN access rules"
-                    disabled={rebuildMut.isPending}
+                    disabled={isRebuilding}
                     onPress={() => setLanValue("")}
                   />
                 ) : null}
@@ -1623,7 +1675,7 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
                     label="Off"
                     variant={lanDraft.trim() === "" ? "secondary" : "outline"}
                     size="xs"
-                    disabled={rebuildMut.isPending}
+                    disabled={isRebuilding}
                     onPress={() => setLanValue("", true)}
                   />
                   <PillButton
@@ -1631,7 +1683,7 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
                     label="Private"
                     variant={lanDraft.trim().toLowerCase() === "private" ? "secondary" : "outline"}
                     size="xs"
-                    disabled={rebuildMut.isPending}
+                    disabled={isRebuilding}
                     onPress={() => setLanValue("private", true)}
                   />
                 </View>
@@ -1645,7 +1697,7 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
                   autoCorrect={false}
                   autoFocus
                   returnKeyType="done"
-                  editable={!rebuildMut.isPending}
+                  editable={!isRebuilding}
                   style={textInputStyle(c, 12)}
                 />
                 {lanErr ? <Text style={{ color: c.statusDanger, fontSize: 11 }}>{lanErr}</Text> : null}
@@ -1654,7 +1706,7 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
           </View>
         ) : null}
 
-        {isRunning ? (
+        {isRunning && !isRebuilding ? (
           <View style={{ ...cardStyle(c, yellow), padding: 9, flexDirection: "row", alignItems: "center", gap: 8 }}>
             <Icon name="AlertTriangle" size={14} color={yellow} />
             <Text style={{ color: c.foreground, fontSize: 12, flex: 1 }}>
@@ -1667,9 +1719,9 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
           {"Preserves workspace data and sessions.\nResets system packages, Docker, and forwarded ports."}
         </Text>
 
-        {rebuildMut.isError ? (
+        {rebuildError ? (
           <View style={{ ...cardStyle(c, c.statusDanger), padding: 9 }}>
-            <Text style={{ color: c.statusDanger, fontSize: 12 }}>{errMsg(rebuildMut.error)}</Text>
+            <Text style={{ color: c.statusDanger, fontSize: 12 }}>{rebuildError}</Text>
           </View>
         ) : null}
 
@@ -1680,7 +1732,7 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
           variant="primary"
           size="sm"
           flex
-          disabled={rebuildMut.isPending || lanBlockedByPolicy}
+          disabled={isRebuilding || lanBlockedByPolicy}
           onPress={handleRebuild}
         />
       </ScrollView>

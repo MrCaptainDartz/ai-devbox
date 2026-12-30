@@ -1,6 +1,15 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
+export const sandboxRebuildStateSchema = z.object({
+  status: z.enum(["running", "succeeded", "failed"]),
+  startedAt: z.string(),
+  finishedAt: z.string().optional(),
+  error: z.string().optional(),
+});
+
+export type SandboxRebuildState = z.infer<typeof sandboxRebuildStateSchema>;
+
 export const sandboxStatusSchema = z.object({
   instance: z.string(),
   mode: z.enum(["worker", "full", "bot"]),
@@ -18,6 +27,7 @@ export const sandboxStatusSchema = z.object({
   nightlyOutdated: z.boolean(),
   latestImageDigest: z.string().optional(),
   latestImageBuilt: z.string().optional(),
+  rebuild: sandboxRebuildStateSchema.optional(),
 });
 
 export type SandboxStatus = z.infer<typeof sandboxStatusSchema>;

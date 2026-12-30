@@ -20,7 +20,7 @@ import {
   type LanApprovalRequest,
 } from "./shared/lan";
 import { listPortsRpc, startPortForwardRpc, stopPortForwardRpc, type PortForward } from "./shared/ports";
-import { getSandboxStatusRpc, rebuildSandboxRpc, type SandboxStatus } from "./shared/sandbox";
+import { getSandboxStatusRpc, rebuildSandboxRpc, type SandboxRebuildState, type SandboxStatus } from "./shared/sandbox";
 import {
   deleteProjectRpc,
   FORGE_RE,
@@ -113,7 +113,18 @@ interface ActivePortForward extends PortForward { proc: ChildProcess; closeTls?:
 const pendingLanRequests = new Map<string, PendingLanRequest>();
 const activePortForwards = new Map<string, ActivePortForward>();
 const reservedForwardPorts = new Set<number>();
-const rebuildingInstances = new Set<string>();
+const rebuildJobs = new Map<string, SandboxRebuildState>();
+const REBUILD_RESULT_TTL_MS = 120_000;
+
+function getRebuildState(instance: string): SandboxRebuildState | undefined {
+  const job = rebuildJobs.get(instance);
+  if (!job) return undefined;
+  if (job.status !== "running" && job.finishedAt && Date.now() - Date.parse(job.finishedAt) > REBUILD_RESULT_TTL_MS) {
+    rebuildJobs.delete(instance);
+    return undefined;
+  }
+  return job;
+}
 
 const errMsg = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
@@ -426,24 +437,28 @@ const IPV6_LOOPBACK_HEX = "00000000000000000000000001000000|00000000000000000000
 
 const toPortForward = ({ proc: _proc, closeTls: _closeTls, ...entry }: ActivePortForward): PortForward => entry;
 
-const toSandboxStatus = (record: SandboxRecord): SandboxStatus => ({
-  instance: record.instance,
-  mode: record.mode,
-  state: record.state ?? "unknown",
-  ...(record.memoryMb ? { memoryMb: record.memoryMb } : {}),
-  lanAllow: record.lanAllow ?? [],
-  ...(record.imageKey ? { imageKey: record.imageKey } : {}),
-  ...(record.imageDigest ? { imageDigest: record.imageDigest } : {}),
-  ...(record.imageBuilt ? { imageBuilt: record.imageBuilt } : {}),
-  ...(record.specHash ? { specHash: record.specHash } : {}),
-  ...(record.rebuiltAt ? { rebuiltAt: record.rebuiltAt } : {}),
-  createdAt: record.createdAt,
-  recipeOutdated: Boolean(record.recipeOutdated),
-  configOutdated: Boolean(record.configOutdated),
-  nightlyOutdated: Boolean(record.nightlyOutdated),
-  ...(record.latestImageDigest ? { latestImageDigest: record.latestImageDigest } : {}),
-  ...(record.latestImageBuilt ? { latestImageBuilt: record.latestImageBuilt } : {}),
-});
+const toSandboxStatus = (record: SandboxRecord): SandboxStatus => {
+  const rebuild = getRebuildState(record.instance);
+  return {
+    instance: record.instance,
+    mode: record.mode,
+    state: record.state ?? "unknown",
+    ...(record.memoryMb ? { memoryMb: record.memoryMb } : {}),
+    lanAllow: record.lanAllow ?? [],
+    ...(record.imageKey ? { imageKey: record.imageKey } : {}),
+    ...(record.imageDigest ? { imageDigest: record.imageDigest } : {}),
+    ...(record.imageBuilt ? { imageBuilt: record.imageBuilt } : {}),
+    ...(record.specHash ? { specHash: record.specHash } : {}),
+    ...(record.rebuiltAt ? { rebuiltAt: record.rebuiltAt } : {}),
+    createdAt: record.createdAt,
+    recipeOutdated: Boolean(record.recipeOutdated),
+    configOutdated: Boolean(record.configOutdated),
+    nightlyOutdated: Boolean(record.nightlyOutdated),
+    ...(record.latestImageDigest ? { latestImageDigest: record.latestImageDigest } : {}),
+    ...(record.latestImageBuilt ? { latestImageBuilt: record.latestImageBuilt } : {}),
+    ...(rebuild ? { rebuild } : {}),
+  };
+};
 
 async function getSandboxStatusForWorkspace(
   workspaceId: string,
@@ -452,19 +467,26 @@ async function getSandboxStatusForWorkspace(
 ): Promise<SandboxStatus | null> {
   const dir = await findWorkspaceDir(paseo, workspaceId);
   if (!dir) return null;
+  const cached = findSandboxForPath(dir);
+  if (cached && getRebuildState(cached.instance)?.status === "running") {
+    return toSandboxStatus(cached);
+  }
   await refreshSandboxState(fresh);
   const record = findSandboxForPath(dir);
   return record ? toSandboxStatus(record) : null;
 }
 
-async function rebuildSandboxForWorkspace(
+// Run rebuild asynchronously so long operations never hit Paseo's 30s plugin RPC timeout.
+async function startSandboxRebuildForWorkspace(
   input: { workspaceId: string; memoryGb?: number; lanAllow?: string[] },
-  paseo: PluginServerContext["paseo"],
+  callerPaseo: PluginServerContext["paseo"],
+  bgPaseo: PluginServerContext["paseo"],
+  isDisposed: () => boolean,
 ): Promise<SandboxStatus> {
-  const dir = await findWorkspaceDir(paseo, input.workspaceId);
+  const dir = await findWorkspaceDir(callerPaseo, input.workspaceId);
   const sandbox = await resolveSandbox(dir);
   if (!sandbox) throw new Error("Workspace is not backed by a microVM sandbox.");
-  if (rebuildingInstances.has(sandbox.instance)) {
+  if (getRebuildState(sandbox.instance)?.status === "running") {
     throw new Error(`Sandbox '${sandbox.instance}' is already rebuilding.`);
   }
 
@@ -483,18 +505,31 @@ async function rebuildSandboxForWorkspace(
     }
   }
 
-  rebuildingInstances.add(sandbox.instance);
-  try {
-    stopPortForwardsForInstance(sandbox.instance);
-    await runHelper(helperArgs, 180_000);
-    const state = await refreshSandboxState(true);
-    const updated = state[sandbox.projectRoot] ?? findSandboxForPath(dir);
-    if (!updated) throw new Error(`Sandbox '${sandbox.instance}' was rebuilt but could not be reloaded.`);
-    await paseo.workspaces.ref(input.workspaceId).setMetadata({ "paseo-msb": sandboxMeta(updated) }).catch(() => {});
-    return toSandboxStatus(updated);
-  } finally {
-    rebuildingInstances.delete(sandbox.instance);
-  }
+  const startedAt = new Date().toISOString();
+  rebuildJobs.set(sandbox.instance, { status: "running", startedAt });
+  stopPortForwardsForInstance(sandbox.instance);
+
+  void (async () => {
+    const finish = (next: SandboxRebuildState) => {
+      if (!isDisposed() && rebuildJobs.get(sandbox.instance)?.startedAt === startedAt) {
+        rebuildJobs.set(sandbox.instance, next);
+      }
+    };
+    try {
+      await runHelper(helperArgs, 180_000);
+      if (isDisposed()) return;
+      const state = await refreshSandboxState(true);
+      const updated = state[sandbox.projectRoot] ?? findSandboxForPath(dir);
+      if (!updated) throw new Error(`Sandbox '${sandbox.instance}' was rebuilt but could not be reloaded.`);
+      await bgPaseo.workspaces.ref(input.workspaceId).setMetadata({ "paseo-msb": sandboxMeta(updated) }).catch(() => {});
+      finish({ status: "succeeded", startedAt, finishedAt: new Date().toISOString() });
+    } catch (err) {
+      if (!isDisposed()) await refreshSandboxState(true);
+      finish({ status: "failed", startedAt, finishedAt: new Date().toISOString(), error: errMsg(err) });
+    }
+  })();
+
+  return toSandboxStatus(sandbox);
 }
 
 function stopPortForwardById(id: string): boolean {
@@ -816,6 +851,7 @@ async function runDeleteProject(
   for (const rec of liveList) {
     if (rec.forge !== forge || rec.repo !== repo) continue;
     stopPortForwardsForInstance(rec.instance);
+    rebuildJobs.delete(rec.instance);
     await runHelper(["destroy", rec.instance], 25_000)
       .then(() => { destroyed += 1; })
       .catch((err) => destroyErrors.push(`${rec.instance}: ${errMsg(err)}`));
@@ -928,6 +964,7 @@ async function reconcileDeletedPluginBots(isDisposed: () => boolean, force = fal
       for (const instance of staleSandboxes.get(botId) ?? []) {
         if (isDisposed()) break;
         stopPortForwardsForInstance(instance);
+        rebuildJobs.delete(instance);
         try { await runHelper(["destroy", instance], 25_000); destroyedAny = true; }
         catch (err) { ok = false; anyFailed = true; console.error(`[paseo-msb] failed to destroy deleted bot sandbox ${instance} (${botId}):`, errMsg(err)); }
       }
@@ -1161,6 +1198,8 @@ async function createAndRecordSandbox(
 }
 
 export default function contribute(server: PluginServerContext) {
+  let disposed = false;
+  const isDisposed = () => disposed;
   void refreshSandboxState();
 
   const disposers: Array<() => void> = [
@@ -1198,7 +1237,7 @@ export default function contribute(server: PluginServerContext) {
       sandbox: await getSandboxStatusForWorkspace(input.workspaceId, Boolean(input.fresh), paseo),
     })),
     server.handle(rebuildSandboxRpc, async (input, { paseo }) => ({
-      sandbox: await rebuildSandboxForWorkspace(input, paseo),
+      sandbox: await startSandboxRebuildForWorkspace(input, paseo, server.paseo, isDisposed),
     })),
 
     server.addHook("workspace.create.before", async ({ request }, { paseo }) => {
@@ -1423,6 +1462,7 @@ export default function contribute(server: PluginServerContext) {
       const instance = (await resolveSandbox(workspace.cwd))?.instance;
       if (!instance) return;
       stopPortForwardsForInstance(instance);
+      rebuildJobs.delete(instance);
       try { await runHelper(["archive", instance], 25_000); }
       catch (err) { console.error(`[paseo-msb] failed to archive sandbox ${instance}:`, err); }
       await refreshSandboxState(true);
@@ -1436,9 +1476,8 @@ export default function contribute(server: PluginServerContext) {
     });
   }
 
-  let disposed = false, botsWatcher: FSWatcher | null = null;
+  let botsWatcher: FSWatcher | null = null;
   let botsDebounce: ReturnType<typeof setTimeout> | null = null, botsInterval: ReturnType<typeof setInterval> | null = null;
-  const isDisposed = () => disposed;
   const scheduleBotsReconcile = (delayMs = 2_000, force = true) => {
     if (disposed) return;
     if (botsDebounce) clearTimeout(botsDebounce);
@@ -1467,6 +1506,7 @@ export default function contribute(server: PluginServerContext) {
     botsWatcher?.close();
     for (const id of [...activePortForwards.keys()]) stopPortForwardById(id);
     for (const req of [...pendingLanRequests.values()]) req.resolve({ approved: false, reason: "Plugin reloaded." });
+    rebuildJobs.clear();
     reservedForwardPorts.clear();
     for (const dispose of disposers) if (typeof dispose === "function") dispose();
   };

@@ -53,6 +53,7 @@ case "$MODE" in
 esac
 
 if [ "$MODE" = auto ] && [ "$loaded_key" = "$key" ] && image_loaded; then
+  [ ! -f "$MANIFEST" ] || chmod 0644 "$MANIFEST"
   say "inputs unchanged (${key:0:12}); reusing the loaded image"
   exit 0
 fi
@@ -84,6 +85,7 @@ rm -f "${STATE}/resolved.json"
 jq -n --arg key "$key" --arg tag "$TAG" --arg digest "$digest" \
       --arg built "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg mode "$MODE" \
       '{key: $key, tag: $tag, digest: $digest, built: $built, mode: $mode}' > "${MANIFEST}.tmp"
+chmod 0644 "${MANIFEST}.tmp"
 mv -f "${MANIFEST}.tmp" "$MANIFEST"
 
 rm -f "$TAR"

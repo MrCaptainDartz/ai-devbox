@@ -1,9 +1,12 @@
 #!/bin/bash
-# Manages single-repo forced-command entries in git-broker's authorized_keys (Ansible Managed).
+# Manages single-repo session keys and dynamic forge registry for git-broker (Ansible Managed).
 set -euo pipefail
 
 KEYS="{{ git_broker_authorized_keys }}"
-FORGES="{{ git_broker_config_dir }}/forges"
+FORGES_JSON="{{ git_broker_forges_file }}"
+KNOWN_HOSTS="{{ git_broker_known_hosts }}"
+DEVBOX_FORGES_JSON="{{ git_broker_devbox_forges_file }}"
+SANDBOX_USER="{{ git_broker_sandbox_user }}"
 SESSIONS="{{ git_broker_sessions_dir }}"
 LOCK="{{ git_broker_config_dir }}/.authorized_keys.lock"
 RELAY="{{ git_broker_relay }}"
@@ -20,12 +23,22 @@ die() { echo "devbox-relay-key: $1" >&2; exit "${2:-1}"; }
 
 [ "$(id -u)" -eq 0 ] || die "this helper writes another account's keys: run it as root"
 
-usage() { echo "usage: devbox-relay-key (add [--readonly] <instance> <forge> <repo> < pubkey | rm <instance> | list | forge-keys | set-forge-key <forge> < privkey)" >&2; exit 2; }
+usage() {
+  echo "usage: devbox-relay-key (add [--readonly] <instance> <forge> <repo> < pubkey | rm <instance> | list | forge-keys | set-forge-key <forge> < privkey | gen-forge-key <forge> | scan-host-key <host> [port] | add-forge <name> < json | upsert-forge <name> < json | rm-forge <name>)" >&2
+  exit 2
+}
 
 # Strict character sets prevent escaping out of sshd's command="..." option.
 instance_ok() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; }
 repo_ok()     { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
-forge_ok()    { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] && grep -qxF -- "$1" "$FORGES" </dev/null 2>/dev/null; }
+forge_name_ok() {
+  [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] || return 1
+  case "$1" in public|none|all|bot|_bot|_scratch) return 1 ;; esac
+  return 0
+}
+forge_ok() {
+  forge_name_ok "$1" && [ -r "$FORGES_JSON" ] && /usr/bin/jq -e --arg f "$1" 'type == "object" and has($f)' "$FORGES_JSON" </dev/null >/dev/null 2>&1
+}
 
 rebuild() {
   # Preserve non-devbox keys and replace authorized_keys atomically.
@@ -61,6 +74,388 @@ PY
   mv -f "$tmp" "$KEYS"
 }
 
+# Shared Python implementation for add-forge, upsert-forge, rm-forge, and scan-host-key.
+run_forge_py() {
+  local action="$1"; shift
+  local py_script
+  read -r -d '' py_script <<'PY' || true
+import grp, ipaddress, json, os, pwd, re, socket, subprocess, sys, tempfile
+from urllib.parse import urlparse
+
+action, forges_path, known_hosts_path, devbox_forges_path, broker_user, sandbox_user, ssh_dir, sessions_dir, *args = sys.argv[1:]
+env = {**os.environ, "SSH_ASKPASS_REQUIRE": "never"}
+
+MSB_GROUPS = {"any", "host", "meta", "metadata", "private", "public", "loopback", "link-local", "link_local", "multicast", "dns"}
+DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
+TLD_RE = re.compile(r"\.[a-z][a-z0-9-]*$")
+USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+PREFIX_RE = re.compile(r"^[A-Za-z0-9._/-]{1,64}$")
+LFS_URL_RE = re.compile(r"^https://[A-Za-z0-9._:/-]+$")
+KEY_TYPES = {
+    "ssh-ed25519",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "ssh-rsa",
+    "sk-ssh-ed25519@openssh.com",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+}
+SCAN_PREF = ["ssh-ed25519", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "ecdsa-sha2-nistp256", "ssh-rsa"]
+IPV4_ZERO = ipaddress.ip_network("0.0.0.0/8")
+CLOUD_META_IPS = {
+    ipaddress.IPv4Address("100.100.100.200"),
+    ipaddress.IPv4Address("192.0.0.192"),
+    ipaddress.IPv6Address("fd00:ec2::254"),
+}
+
+def norm_ip(ip):
+    return ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None else ip
+
+def host_local_ips():
+    ips = set()
+    try:
+        out = subprocess.run(["ip", "-j", "addr"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3)
+        if out.returncode == 0 and out.stdout.strip():
+            for iface in json.loads(out.stdout):
+                for ai in iface.get("addr_info", []):
+                    if ai.get("local"):
+                        try:
+                            ips.add(norm_ip(ipaddress.ip_address(ai["local"])))
+                        except ValueError:
+                            pass
+    except Exception:
+        pass
+    return ips
+
+LOCAL_IPS = host_local_ips()
+
+def is_forbidden_ip(ip):
+    ip = norm_ip(ip)
+    if ip in LOCAL_IPS or ip in CLOUD_META_IPS:
+        return True
+    if isinstance(ip, ipaddress.IPv4Address) and ip in IPV4_ZERO:
+        return True
+    return ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast or ip.is_reserved
+
+def validate_host(raw, allow_ipv4=True, require_dns=False, port=None):
+    h = str(raw or "").strip().lower()
+    if not h or len(h) > 253 or h in MSB_GROUPS or h in ("localhost", "microsandbox.internal") or h.endswith(".localhost") or h.endswith(".microsandbox.internal"):
+        raise ValueError(f"invalid or disallowed host '{raw}'")
+    try:
+        ip = ipaddress.IPv4Address(h)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        if not allow_ipv4:
+            raise ValueError(f"API host '{raw}' must be a qualified DNS name (no IP literal)")
+        if is_forbidden_ip(ip):
+            raise ValueError(f"disallowed host IP '{h}'")
+        return str(ip), [str(ip)]
+    if not DOMAIN_RE.fullmatch(h) or not TLD_RE.search(h):
+        raise ValueError(f"invalid host '{raw}' (expected a qualified domain name" + (" or IPv4 address)" if allow_ipv4 else ")"))
+    try:
+        infos = socket.getaddrinfo(h, port, type=socket.SOCK_STREAM)
+    except OSError as e:
+        if require_dns:
+            raise RuntimeError(f"could not resolve '{h}': {e}")
+        return h, []
+    resolved = []
+    for *_, sockaddr in infos:
+        try:
+            rip = norm_ip(ipaddress.ip_address(sockaddr[0]))
+        except ValueError:
+            continue
+        if is_forbidden_ip(rip):
+            raise ValueError(f"host '{h}' resolves to disallowed address '{rip}'")
+        s = str(rip)
+        if s not in resolved:
+            resolved.append(s)
+    if require_dns and not resolved:
+        raise RuntimeError(f"could not resolve '{h}'")
+    return h, resolved
+
+def key_fingerprint(line):
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as tf:
+        tf.write(line + "\n")
+        tpath = tf.name
+    try:
+        fp = subprocess.run(["ssh-keygen", "-l", "-f", tpath], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, env=env)
+        if fp.returncode != 0 or not fp.stdout.strip():
+            return None
+        parts = fp.stdout.strip().split()
+        fingerprint = parts[1] if len(parts) >= 2 else ""
+        label = parts[-1].strip("()") if parts and parts[-1].startswith("(") and parts[-1].endswith(")") else ""
+        return fingerprint, label
+    finally:
+        try:
+            os.unlink(tpath)
+        except OSError:
+            pass
+
+def validate_host_key(raw_key, host, port):
+    text = str(raw_key or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text or "\n" in text or "\x00" in text or len(text) > 4096:
+        raise ValueError("hostKey must be a single non-empty OpenSSH host key line")
+    parts = text.split()
+    expected = host if port == 22 else f"[{host}]:{port}"
+    if len(parts) >= 2 and parts[0] in KEY_TYPES:
+        ktype, kb64 = parts[0], parts[1]
+    elif len(parts) >= 3:
+        pattern, ktype, kb64 = parts[0], parts[1], parts[2]
+        if any(ch in pattern for ch in "*?!,@"):
+            raise ValueError("hostKey host pattern cannot use wildcards, markers, or multiple hosts")
+        alt = f"[{host}]:22" if port == 22 else expected
+        if pattern.lower() not in (expected, alt):
+            raise ValueError(f"hostKey host pattern '{pattern}' does not match '{expected}'")
+    else:
+        raise ValueError("invalid hostKey format (expected '[host]:port key-type base64' or 'key-type base64')")
+    if ktype not in KEY_TYPES or not re.fullmatch(r"[A-Za-z0-9+/]+=*", kb64):
+        raise ValueError(f"unsupported or malformed SSH host key type '{ktype}'")
+    canonical = f"{expected} {ktype} {kb64}"
+    if key_fingerprint(canonical) is None:
+        raise ValueError("hostKey failed ssh-keygen validation")
+    return canonical
+
+def atomic_write(path, content, uid, gid, file_mode):
+    d = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(path)}.tmp.", dir=d)
+    try:
+        try:
+            os.fchown(fd, uid, gid)
+            os.fchmod(fd, file_mode)
+            os.write(fd, content.encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+def render_derived(forges):
+    kh_lines = [forges[k]["hostKey"] for k in sorted(forges.keys()) if forges[k].get("hostKey")]
+    kh_text = ("\n".join(kh_lines) + "\n") if kh_lines else ""
+    mirror = {
+        k: {
+            "host": v["host"],
+            "port": v["port"],
+            "sshUser": v["sshUser"],
+            "apiHosts": v.get("apiHosts", []),
+            "lfsBase": v.get("lfsBase", ""),
+        }
+        for k, v in sorted(forges.items())
+    }
+    mirror_text = json.dumps(mirror, indent=2, sort_keys=True) + "\n"
+    return kh_text, mirror_text
+
+def file_matches(path, expected):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read() == expected
+    except OSError:
+        return False
+
+def load_forges():
+    try:
+        with open(forges_path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}
+
+def sync_files(forges):
+    broker_gid = grp.getgrnam(broker_user).gr_gid
+    sandbox_pw = pwd.getpwnam(sandbox_user)
+    kh_text, mirror_text = render_derived(forges)
+    atomic_write(forges_path, json.dumps(forges, indent=2, sort_keys=True) + "\n", 0, broker_gid, 0o640)
+    atomic_write(known_hosts_path, kh_text, 0, broker_gid, 0o640)
+    forges_dir = os.path.dirname(devbox_forges_path)
+    secrets_dir = os.path.dirname(forges_dir)
+    os.makedirs(os.path.dirname(secrets_dir), mode=0o755, exist_ok=True)
+    for d in (secrets_dir, forges_dir):
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        os.chown(d, sandbox_pw.pw_uid, sandbox_pw.pw_gid)
+        os.chmod(d, 0o700)
+    atomic_write(devbox_forges_path, mirror_text, sandbox_pw.pw_uid, sandbox_pw.pw_gid, 0o600)
+
+if action == "scan":
+    host_raw, port_raw = args[0], args[1]
+    try:
+        port = int(port_raw)
+        if port < 1 or port > 65535:
+            raise ValueError()
+    except ValueError:
+        sys.stderr.write(f"devbox-relay-key: invalid port '{port_raw}' (must be 1..65535)\n")
+        sys.exit(2)
+    try:
+        host, resolved_ips = validate_host(host_raw, allow_ipv4=True, require_dns=True, port=port)
+    except ValueError as e:
+        sys.stderr.write(f"devbox-relay-key: {e}\n")
+        sys.exit(2)
+    except RuntimeError as e:
+        sys.stderr.write(f"devbox-relay-key: {e}\n")
+        sys.exit(3)
+    # Scan validated IPs directly (IPv4 first, fallback across resolved addrs) to prevent DNS rebinding and IPv6-only stalls.
+    ordered_ips = sorted(resolved_ips, key=lambda s: ipaddress.ip_address(s).version)
+    expected = host if port == 22 else f"[{host}]:{port}"
+    keys, seen = [], set()
+    for scan_target in ordered_ips[:4]:
+        scan = subprocess.run(
+            ["ssh-keyscan", "-T", "4", "-p", str(port), "-t", "ed25519,ecdsa,rsa", "--", scan_target],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=8, env=env,
+        )
+        for line in scan.stdout.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split()
+            if len(parts) < 3 or parts[1] not in SCAN_PREF:
+                continue
+            ktype, kb64 = parts[1], parts[2]
+            if ktype in seen or not re.fullmatch(r"[A-Za-z0-9+/]+=*", kb64):
+                continue
+            canonical = f"{expected} {ktype} {kb64}"
+            info = key_fingerprint(canonical)
+            if info is None:
+                continue
+            seen.add(ktype)
+            keys.append({"hostKey": canonical, "keyType": info[1] or ktype, "algorithm": ktype, "fingerprint": info[0]})
+        if keys:
+            break
+    if not keys:
+        sys.stderr.write(f"devbox-relay-key: no SSH host keys returned by {host}:{port}\n")
+        sys.exit(3)
+    keys.sort(key=lambda k: SCAN_PREF.index(k["algorithm"]) if k["algorithm"] in SCAN_PREF else 99)
+    print(json.dumps({"host": host, "port": port, "keys": [{"hostKey": k["hostKey"], "keyType": k["keyType"], "fingerprint": k["fingerprint"]} for k in keys]}))
+    sys.exit(0)
+
+if action in ("add", "upsert"):
+    name = args[0]
+    raw = sys.stdin.buffer.read(8193)
+    if len(raw) > 8192 or not raw or b"\x00" in raw:
+        sys.stderr.write("devbox-relay-key: invalid or oversized forge spec on stdin\n")
+        sys.exit(2)
+    try:
+        spec = json.loads(raw.decode("utf-8"))
+        if not isinstance(spec, dict):
+            raise ValueError("forge spec must be a JSON object")
+    except Exception as e:
+        sys.stderr.write(f"devbox-relay-key: invalid JSON forge spec: {e}\n")
+        sys.exit(2)
+    forges = load_forges()
+    if action == "add" and name in forges:
+        sys.stderr.write(f"devbox-relay-key: forge '{name}' already exists\n")
+        sys.exit(2)
+    try:
+        host, _ = validate_host(spec.get("host"), allow_ipv4=True)
+        port_raw = spec.get("port", 22)
+        if isinstance(port_raw, bool) or not isinstance(port_raw, int) or port_raw < 1 or port_raw > 65535:
+            raise ValueError("port must be an integer between 1 and 65535")
+        port = port_raw
+        ssh_user = str(spec.get("sshUser", "git") or "git").strip()
+        if not USER_RE.fullmatch(ssh_user):
+            raise ValueError(f"invalid sshUser '{ssh_user}'")
+        raw_api_hosts = spec.get("apiHosts") or []
+        if not isinstance(raw_api_hosts, list) or len(raw_api_hosts) > 8:
+            raise ValueError("apiHosts must be a list of at most 8 DNS hostnames")
+        api_hosts, seen_api = [], set()
+        for ah in raw_api_hosts:
+            ah_norm, _ = validate_host(ah, allow_ipv4=False)
+            if ah_norm == host or ah_norm in seen_api:
+                continue
+            seen_api.add(ah_norm)
+            api_hosts.append(ah_norm)
+        lfs_raw = str(spec.get("lfsBase", "") or "").strip().rstrip("/")
+        lfs_base = ""
+        if lfs_raw:
+            u = urlparse(lfs_raw)
+            if u.scheme.lower() != "https" or not u.hostname or u.username or u.password or u.query or u.fragment:
+                raise ValueError("lfsBase must be a clean https:// URL")
+            lfs_host = u.hostname.lower()
+            if lfs_host not in {host, *api_hosts}:
+                raise ValueError(f"lfsBase host '{lfs_host}' must match forge host or apiHosts")
+            lfs_port = f":{u.port}" if u.port else ""
+            lfs_base = f"https://{lfs_host}{lfs_port}{u.path.rstrip('/')}"
+            if not LFS_URL_RE.fullmatch(lfs_base):
+                raise ValueError("lfsBase contains unsupported characters")
+        repo_prefix = str(spec.get("repoPrefix", "") or "").strip() if action == "upsert" else ""
+        if repo_prefix and (not PREFIX_RE.fullmatch(repo_prefix) or ".." in repo_prefix):
+            raise ValueError(f"invalid repoPrefix '{repo_prefix}'")
+        host_key = validate_host_key(spec.get("hostKey"), host, port)
+    except ValueError as e:
+        sys.stderr.write(f"devbox-relay-key: {e}\n")
+        sys.exit(2)
+
+    entry = {
+        "host": host,
+        "port": port,
+        "sshUser": ssh_user,
+        "apiHosts": api_hosts,
+        "lfsBase": lfs_base,
+        "hostKey": host_key,
+    }
+    if repo_prefix:
+        entry["repoPrefix"] = repo_prefix
+
+    candidate = {**forges, name: entry}
+    want_kh, want_mirror = render_derived(candidate)
+    changed = (
+        forges.get(name) != entry
+        or not file_matches(known_hosts_path, want_kh)
+        or not file_matches(devbox_forges_path, want_mirror)
+    )
+    if changed:
+        sync_files(candidate)
+    if action == "add":
+        # Clear any orphan token file so a newly added forge can never inherit a stale secret.
+        tok_path = os.path.join(os.path.dirname(devbox_forges_path), f"{name}.token")
+        try:
+            os.unlink(tok_path)
+        except FileNotFoundError:
+            pass
+
+    print(json.dumps({"name": name, "host": host, "port": port, "sshUser": ssh_user, "apiHosts": api_hosts, "lfsBase": lfs_base, "changed": changed}))
+    sys.exit(0)
+
+if action == "rm":
+    forge = args[0]
+    forges = load_forges()
+    if forge not in forges:
+        sys.stderr.write(f"devbox-relay-key: forge '{forge}' is not declared\n")
+        sys.exit(2)
+    del forges[forge]
+    sync_files(forges)
+    removed_sessions = 0
+    if os.path.isdir(sessions_dir):
+        for fn in os.listdir(sessions_dir):
+            if not fn.endswith(".json"):
+                continue
+            sp = os.path.join(sessions_dir, fn)
+            try:
+                with open(sp, encoding="utf-8") as fh:
+                    s = json.load(fh)
+                if s.get("forge") == forge:
+                    os.unlink(sp)
+                    removed_sessions += 1
+            except Exception:
+                pass
+    for p in (os.path.join(ssh_dir, f"forge-{forge}"), os.path.join(os.path.dirname(devbox_forges_path), f"{forge}.token")):
+        try:
+            os.unlink(p)
+        except FileNotFoundError:
+            pass
+    print(removed_sessions)
+    sys.exit(0)
+
+sys.stderr.write(f"devbox-relay-key: unknown action '{action}'\n")
+sys.exit(2)
+PY
+  python3 -c "$py_script" "$action" "$FORGES_JSON" "$KNOWN_HOSTS" "$DEVBOX_FORGES_JSON" "$BROKER_USER" "$SANDBOX_USER" "$BROKER_SSH_DIR" "$SESSIONS" "$@"
+}
+
 case "${1:-}" in
   add)
     shift
@@ -72,7 +467,7 @@ case "${1:-}" in
     [ "$#" -eq 3 ] || usage
     instance="$1"; forge="$2"; repo="$3"
     instance_ok "$instance" || die "instance must match [a-z0-9][a-z0-9-]*"
-    forge_ok "$forge" || die "forge '$forge' is not declared in $FORGES"
+    forge_ok "$forge" || die "forge '$forge' is not declared in $FORGES_JSON"
     repo_ok "$repo" || die "repo must be owner/name (letters, digits, '.', '_', '-')"
 
     # Read a single size-bounded public key line from stdin before parsing/validating.
@@ -149,20 +544,19 @@ PY
 
   forge-keys)
     [ "$#" -eq 1 ] || usage
-    python3 - "$FORGES" "$BROKER_SSH_DIR" <<'PY'
+    exec 9>"$LOCK"; flock 9
+    rc=0
+    python3 - "$FORGES_JSON" "$BROKER_SSH_DIR" 9>&- <<'PY' || rc=$?
 import datetime, json, os, re, subprocess, sys
 
 forges_path, ssh_dir = sys.argv[1:3]
 env = {**os.environ, "SSH_ASKPASS_REQUIRE": "never"}
-names = []
 try:
     with open(forges_path, encoding="utf-8") as fh:
-        for line in fh:
-            name = line.strip()
-            if name and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", name) and name not in names:
-                names.append(name)
-except FileNotFoundError:
-    pass
+        data = json.load(fh)
+    names = sorted(k for k in data.keys() if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", str(k))) if isinstance(data, dict) else []
+except Exception:
+    names = []
 
 out = []
 for name in names:
@@ -193,19 +587,22 @@ for name in names:
 
 print(json.dumps(out))
 PY
+    exec 9>&-
+    [ "$rc" -eq 0 ] || exit "$rc"
     ;;
 
   set-forge-key)
     [ "$#" -eq 2 ] || usage
     forge="$2"
-    forge_ok "$forge" || die "forge '$forge' is not declared in $FORGES" 2
+    forge_name_ok "$forge" || die "invalid forge name '$forge'" 2
     mkdir -p "$BROKER_SSH_DIR"
     chown "$BROKER_USER:$BROKER_USER" "$BROKER_SSH_DIR"
     chmod 0700 "$BROKER_SSH_DIR"
     exec 9>"$LOCK"; flock 9
+    forge_ok "$forge" || { exec 9>&-; die "forge '$forge' is not declared in $FORGES_JSON" 2; }
     py_script=""
     read -r -d '' py_script <<'PY' || true
-import datetime, json, os, pwd, subprocess, sys
+import datetime, json, os, pwd, subprocess, sys, tempfile
 
 ssh_dir, broker_user, forge = sys.argv[1:4]
 env = {**os.environ, "SSH_ASKPASS_REQUIRE": "never"}
@@ -228,10 +625,11 @@ if "-----BEGIN " not in text or "PRIVATE KEY-----" not in text:
 
 pw = pwd.getpwnam(broker_user)
 target = os.path.join(ssh_dir, f"forge-{forge}")
-tmp = os.path.join(ssh_dir, f".forge-{forge}.tmp.{os.getpid()}")
+fd, tmp = tempfile.mkstemp(prefix=f".forge-{forge}.tmp.", dir=ssh_dir)
 try:
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
+        os.fchown(fd, pw.pw_uid, pw.pw_gid)
+        os.fchmod(fd, 0o600)
         os.write(fd, text.encode("utf-8"))
         os.fsync(fd)
     finally:
@@ -247,8 +645,6 @@ try:
     parts = fp.stdout.strip().split()
     fingerprint = parts[1] if len(parts) >= 2 else ""
     key_type = parts[-1].strip("()") if parts and parts[-1].startswith("(") and parts[-1].endswith(")") else ""
-    os.chown(tmp, pw.pw_uid, pw.pw_gid)
-    os.chmod(tmp, 0o600)
     os.replace(tmp, target)
     mtime = os.stat(target).st_mtime
     updated_at = datetime.datetime.fromtimestamp(mtime, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -271,6 +667,105 @@ PY
     python3 -c "$py_script" "$BROKER_SSH_DIR" "$BROKER_USER" "$forge" 9>&- || rc=$?
     exec 9>&-
     [ "$rc" -eq 0 ] || exit "$rc"
+    ;;
+
+  gen-forge-key)
+    [ "$#" -eq 2 ] || usage
+    forge="$2"
+    forge_name_ok "$forge" || die "invalid forge name '$forge'" 2
+    mkdir -p "$BROKER_SSH_DIR"
+    chown "$BROKER_USER:$BROKER_USER" "$BROKER_SSH_DIR"
+    chmod 0700 "$BROKER_SSH_DIR"
+    exec 9>"$LOCK"; flock 9
+    forge_ok "$forge" || { exec 9>&-; die "forge '$forge' is not declared in $FORGES_JSON" 2; }
+    rc=0
+    python3 - "$BROKER_SSH_DIR" "$BROKER_USER" "$forge" 9>&- <<'PY' || rc=$?
+import datetime, json, os, pwd, shutil, subprocess, sys, tempfile
+
+ssh_dir, broker_user, forge = sys.argv[1:4]
+env = {**os.environ, "SSH_ASKPASS_REQUIRE": "never"}
+pw = pwd.getpwnam(broker_user)
+target = os.path.join(ssh_dir, f"forge-{forge}")
+tmp_dir = tempfile.mkdtemp(prefix=f".forge-{forge}.gen.", dir=ssh_dir)
+tmp = os.path.join(tmp_dir, "key")
+tmp_pub = f"{tmp}.pub"
+try:
+    gen = subprocess.run(
+        ["ssh-keygen", "-q", "-t", "ecdsa", "-b", "384", "-N", "", "-C", f"devbox-{forge}", "-f", tmp],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10, env=env,
+    )
+    if gen.returncode != 0:
+        sys.stderr.write(f"devbox-relay-key: ssh-keygen failed: {gen.stderr.strip()}\n")
+        sys.exit(3)
+    with open(tmp_pub, encoding="utf-8") as fh:
+        pub_key = fh.read().strip()
+    fp = subprocess.run(["ssh-keygen", "-l", "-f", tmp], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, env=env)
+    parts = fp.stdout.strip().split() if fp.returncode == 0 else []
+    fingerprint = parts[1] if len(parts) >= 2 else ""
+    key_type = parts[-1].strip("()") if parts and parts[-1].startswith("(") and parts[-1].endswith(")") else "ECDSA"
+    with open(tmp, "rb") as kfd:
+        os.fchown(kfd.fileno(), pw.pw_uid, pw.pw_gid)
+        os.fchmod(kfd.fileno(), 0o600)
+    os.replace(tmp, target)
+    mtime = os.stat(target).st_mtime
+    updated_at = datetime.datetime.fromtimestamp(mtime, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    print(json.dumps({
+        "name": forge,
+        "hasKey": True,
+        "keyType": key_type,
+        "fingerprint": fingerprint,
+        "publicKey": pub_key,
+        "updatedAt": updated_at,
+    }))
+finally:
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+PY
+    exec 9>&-
+    [ "$rc" -eq 0 ] || exit "$rc"
+    ;;
+
+  scan-host-key)
+    [ "$#" -ge 2 ] && [ "$#" -le 3 ] || usage
+    run_forge_py scan "$2" "${3:-22}"
+    ;;
+
+  add-forge)
+    [ "$#" -eq 2 ] || usage
+    forge_name_ok "$2" || die "invalid or reserved forge name '$2'" 2
+    exec 9>"$LOCK"; flock 9
+    rc=0
+    run_forge_py add "$2" 9>&- || rc=$?
+    exec 9>&-
+    [ "$rc" -eq 0 ] || exit "$rc"
+    ;;
+
+  upsert-forge)
+    [ "$#" -eq 2 ] || usage
+    forge_name_ok "$2" || die "invalid or reserved forge name '$2'" 2
+    exec 9>"$LOCK"; flock 9
+    rc=0
+    run_forge_py upsert "$2" 9>&- || rc=$?
+    exec 9>&-
+    [ "$rc" -eq 0 ] || exit "$rc"
+    ;;
+
+  rm-forge)
+    [ "$#" -eq 2 ] || usage
+    forge="$2"
+    forge_name_ok "$forge" || die "invalid forge name '$forge'" 2
+    mkdir -p "$SESSIONS"
+    exec 9>"$LOCK"; flock 9
+    rc=0
+    py_out="$(run_forge_py rm "$forge" 9>&-)" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      exec 9>&-
+      exit "$rc"
+    fi
+    if [ "${py_out:-0}" -gt 0 ]; then
+      rebuild
+    fi
+    exec 9>&-
+    /usr/bin/jq -nc --arg deleted "$forge" '{deleted: $deleted}'
     ;;
 
   *) usage ;;

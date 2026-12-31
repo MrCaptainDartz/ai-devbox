@@ -240,19 +240,6 @@
   no_log: true
   notify: Restart Paseo server
 
-- name: Publish non-secret forge host mapping for the paseo-msb plugin
-  ansible.builtin.copy:
-    content: >-
-      {{ (git_broker_forges | default([]))
-         | map('dict2items')
-         | map('selectattr', 'key', 'in', ['name', 'host', 'port'])
-         | map('items2dict')
-         | list | to_nice_json }}
-    dest: "{{ paseo_server_config_dir }}/forges.json"
-    owner: root
-    group: root
-    mode: '0644'
-
 - name: Create Paseo home and projects directories
   ansible.builtin.file:
     path: "{{ item.path }}"

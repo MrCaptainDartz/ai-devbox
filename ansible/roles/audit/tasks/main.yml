@@ -253,10 +253,20 @@
       (status={{ audit_probe_paseo.stdout | default('?') }}).
 
 # Relay builds LFS JSON locally without contacting the forge, so a dummy repo verifies placeholder substitution.
+- name: Find a configured forge with LFS enabled in the dynamic registry
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: >-
+      jq -r 'to_entries | map(select((.value.lfsBase // "") != "")) | .[0].key // empty'
+      {{ ((git_broker_config_dir | default('/etc/git-broker')) ~ '/forges.json') | quote }} 2>/dev/null || true
+  register: audit_lfs_forge
+  changed_when: false
+  when: git_broker_enabled | default(false)
+
 - name: Ask the relay for an LFS endpoint
   ansible.builtin.command:
     cmd: >-
-      {{ audit_relay_path }} -c '{{ audit_relay_path }} --forge {{ (git_broker_forges | first).name }}
+      {{ audit_relay_path }} -c '{{ audit_relay_path }} --forge {{ audit_lfs_forge.stdout | trim }}
       --repo probe/probe.git'
   environment:
     SSH_ORIGINAL_COMMAND: "git-lfs-authenticate '/probe/probe.git' download"
@@ -264,8 +274,7 @@
   changed_when: false
   when:
     - git_broker_enabled | default(false)
-    - git_broker_forges | default([]) | length > 0
-    - (git_broker_forges | first).lfs_base | default('') | length > 0
+    - (audit_lfs_forge.stdout | default('') | trim) | length > 0
 
 - name: Assert the LFS answer carries the placeholder and nothing else
   ansible.builtin.assert:
@@ -473,9 +482,10 @@
       forge_access={{ '0' if (item.forgeAccess is defined and item.forgeAccess == false) else '1' }}
       forge={{ (item.forge | default('none')) | quote }}
       forge_hosts=""
-      if [ "$forge" != "public" ] && [ "$forge" != "none" ] && [ -r /etc/devbox/forges.detail ]; then
-        fhost="$(awk -v want="$forge" '$1 == want { print $2; exit }' /etc/devbox/forges.detail 2>/dev/null || true)"
-        fapi="$(awk -v want="$forge" '$1 == want { print $5; exit }' /etc/devbox/forges.detail 2>/dev/null || true)"
+      forges_idx="{{ (devbox_secrets_dir | default('/var/lib/devbox/secrets')) }}/forges/index.json"
+      if [ "$forge" != "public" ] && [ "$forge" != "none" ] && [ -r "$forges_idx" ]; then
+        fhost="$(jq -r --arg f "$forge" '.[$f].host // empty' "$forges_idx" 2>/dev/null || true)"
+        fapi="$(jq -r --arg f "$forge" '(.[$f].apiHosts // []) | join(",")' "$forges_idx" 2>/dev/null || true)"
         fapi="${fapi//[[:space:]]/}"
         forge_hosts="${fhost}${fapi:+,$fapi}"
       fi
@@ -723,6 +733,20 @@
         meta="$(stat -c '%U:%G %a' "$f")"
         [ "$meta" = "${owner}:${owner} 600" ] || { echo "bad file perms on $f: $meta" >&2; exit 1; }
       done < <(find "$sdir" -maxdepth 2 -type f \( -name 'index.json' -o -name '*.secret' -o -name '*.token' \) -print0)
+      {% if git_broker_enabled | default(false) %}
+      buser={{ (git_broker_user | default('git-broker')) | quote }}
+      bcfg={{ (git_broker_config_dir | default('/etc/git-broker')) | quote }}
+      bssh="{{ (git_broker_home | default('/var/lib/' ~ (git_broker_user | default('git-broker')))) }}/.ssh"
+      for bf in "$bcfg/forges.json" "$bcfg/known_hosts"; do
+        [ -f "$bf" ] || { echo "missing git-broker file $bf" >&2; exit 1; }
+        meta="$(stat -c '%U:%G %a' "$bf")"
+        [ "$meta" = "root:${buser} 640" ] || { echo "bad file perms on $bf: $meta" >&2; exit 1; }
+      done
+      while IFS= read -r -d '' fk; do
+        meta="$(stat -c '%U:%G %a' "$fk")"
+        [ "$meta" = "${buser}:${buser} 600" ] || { echo "bad file perms on $fk: $meta" >&2; exit 1; }
+      done < <(find "$bssh" -maxdepth 1 -type f -name 'forge-*' -print0 2>/dev/null)
+      {% endif %}
   register: audit_secrets_perms
   changed_when: false
   failed_when: false
@@ -759,24 +783,49 @@
           secret set "$audit_host" --env AUDIT_TEST_KEY --hosts "$bad_host" >/dev/null 2>&1 || rc=$?
         [ "$rc" -eq 2 ] || { echo "expected rc=2 for forbidden host $bad_host, got $rc" >&2; exit 1; }
       done
-      forges_out="$(sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} secret forges --json)"
+      {% if git_broker_enabled | default(false) %}
+      forges_out="$(sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} forge list --json)"
       printf '%s\n' "$forges_out" | jq -e 'type == "array"' >/dev/null
-      ! printf '%s\n' "$forges_out" | grep -q 'PRIVATE KEY' || { echo "secret forges leaked private key" >&2; exit 1; }
+      ! printf '%s\n' "$forges_out" | grep -q 'PRIVATE KEY' || { echo "forge list leaked private key" >&2; exit 1; }
       rc=0
       printf 'x' | sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} \
-        secret forge-token nonexistent-forge-$$ >/dev/null 2>&1 || rc=$?
+        forge token nonexistent-forge-$$ >/dev/null 2>&1 || rc=$?
       [ "$rc" -eq 2 ] || { echo "expected rc=2 for undeclared forge token, got $rc" >&2; exit 1; }
       rc=0
       printf 'not-a-key\n' | sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} \
-        secret forge-ssh-key nonexistent-forge-$$ >/dev/null 2>&1 || rc=$?
+        forge ssh-key nonexistent-forge-$$ >/dev/null 2>&1 || rc=$?
       [ "$rc" -eq 2 ] || { echo "expected rc=2 for undeclared forge ssh key, got $rc" >&2; exit 1; }
+      rc=0
+      sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} \
+        forge scan-host-key 127.0.0.1 22 >/dev/null 2>&1 || rc=$?
+      [ "$rc" -eq 2 ] || { echo "expected rc=2 for scan-host-key on loopback, got $rc" >&2; exit 1; }
+      rc=0
+      printf '{"host":"127.0.0.1","port":22,"sshUser":"git","apiHosts":[],"lfsBase":"","hostKey":"127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG5vdGFyZWFs"}\n' \
+        | sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} \
+        forge add "audit-bad-forge-$$" >/dev/null 2>&1 || rc=$?
+      [ "$rc" -eq 2 ] || { echo "expected rc=2 for forge add on loopback, got $rc" >&2; exit 1; }
+      rc=0
+      printf '{"host":"example.com","port":22,"sshUser":"git","apiHosts":[],"lfsBase":"","hostKey":"github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG5vdGFyZWFs"}\n' \
+        | sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} \
+        forge add "audit-bad-forge-$$" >/dev/null 2>&1 || rc=$?
+      [ "$rc" -eq 2 ] || { echo "expected rc=2 for forge add with mismatched hostKey, got $rc" >&2; exit 1; }
+      rc=0
+      sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} \
+        forge rm "nonexistent-forge-$$" >/dev/null 2>&1 || rc=$?
+      [ "$rc" -eq 2 ] || { echo "expected rc=2 for forge rm on undeclared forge, got $rc" >&2; exit 1; }
       first_forge="$(printf '%s\n' "$forges_out" | jq -r '.[0].name // empty')"
       if [ -n "$first_forge" ]; then
         rc=0
         printf 'not-a-key\n' | sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} \
-          secret forge-ssh-key "$first_forge" >/dev/null 2>&1 || rc=$?
+          forge ssh-key "$first_forge" >/dev/null 2>&1 || rc=$?
         [ "$rc" -eq 2 ] || { echo "expected rc=2 for invalid ssh key on $first_forge, got $rc" >&2; exit 1; }
+        rc=0
+        printf '{"host":"example.com","port":22,"sshUser":"git","apiHosts":[],"lfsBase":"","hostKey":"example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG5vdGFyZWFs"}\n' \
+          | sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} \
+          forge add "$first_forge" >/dev/null 2>&1 || rc=$?
+        [ "$rc" -eq 2 ] || { echo "expected rc=2 for forge add overwriting existing forge $first_forge, got $rc" >&2; exit 1; }
       fi
+      {% endif %}
   become_user: "{{ audit_dev_name }}"
   register: audit_custom_secrets
   changed_when: false

@@ -170,20 +170,25 @@
       register: git_broker_forge_keys
       delegate_to: localhost
       become: false
-      when: git_broker_enabled | default(false)
+      when:
+        - git_broker_enabled | default(false)
+        - item.key_src | default('', true) | length > 0
 
     - name: Publish a fresh account key for a forge, on the run that creates it
       when:
         - git_broker_enabled | default(false)
-        - git_broker_forge_keys.results | default([]) | selectattr('stat.exists', 'equalto', false) | list | length > 0
+        - git_broker_forge_keys.results | default([]) | selectattr('stat', 'defined') | selectattr('stat.exists', 'equalto', false) | list | length > 0
       delegate_to: localhost
       become: false
       block:
-        - name: Create the key directory
+        - name: Create the key directories
           ansible.builtin.file:
-            path: "{{ (git_broker_forges | map(attribute='key_src') | first) | dirname }}"
+            path: "{{ item.item.key_src | dirname }}"
             state: directory
             mode: "0700"
+          loop: "{{ git_broker_forge_keys.results | selectattr('stat', 'defined') | selectattr('stat.exists', 'equalto', false) | list }}"
+          loop_control:
+            label: "{{ item.item.name }}"
 
         - name: Generate the missing account keys
           ansible.builtin.command:
@@ -191,7 +196,7 @@
               ssh-keygen -q -t ecdsa -b 384 -N '' -C devbox-{{ item.item.name }}
               -f {{ item.item.key_src }}
             creates: "{{ item.item.key_src }}"
-          loop: "{{ git_broker_forge_keys.results | selectattr('stat.exists', 'equalto', false) | list }}"
+          loop: "{{ git_broker_forge_keys.results | selectattr('stat', 'defined') | selectattr('stat.exists', 'equalto', false) | list }}"
           loop_control:
             label: "{{ item.item.name }}"
 
@@ -199,13 +204,14 @@
           ansible.builtin.debug:
             msg: >-
               {{ git_broker_forge_keys.results
+                 | selectattr('stat', 'defined')
                  | selectattr('stat.exists', 'equalto', false)
                  | map(attribute='item.name') | list | join(', ') }}:
               a fresh account key was created. Register {{ item.item.key_src }}.pub on that forge,
               on the machine account the relay pushes with, with write access to the projects you
               mean it to reach — then run the play again. The key itself is
               {{ item.item.key_src }} and it stays out of the repository.
-          loop: "{{ git_broker_forge_keys.results | selectattr('stat.exists', 'equalto', false) | list }}"
+          loop: "{{ git_broker_forge_keys.results | selectattr('stat', 'defined') | selectattr('stat.exists', 'equalto', false) | list }}"
           loop_control:
             label: "{{ item.item.name }}"
 

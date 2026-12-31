@@ -31,19 +31,29 @@ import {
   type SandboxStatus,
 } from "./shared/sandbox";
 import {
+  addForgeRpc,
+  deleteForgeRpc,
+  deleteForgeTokenRpc,
   deleteSecretRpc,
+  FORGE_SSH_USER_RE,
   formatSecretEndpoint,
+  generateForgeSshKeyRpc,
   listForgeCredentialsRpc,
   listSecretsRpc,
   MAX_WORKSPACE_SECRETS,
+  scanForgeHostKeyRpc,
   SECRET_NAME_RE,
   updateForgeSshKeyRpc,
   updateForgeTokenRpc,
   upsertSecretRpc,
+  validateForgeApiHosts,
+  validateForgeName,
   validateSecretEnv,
+  validateSecretHost,
   validateSecretHosts,
   validateSecretName,
   type ForgeCredential,
+  type ScannedHostKey,
   type SecretMetadata,
 } from "./shared/secrets";
 import {
@@ -95,7 +105,6 @@ const BOTS_PLUGIN_HOST_DIR = BOTS_PLUGIN_ENABLED ? resolve(RUNTIME_CONFIG.botsPl
 const BOTS_PLUGIN_SETTINGS_FILE = BOTS_PLUGIN_ENABLED ? resolve(RUNTIME_CONFIG.botsPluginSettingsFile) : null;
 const WORK_ROOT = resolve(RUNTIME_CONFIG.workRoot);
 const STATE_FILE = resolve(RUNTIME_CONFIG.stateFile);
-const FORGES_FILE = resolve(RUNTIME_CONFIG.forgesFile);
 const LAN_APPROVAL_TIMEOUT_MS = 30 * 60 * 1000;
 
 type SandboxMode = "worker" | "full" | "bot";
@@ -193,11 +202,6 @@ function writeState(state: StateMap): void {
   renameSync(tmp, STATE_FILE);
   stateJsonCache = serialized;
 }
-
-const readForges = (): DeclaredForge[] => {
-  const f = readJsonFile<unknown>(FORGES_FILE, []);
-  return Array.isArray(f) ? (f as DeclaredForge[]) : [];
-};
 
 const realOrResolve = (p: string): string => { try { return realpathSync(p); } catch { return resolve(p); } };
 const isInside = (child: string, parent: string): boolean => {
@@ -345,20 +349,140 @@ async function deleteSecret(rawName: string): Promise<{ deleted: string; affecte
   };
 }
 
-const FORGE_NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+const FORGE_CACHE_TTL_MS = 15_000;
+let forgesCache: { items: ForgeCredential[]; fetchedAt: number } | null = null;
+const invalidateForgesCache = (): void => { forgesCache = null; };
 
-async function listForgeCredentials(): Promise<ForgeCredential[]> {
-  const raw = JSON.parse(await runHelper(["secret", "forges", "--json"], 10_000)) as unknown;
-  return Array.isArray(raw) ? (raw as ForgeCredential[]) : [];
+async function listForgeCredentials(fresh = false): Promise<ForgeCredential[]> {
+  if (!fresh && forgesCache && Date.now() - forgesCache.fetchedAt < FORGE_CACHE_TTL_MS) {
+    return forgesCache.items;
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(await runHelper(["forge", "list", "--json"], 10_000)) as unknown;
+  } catch (err) {
+    if (!fresh && forgesCache) return forgesCache.items;
+    throw err;
+  }
+  const projectCounts = new Map<string, number>();
+  for (const d of listImportedProjectDirs()) {
+    projectCounts.set(d.forge, (projectCounts.get(d.forge) ?? 0) + 1);
+  }
+  const items = (Array.isArray(raw) ? (raw as Array<Omit<ForgeCredential, "importedProjects">>) : []).map((f) => ({
+    ...f,
+    importedProjects: projectCounts.get(f.name) ?? 0,
+  }));
+  forgesCache = { items, fetchedAt: Date.now() };
+  return items;
+}
+
+async function addForge(input: {
+  name: string;
+  host: string;
+  port?: number;
+  sshUser?: string;
+  apiHosts?: string[];
+  lfsBase?: string;
+  hostKey: string;
+  generateSshKey?: boolean;
+  privateKey?: string;
+}): Promise<{ forge: ForgeCredential }> {
+  const name = input.name.trim().toLowerCase();
+  const nameErr = validateForgeName(name);
+  if (nameErr) throw new Error(nameErr);
+  const host = input.host.trim().toLowerCase();
+  const hostErr = validateSecretHost(host);
+  if (hostErr) throw new Error(hostErr);
+  const port = input.port ?? 22;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("SSH port must be between 1 and 65535.");
+  const sshUser = (input.sshUser ?? "git").trim() || "git";
+  if (!FORGE_SSH_USER_RE.test(sshUser)) throw new Error("Invalid SSH user.");
+  const apiHosts = (input.apiHosts ?? []).map((h) => h.trim().toLowerCase()).filter(Boolean);
+  const apiErr = validateForgeApiHosts(apiHosts);
+  if (apiErr) throw new Error(apiErr);
+  const lfsBase = (input.lfsBase ?? "").trim().replace(/\/+$/, "");
+  if (lfsBase && !/^https:\/\/[A-Za-z0-9._:/-]+$/.test(lfsBase)) throw new Error("LFS base URL must be a valid https:// URL.");
+  const hostKey = input.hostKey.trim();
+  if (!hostKey || /[\0\r\n]/.test(hostKey)) throw new Error("SSH host key must be a single line.");
+  const generateKey = input.generateSshKey !== false;
+  const privateKey = input.privateKey ?? "";
+  if (!generateKey) {
+    if (!privateKey.trim()) throw new Error("SSH private key is required when key generation is disabled.");
+    if (Buffer.byteLength(privateKey, "utf8") > 16384 || privateKey.includes("\0")) throw new Error("Invalid SSH private key.");
+  }
+
+  const payload = JSON.stringify({ host, port, sshUser, apiHosts, lfsBase, hostKey });
+  const args = ["forge", "add", ...(generateKey ? ["--gen-key"] : []), name];
+  const out = await runHelperWithStdin(args, payload, 15_000);
+  let created = JSON.parse(out) as Omit<ForgeCredential, "importedProjects">;
+  if (!generateKey) {
+    try {
+      const keyOut = await runHelperWithStdin(["forge", "ssh-key", name], privateKey, 10_000);
+      const k = JSON.parse(keyOut) as { hasKey: boolean; keyType: string; fingerprint: string; publicKey: string; updatedAt: string };
+      created = {
+        ...created,
+        hasSshKey: k.hasKey,
+        sshKeyType: k.keyType,
+        sshFingerprint: k.fingerprint,
+        sshPublicKey: k.publicKey,
+        sshUpdatedAt: k.updatedAt,
+      };
+    } catch (err) {
+      await runHelper(["forge", "rm", name], 15_000).catch(() => {});
+      throw err;
+    }
+  }
+  invalidateForgesCache();
+  await refreshSandboxState(true);
+  return { forge: { ...created, importedProjects: 0 } };
+}
+
+async function deleteForge(rawForge: string): Promise<{ deleted: string; destroyedArchives: string[] }> {
+  const forge = rawForge.trim().toLowerCase();
+  const nameErr = validateForgeName(forge);
+  if (nameErr) throw new Error(nameErr);
+  const usedProjects = listImportedProjectDirs().filter((p) => p.forge === forge);
+  if (usedProjects.length > 0) {
+    throw new Error(`Cannot delete forge '${forge}': still used by ${usedProjects.length} imported project(s). Delete them in Projects first.`);
+  }
+  const out = await runHelper(["forge", "rm", forge], 120_000);
+  const parsed = JSON.parse(out) as { deleted?: string; destroyedArchives?: string[] };
+  invalidateForgesCache();
+  await refreshSandboxState(true);
+  return {
+    deleted: parsed.deleted ?? forge,
+    destroyedArchives: Array.isArray(parsed.destroyedArchives) ? parsed.destroyedArchives : [],
+  };
+}
+
+async function scanForgeHostKey(rawHost: string, rawPort?: number): Promise<{ host: string; port: number; keys: ScannedHostKey[] }> {
+  const host = rawHost.trim().toLowerCase();
+  const hostErr = validateSecretHost(host);
+  if (hostErr) throw new Error(hostErr);
+  const port = rawPort ?? 22;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("SSH port must be between 1 and 65535.");
+  const out = await runHelper(["forge", "scan-host-key", host, String(port)], 15_000);
+  return JSON.parse(out) as { host: string; port: number; keys: ScannedHostKey[] };
 }
 
 async function updateForgeToken(rawForge: string, token: string): Promise<{ name: string; hasToken: boolean; tokenUpdatedAt: string }> {
   const forge = rawForge.trim().toLowerCase();
-  if (!FORGE_NAME_RE.test(forge)) throw new Error("Invalid forge name.");
+  const nameErr = validateForgeName(forge);
+  if (nameErr) throw new Error(nameErr);
   if (!token) throw new Error("API token is required.");
   if (Buffer.byteLength(token, "utf8") > 8192) throw new Error("Forge API token exceeds 8192 bytes.");
   if (/[\0\r\n]/.test(token)) throw new Error("Forge API token must be a single line.");
-  const out = await runHelperWithStdin(["secret", "forge-token", forge], token, 10_000);
+  const out = await runHelperWithStdin(["forge", "token", forge], token, 10_000);
+  invalidateForgesCache();
+  return JSON.parse(out) as { name: string; hasToken: boolean; tokenUpdatedAt: string };
+}
+
+async function deleteForgeToken(rawForge: string): Promise<{ name: string; hasToken: boolean; tokenUpdatedAt: string }> {
+  const forge = rawForge.trim().toLowerCase();
+  const nameErr = validateForgeName(forge);
+  if (nameErr) throw new Error(nameErr);
+  const out = await runHelper(["forge", "rm-token", forge], 10_000);
+  invalidateForgesCache();
   return JSON.parse(out) as { name: string; hasToken: boolean; tokenUpdatedAt: string };
 }
 
@@ -367,11 +491,24 @@ async function updateForgeSshKey(
   privateKey: string,
 ): Promise<{ name: string; hasKey: boolean; keyType: string; fingerprint: string; publicKey: string; updatedAt: string }> {
   const forge = rawForge.trim().toLowerCase();
-  if (!FORGE_NAME_RE.test(forge)) throw new Error("Invalid forge name.");
+  const nameErr = validateForgeName(forge);
+  if (nameErr) throw new Error(nameErr);
   if (!privateKey.trim()) throw new Error("SSH private key is required.");
   if (Buffer.byteLength(privateKey, "utf8") > 16384) throw new Error("SSH private key exceeds 16384 bytes.");
   if (privateKey.includes("\0")) throw new Error("Invalid SSH private key.");
-  const out = await runHelperWithStdin(["secret", "forge-ssh-key", forge], privateKey, 10_000);
+  const out = await runHelperWithStdin(["forge", "ssh-key", forge], privateKey, 10_000);
+  invalidateForgesCache();
+  return JSON.parse(out) as { name: string; hasKey: boolean; keyType: string; fingerprint: string; publicKey: string; updatedAt: string };
+}
+
+async function generateForgeSshKey(
+  rawForge: string,
+): Promise<{ name: string; hasKey: boolean; keyType: string; fingerprint: string; publicKey: string; updatedAt: string }> {
+  const forge = rawForge.trim().toLowerCase();
+  const nameErr = validateForgeName(forge);
+  if (nameErr) throw new Error(nameErr);
+  const out = await runHelper(["forge", "gen-ssh-key", forge], 15_000);
+  invalidateForgesCache();
   return JSON.parse(out) as { name: string; hasKey: boolean; keyType: string; fingerprint: string; publicKey: string; updatedAt: string };
 }
 
@@ -1111,6 +1248,7 @@ async function runImport(
   if (!args) throw new Error("Provide { url } or { forge, repo }.");
   const { stdout } = await execFileAsync(IMPORT_BIN, args, { timeout: 60_000, maxBuffer: 2 * 1024 * 1024 });
   const destPath = stdout.trim().split("\n").pop()?.trim() ?? "";
+  invalidateForgesCache();
   return { path: destPath, projectId: (destPath ? await ensureProjectId(paseo, destPath) : undefined) ?? null };
 }
 
@@ -1154,6 +1292,7 @@ async function runDeleteProject(
   const projectId = match?.projectId ?? match?.id ?? null;
   if (projectId) await execFileAsync(PASEO_BIN, ["project", "delete", projectId, "--json"], { timeout: 45_000 });
   await execFileAsync(IMPORT_BIN, ["--delete", project], { timeout: 30_000 });
+  invalidateForgesCache();
   return { deleted: project, projectId };
 }
 
@@ -1611,6 +1750,7 @@ async function createAndRecordSandbox(
     createdAt: new Date().toISOString(),
   };
   writeState({ ...readState(), [record.projectRoot]: record });
+  invalidateForgesCache();
   return record;
 }
 
@@ -1620,16 +1760,24 @@ export default function contribute(server: PluginServerContext) {
   void refreshSandboxState();
 
   const disposers: Array<() => void> = [
-    server.handle(listProjectsRpc, async (_input, { paseo }) => ({ forges: readForges().map((f) => f.name), projects: await listImportedProjects(paseo) })),
+    server.handle(listProjectsRpc, async (_input, { paseo }) => ({
+      forges: (await listForgeCredentials()).map((f) => f.name),
+      projects: await listImportedProjects(paseo),
+    })),
     server.handle(importProjectRpc, async (input, { paseo }) => runImport(input, paseo)),
     server.handle(syncProjectsRpc, async (input) => ({ results: await runSync(input.project) })),
     server.handle(deleteProjectRpc, async (input, { paseo }) => runDeleteProject(input.project, paseo)),
     server.handle(listSecretsRpc, async () => ({ secrets: await listSecrets() })),
     server.handle(upsertSecretRpc, async (input) => upsertSecret(input)),
     server.handle(deleteSecretRpc, async (input) => deleteSecret(input.name)),
-    server.handle(listForgeCredentialsRpc, async () => ({ forges: await listForgeCredentials() })),
+    server.handle(listForgeCredentialsRpc, async () => ({ forges: await listForgeCredentials(true) })),
+    server.handle(addForgeRpc, async (input) => addForge(input)),
+    server.handle(deleteForgeRpc, async (input) => deleteForge(input.forge)),
+    server.handle(scanForgeHostKeyRpc, async (input) => scanForgeHostKey(input.host, input.port)),
     server.handle(updateForgeTokenRpc, async (input) => updateForgeToken(input.forge, input.token)),
+    server.handle(deleteForgeTokenRpc, async (input) => deleteForgeToken(input.forge)),
     server.handle(updateForgeSshKeyRpc, async (input) => updateForgeSshKey(input.forge, input.privateKey)),
+    server.handle(generateForgeSshKeyRpc, async (input) => generateForgeSshKey(input.forge)),
     server.handle(listWorkspaceApprovalsRpc, async (input) => ({
       requests: [...pendingApprovalRequests.values()]
         .filter((req) => !input.agentId || req.agentId === input.agentId)
@@ -1823,7 +1971,7 @@ export default function contribute(server: PluginServerContext) {
           if (!PROJECT_ID_RE.test(relProject)) throw new Error(`[paseo-msb] Project microVM source '${sourcePath}' must match ${PROJECTS_ROOT}/<forge>/<owner>/<name>.`);
           if (!existsSync(resolve(realSource, ".git"))) throw new Error(`[paseo-msb] Project microVM profile requires a Git repository in ${realSource}.`);
           const [projectForgeDir, expectedOwner, expectedName] = relProject.split("/");
-          const allowedForges = projectForgeDir === "public" ? [] : readForges().filter((f) => f.name === projectForgeDir);
+          const allowedForges = projectForgeDir === "public" ? [] : (await listForgeCredentials()).filter((f) => f.name === projectForgeDir);
           parsedOrigin = parseRepoOrigin(await safeHostGit(realSource, ["remote", "get-url", "origin"]), allowedForges);
           if (parsedOrigin.repo && parsedOrigin.repo !== `${expectedOwner}/${expectedName}`) {
             throw new Error(`[paseo-msb] Origin repo '${parsedOrigin.repo}' does not match project path '${expectedOwner}/${expectedName}'.`);
@@ -1957,6 +2105,7 @@ export default function contribute(server: PluginServerContext) {
       rebuildJobs.delete(instance);
       try { await runHelper(["archive", instance], 25_000); }
       catch (err) { console.error(`[paseo-msb] failed to archive sandbox ${instance}:`, err); }
+      invalidateForgesCache();
       await refreshSandboxState(true);
     }),
   ];

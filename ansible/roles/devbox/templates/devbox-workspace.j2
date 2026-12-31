@@ -49,6 +49,7 @@ SECRETS_INDEX="$SECRETS_DIR/index.json"
 SECRETS_VALUES="$SECRETS_DIR/values"
 SECRETS_LOCK="$SECRETS_DIR/.lock"
 TOKEN_DIR="$SECRETS_DIR/forges"
+FORGES_INDEX="$TOKEN_DIR/index.json"
 PI_ENABLED={{ '1' if ('pi' in (devbox_agents | default(['pi']))) else '0' }}
 AGY_ENABLED={{ '1' if ('antigravity' in (devbox_agents | default(['pi']))) else '0' }}
 VIBE_ENABLED={{ '1' if ('mistral-vibe' in (devbox_agents | default(['pi']))) else '0' }}
@@ -130,14 +131,19 @@ usage: devbox-workspace create [--mode <worker|full|bot>] [--memory-gb <GB>] [--
        devbox-workspace rebuild <instance> [--memory-gb <GB>] [--internet <allow|inference|deny>] [--forge-access <allow|deny>] [--lan-allow <rule>]... [--clear-lan] [--secret <name>]... [--clear-secrets]
        devbox-workspace archive|destroy|stop|resume <instance>
        devbox-workspace keep-alive <instance> on|off
-       devbox-workspace secret list [--json] | secret set <name> --env <VAR> --hosts <h1,h2> [--port <p>] [--description <text>] < value | secret rm <name> | secret forges [--json] | secret forge-token <forge> < token | secret forge-ssh-key <forge> < key
+       devbox-workspace secret list [--json] | secret set <name> --env <VAR> --hosts <h1,h2> [--port <p>] [--description <text>] < value | secret rm <name>
+       devbox-workspace forge list [--json] | forge add [--gen-key] <name> < json | forge rm <name> | forge token <name> < token | forge rm-token <name> | forge ssh-key <name> < key | forge gen-ssh-key <name> | forge scan-host-key <host> [port]
        devbox-workspace import --forge <name> --repo <owner/name> | cleanup-import <slug>
        devbox-workspace ls [--json] | prune [--apply] | doctor | exec <instance> -- <cmd...>
 USAGE
   exit 2
 }
 
-forge_name_ok() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; }
+forge_name_ok() {
+  [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] || return 1
+  case "$1" in public|none|all|bot|_bot|_scratch) return 1 ;; esac
+  return 0
+}
 repo_ok() {
   [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
   local a="${1%%/*}" b="${1#*/}"
@@ -451,8 +457,20 @@ for *_, sockaddr in infos:
 PY
 }
 
-forge_exists() { forge_name_ok "$1" && [ -n "$(forge_detail "$1" 2)" ]; }
-forge_detail() { awk -v want="$1" -v col="$2" '$1 == want { print $col; exit }' /etc/devbox/forges.detail 2>/dev/null; }
+forge_exists() {
+  forge_name_ok "$1" && [ -r "$FORGES_INDEX" ] && jq -e --arg f "$1" 'type == "object" and has($f)' "$FORGES_INDEX" >/dev/null 2>&1
+}
+forge_detail() {
+  local forge="$1" field="$2"
+  [ -r "$FORGES_INDEX" ] || return 1
+  case "$field" in
+    host)     jq -r --arg f "$forge" '.[$f].host // empty' "$FORGES_INDEX" 2>/dev/null ;;
+    port)     jq -r --arg f "$forge" '(.[$f].port // 22) | tostring' "$FORGES_INDEX" 2>/dev/null ;;
+    sshUser)  jq -r --arg f "$forge" '.[$f].sshUser // "git"' "$FORGES_INDEX" 2>/dev/null ;;
+    apiHosts) jq -r --arg f "$forge" '(.[$f].apiHosts // []) | join(",")' "$FORGES_INDEX" 2>/dev/null ;;
+    *) return 1 ;;
+  esac
+}
 find_instance() {
   instance_ok "$1" || return 0
   local d
@@ -470,14 +488,24 @@ effective_forge() {
 # Keep idle activity markers outside the guest-mounted sessions tree.
 ensure_activity_dir() { install -d -g "$SHARED_GROUP" -m 3770 "$1/.devbox/activity"; }
 
-# Hash runtime config inputs that affect `msb create` (helper, msb network config, forges).
+# Hash runtime config inputs shared across all microVMs (helper + msb network config).
 current_spec_hash() {
   local f
   {
-    for f in "$HELPER_PATH" "$MSB_NETWORK_CONFIG" /etc/devbox/forges.detail; do
+    for f in "$HELPER_PATH" "$MSB_NETWORK_CONFIG"; do
       [ -r "$f" ] && sha256sum "$f" || printf 'missing  %s\n' "$f"
     done
   } | sha256sum | cut -c1-12
+}
+
+# Print the msb-relevant forge spec ({host, apiHosts}) as JSON, or null for non-forge workspaces.
+forge_spec_json() {
+  local forge="$1"
+  if [ "$forge" != "none" ] && [ "$forge" != "public" ] && [ -r "$FORGES_INDEX" ]; then
+    jq -cS --arg f "$forge" 'if type == "object" and has($f) then {host: (.[$f].host // ""), apiHosts: ((.[$f].apiHosts // []) | sort)} else null end' "$FORGES_INDEX" 2>/dev/null || printf 'null'
+  else
+    printf 'null'
+  fi
 }
 
 # Print 3 lines from manifest.json: recipe key, OCI digest, build timestamp.
@@ -561,10 +589,10 @@ provision_msb_vm() {
     docker_args=(--mount-owned "/var/lib/docker:kind=disk,size=${DOCKER_GB}G")
     if [ "$forge" != "none" ] && [ "$forge" != "public" ]; then
       local fhost fapi_hosts secret_hosts api_host pip
-      fhost="$(forge_detail "$forge" 2 || true)"
-      fapi_hosts="$(forge_detail "$forge" 5 || true)"
+      fhost="$(forge_detail "$forge" host || true)"
+      fapi_hosts="$(forge_detail "$forge" apiHosts || true)"
       fapi_hosts="${fapi_hosts//[[:space:]]/}"
-      [ -n "$fhost" ] || die "forge '$forge' has no host in /etc/devbox/forges.detail" 3
+      [ -n "$fhost" ] || die "forge '$forge' has no host in $FORGES_INDEX" 3
       local -a forge_dns_hosts=("$fhost")
       if [ -n "$fapi_hosts" ]; then
         local -a api_hosts=()
@@ -1162,6 +1190,7 @@ cmd_create() {
   mapfile -t img_meta < <(read_image_manifest)
   local img_key="${img_meta[0]:-}" img_digest="${img_meta[1]:-}" img_built="${img_meta[2]:-}"
   local spec_hash; spec_hash="$(current_spec_hash)"
+  local forge_spec; forge_spec="$(forge_spec_json "$forge")"
 
   provision_msb_vm "$instance" "$mode" "$forge" "$dir" "$clone" "$guest_root" "$sessions_host" "$sessions" "$mem_mb" "$bot_name_arg" "$key_file" "$internet" "$forge_access" "$secrets_csv" "${lan_allow[@]}"
   MADE_SANDBOX="$instance"
@@ -1173,7 +1202,9 @@ cmd_create() {
 
   meta_update "$dir" --arg sha "$sha" --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg mem_mb "$mem_mb" \
     --arg img_key "$img_key" --arg img_digest "$img_digest" --arg img_built "$img_built" --arg spec_hash "$spec_hash" \
-    'del(.creating, .creatorPid) + {sha: $sha, memoryMb: ($mem_mb | tonumber), created: $created, specHash: $spec_hash}
+    --argjson forge_spec "$forge_spec" \
+    'del(.creating, .creatorPid, .forgeSpec) + {sha: $sha, memoryMb: ($mem_mb | tonumber), created: $created, specHash: $spec_hash}
+     + (if $forge_spec != null then {forgeSpec: $forge_spec} else {} end)
      + ({imageKey: $img_key, imageDigest: $img_digest, imageBuilt: $img_built} | with_entries(select(.value != "")))'
 
   wait_ssh_ready "$instance" "$port" || { journalctl --user -u "devbox-workspace@$instance" -n 20 >&2 || true; die "SSH endpoint is not ready" 3; }
@@ -1409,14 +1440,17 @@ cmd_rebuild() {
   fi
   [ "$internet" = "deny" ] || sync_agy_auth "$instance" "$guest_root"
 
+  local forge_spec; forge_spec="$(forge_spec_json "$forge")"
   meta_update "$dir" \
     --arg image "$IMAGE" --arg mem_mb "$mem_mb" --arg rebuilt "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     --arg img_key "$img_key" --arg img_digest "$img_digest" --arg img_built "$img_built" \
     --arg spec_hash "$spec_hash" --arg bot_name "$bot_name_arg" \
     --arg internet "$internet" --arg forge_access "$forge_access" \
     --argjson lan "$lan_allow_json" --argjson secrets "$secrets_json" --argjson secret_specs "$secret_specs_json" \
-    'del(.creating, .creatorPid, .archived, .archivedAt, .lanAllow, .secrets, .secretSpecs, .internet, .forgeAccess)
+    --argjson forge_spec "$forge_spec" \
+    'del(.creating, .creatorPid, .archived, .archivedAt, .lanAllow, .secrets, .secretSpecs, .internet, .forgeAccess, .forgeSpec)
      + {image: $image, memoryMb: ($mem_mb | tonumber), specHash: $spec_hash, rebuiltAt: $rebuilt}
+     + (if $forge_spec != null then {forgeSpec: $forge_spec} else {} end)
      + (if ($lan | length) > 0 then {lanAllow: $lan} else {} end)
      + (if ($secrets | length) > 0 then {secrets: $secrets, secretSpecs: $secret_specs} else {} end)
      + (if $internet != "allow" then {internet: $internet} else {} end)
@@ -1470,7 +1504,7 @@ cmd_import() {
   [ "$clone_rc" -eq 0 ] || die "import clone failed for $forge:$repo" 3
 
   local fhost fport fuser
-  fhost="$(forge_detail "$forge" 2)"; fport="$(forge_detail "$forge" 3)"; fuser="$(forge_detail "$forge" 4)"
+  fhost="$(forge_detail "$forge" host)"; fport="$(forge_detail "$forge" port)"; fuser="$(forge_detail "$forge" sshUser)"
   safe_git -C "$clone" remote set-url origin "ssh://${fuser:-git}@${fhost}:${fport:-22}/${repo}.git"
   safe_git -C "$clone" config core.hooksPath /nonexistent-hooks
   chgrp -R "$SHARED_GROUP" "$clone"
@@ -1749,6 +1783,17 @@ cmd_resume() {
   local resume_forge; resume_forge="$(effective_forge "$dir")"
   [ -n "$forge" ] && [[ "$rport" =~ ^[0-9]+$ ]] || { exec 8>&-; die "corrupt meta.json for $instance" 3; }
   [[ "$rinternet" =~ ^(allow|inference|deny)$ ]] || { exec 8>&-; die "corrupt internet policy '$rinternet' in meta.json for $instance" 3; }
+  if [ "$forge" != "public" ] && [ "$forge" != "none" ]; then
+    local meta_fspec live_fspec
+    meta_fspec="$(jq -cS '.forgeSpec | if type == "object" then {host: (.host // ""), apiHosts: ((.apiHosts // []) | sort)} else null end' "$dir/meta.json" 2>/dev/null || echo null)"
+    if [ "$meta_fspec" != "null" ]; then
+      live_fspec="$(forge_spec_json "$forge")"
+      if [ "$live_fspec" = "null" ] || [ "$live_fspec" != "$meta_fspec" ]; then
+        exec 8>&-
+        die "forge '$forge' changed or was removed; rebuild $instance to apply" 3
+      fi
+    fi
+  fi
   if [ -n "$rsecrets_csv" ]; then
     local -a check_secs=()
     IFS=',' read -r -a check_secs <<< "$rsecrets_csv"
@@ -1838,17 +1883,26 @@ except Exception:
 print(json.dumps({k: v for k, v in d.items() if isinstance(v, dict) and os.path.isfile(os.path.join(sys.argv[2], f"{k}.secret")) and os.path.getsize(os.path.join(sys.argv[2], f"{k}.secret")) > 0}))
 ' "$SECRETS_INDEX" "$SECRETS_VALUES" 2>/dev/null || echo '{}')"
     fi
+    local forge_idx="{}"
+    if [ -r "$FORGES_INDEX" ]; then
+      forge_idx="$(jq -cS 'if type == "object" then with_entries(.value = {host: (.value.host // ""), apiHosts: ((.value.apiHosts // []) | sort)}) else {} end' "$FORGES_INDEX" 2>/dev/null || echo '{}')"
+    fi
     jq -cs --arg tbl "$msb_table" --arg cur_key "$cur_key" --arg cur_digest "$cur_digest" \
-           --arg cur_built "$cur_built" --arg cur_spec "$cur_spec" --argjson sec_idx "$sec_idx" "$st_map"'
+           --arg cur_built "$cur_built" --arg cur_spec "$cur_spec" --argjson sec_idx "$sec_idx" --argjson forge_idx "$forge_idx" "$st_map"'
       | map(
           select(.creating // false | not)
           | (reduce (.secrets // [])[] as $sn ({}; . + {
               ($sn): (if ($sec_idx | has($sn)) then ($sec_idx[$sn] | {env, hosts, port}) else null end)
             })) as $live_sec_specs
+          | (.forgeSpec | if type == "object" then {host: (.host // ""), apiHosts: ((.apiHosts // []) | sort)} else null end) as $meta_fspec
           | . + {
               state: ($st[.instance] // "missing"),
               recipeOutdated: (($cur_key != "") and ((.imageKey // "") != $cur_key)),
-              configOutdated: (((.specHash // "") != $cur_spec) or (((.secrets // []) | length > 0) and ((.secretSpecs // {}) != $live_sec_specs))),
+              configOutdated: (
+                ((.specHash // "") != $cur_spec)
+                or (((.secrets // []) | length > 0) and ((.secretSpecs // {}) != $live_sec_specs))
+                or ($meta_fspec != null and ((.forge // "none") != "none") and ((.forge // "public") != "public") and ($meta_fspec != ($forge_idx[.forge] // null)))
+              ),
               nightlyOutdated: (($cur_digest != "") and ((.imageDigest // "") != $cur_digest)),
               latestImageDigest: $cur_digest,
               latestImageBuilt: $cur_built
@@ -2171,17 +2225,34 @@ PY
       exec 8>&-
       [ "$rc" -eq 0 ] || exit "$rc"
       ;;
-    forges)
+    *) usage ;;
+  esac
+}
+
+cmd_forge() {
+  local sub="${1:-}"; [ -n "$sub" ] || usage; shift
+  case "$sub" in
+    list)
       local fmt="${1:-}"
       [ "$#" -le 1 ] && { [ -z "$fmt" ] || [ "$fmt" = "--json" ]; } || usage
       local relay_json="[]"
       if [ -x "$RELAY_KEY_HELPER" ]; then
         relay_json="$(sudo -n "$RELAY_KEY_HELPER" forge-keys 2>/dev/null || printf '[]')"
       fi
-      python3 - /etc/devbox/forges.detail "$TOKEN_DIR" "$relay_json" "$fmt" <<'PY'
+      local -a metas=()
+      collect_metas metas
+      python3 - "$FORGES_INDEX" "$TOKEN_DIR" "$relay_json" "$fmt" ${metas[@]+"${metas[@]}"} <<'PY'
 import datetime, json, os, sys
 
-detail_path, token_dir, relay_raw, fmt = sys.argv[1:5]
+idx_path, token_dir, relay_raw, fmt, *meta_paths = sys.argv[1:]
+try:
+    with open(idx_path, encoding="utf-8") as fh:
+        forges = json.load(fh)
+    if not isinstance(forges, dict):
+        forges = {}
+except Exception:
+    forges = {}
+
 try:
     relay_list = json.loads(relay_raw)
     if not isinstance(relay_list, list):
@@ -2190,37 +2261,46 @@ except Exception:
     relay_list = []
 relay_by_name = {str(r.get("name", "")): r for r in relay_list if isinstance(r, dict)}
 
+active_counts = {}
+for mp in meta_paths:
+    try:
+        with open(mp, encoding="utf-8") as fh:
+            meta = json.load(fh)
+        if meta.get("creating") or meta.get("archived"):
+            continue
+        f = meta.get("forge")
+        if f:
+            active_counts[f] = active_counts.get(f, 0) + 1
+    except Exception:
+        pass
+
 items = []
-try:
-    with open(detail_path, encoding="utf-8") as fh:
-        for line in fh:
-            parts = line.strip().split()
-            if len(parts) < 4:
-                continue
-            name, host, port_s, ssh_user = parts[0], parts[1], parts[2], parts[3]
-            api_hosts = [h for h in (parts[4].split(",") if len(parts) >= 5 else []) if h]
-            tpath = os.path.join(token_dir, f"{name}.token")
-            has_token = os.path.isfile(tpath) and os.path.getsize(tpath) > 0
-            tok_updated = ""
-            if has_token:
-                tok_updated = datetime.datetime.fromtimestamp(os.stat(tpath).st_mtime, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            rk = relay_by_name.get(name) or {}
-            items.append({
-                "name": name,
-                "host": host,
-                "port": int(port_s) if port_s.isdigit() else 22,
-                "sshUser": ssh_user,
-                "apiHosts": api_hosts,
-                "hasToken": has_token,
-                "tokenUpdatedAt": tok_updated,
-                "hasSshKey": bool(rk.get("hasKey")),
-                "sshKeyType": str(rk.get("keyType", "")),
-                "sshFingerprint": str(rk.get("fingerprint", "")),
-                "sshPublicKey": str(rk.get("publicKey", "")),
-                "sshUpdatedAt": str(rk.get("updatedAt", "")),
-            })
-except FileNotFoundError:
-    pass
+for name in sorted(forges.keys()):
+    e = forges[name]
+    if not isinstance(e, dict):
+        continue
+    tpath = os.path.join(token_dir, f"{name}.token")
+    has_token = os.path.isfile(tpath) and os.path.getsize(tpath) > 0
+    tok_updated = ""
+    if has_token:
+        tok_updated = datetime.datetime.fromtimestamp(os.stat(tpath).st_mtime, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rk = relay_by_name.get(name) or {}
+    items.append({
+        "name": name,
+        "host": str(e.get("host", "")),
+        "port": int(e.get("port", 22)),
+        "sshUser": str(e.get("sshUser", "git")),
+        "apiHosts": list(e.get("apiHosts") or []),
+        "lfsBase": str(e.get("lfsBase", "")),
+        "hasToken": has_token,
+        "tokenUpdatedAt": tok_updated,
+        "hasSshKey": bool(rk.get("hasKey")),
+        "sshKeyType": str(rk.get("keyType", "")),
+        "sshFingerprint": str(rk.get("fingerprint", "")),
+        "sshPublicKey": str(rk.get("publicKey", "")),
+        "sshUpdatedAt": str(rk.get("updatedAt", "")),
+        "activeWorkspaces": active_counts.get(name, 0),
+    })
 
 if fmt == "--json":
     print(json.dumps(items))
@@ -2231,13 +2311,110 @@ else:
         print(f"{it['name']}\t{it['host']}\t{tok}\t{ssh}")
 PY
       ;;
-    forge-token)
+    add)
+      local gen_key=0
+      if [ "${1:-}" = "--gen-key" ]; then
+        gen_key=1
+        shift
+      fi
+      [ "$#" -eq 1 ] || usage
+      local name="$1"
+      forge_name_ok "$name" || die "invalid or reserved forge name '$name'" 2
+      [ -x "$RELAY_KEY_HELPER" ] || die "git-broker relay key helper is not installed" 3
+      local add_out
+      add_out="$(sudo -n "$RELAY_KEY_HELPER" add-forge "$name")" || exit $?
+      local key_out="{}"
+      if [ "$gen_key" -eq 1 ]; then
+        if ! key_out="$(sudo -n "$RELAY_KEY_HELPER" gen-forge-key "$name")"; then
+          sudo -n "$RELAY_KEY_HELPER" rm-forge "$name" >/dev/null 2>&1 || true
+          die "failed to generate SSH key for forge '$name'" 3
+        fi
+      fi
+      jq -nc --argjson f "$add_out" --argjson k "$key_out" '{
+        name: $f.name,
+        host: $f.host,
+        port: $f.port,
+        sshUser: $f.sshUser,
+        apiHosts: ($f.apiHosts // []),
+        lfsBase: ($f.lfsBase // ""),
+        hasToken: false,
+        tokenUpdatedAt: "",
+        hasSshKey: ($k.hasKey // false),
+        sshKeyType: ($k.keyType // ""),
+        sshFingerprint: ($k.fingerprint // ""),
+        sshPublicKey: ($k.publicKey // ""),
+        sshUpdatedAt: ($k.updatedAt // ""),
+        activeWorkspaces: 0
+      }'
+      ;;
+    rm)
+      [ "$#" -eq 1 ] || usage
+      local name="$1"
+      forge_name_ok "$name" || die "invalid forge name '$name'" 2
+      [ -x "$RELAY_KEY_HELPER" ] || die "git-broker relay key helper is not installed" 3
+      mkdir -p "$ROOT"
+      exec 8>"$LOCK_FILE"; flock 8
+      if ! forge_exists "$name"; then
+        exec 8>&-
+        die "forge '$name' is not declared" 2
+      fi
+      local pgit
+      for pgit in "$PROJECTS_ROOT/$name"/*/*/.git; do
+        if [ -d "$pgit" ]; then
+          exec 8>&-
+          die "forge '$name' still has imported project(s) under $PROJECTS_ROOT/$name" 2
+        fi
+      done
+      local -a metas=() archived_insts=()
+      local active_count=0 mp mforge marchived minst
+      collect_metas metas
+      for mp in ${metas[@]+"${metas[@]}"}; do
+        mforge="$(jq -r '.forge // ""' "$mp" 2>/dev/null || true)"
+        [ "$mforge" = "$name" ] || continue
+        marchived="$(jq -r '(.archived // false) | tostring' "$mp" 2>/dev/null || echo false)"
+        minst="$(jq -r '.instance // ""' "$mp" 2>/dev/null || true)"
+        if [ "$marchived" = "true" ] && [ -n "$minst" ]; then
+          archived_insts+=("$minst")
+        else
+          active_count=$((active_count + 1))
+        fi
+      done
+      if [ "$active_count" -gt 0 ]; then
+        exec 8>&-
+        die "forge '$name' is still used by $active_count active workspace(s)" 2
+      fi
+      local -a destroyed_archives=()
+      local ainst
+      for ainst in ${archived_insts[@]+"${archived_insts[@]}"}; do
+        if _destroy_unlocked "$ainst"; then
+          destroyed_archives+=("$ainst")
+        else
+          exec 8>&-
+          die "failed to destroy archived workspace '$ainst' before deleting forge '$name'" 3
+        fi
+      done
+      [ -n "${destroyed_archives[0]:-}" ] && _prune_image_cache
+      sudo -n "$RELAY_KEY_HELPER" rm-forge "$name" >/dev/null 8>&- || { local rc=$?; exec 8>&-; exit "$rc"; }
+      mkdir -p "$SECRETS_DIR" "$TOKEN_DIR"
+      chmod 0700 "$SECRETS_DIR" "$TOKEN_DIR"
+      exec 9>"$SECRETS_LOCK"; flock 9
+      rm -f "$TOKEN_DIR/$name.token"
+      exec 9>&-
+      exec 8>&-
+      if [ -n "${destroyed_archives[0]:-}" ]; then
+        printf '%s\n' "${destroyed_archives[@]}" | jq -R . | jq -sc --arg deleted "$name" '{deleted: $deleted, destroyedArchives: .}'
+      else
+        jq -nc --arg deleted "$name" '{deleted: $deleted, destroyedArchives: []}'
+      fi
+      ;;
+    token)
       [ "$#" -eq 1 ] || usage
       local forge="$1"
-      forge_exists "$forge" || die "forge '$forge' is not declared" 2
+      forge_name_ok "$forge" || die "invalid forge name '$forge'" 2
       mkdir -p "$SECRETS_DIR" "$TOKEN_DIR"
       chmod 0700 "$SECRETS_DIR" "$TOKEN_DIR"
       exec 8>"$SECRETS_LOCK"; flock 8
+      forge_exists "$forge" || { exec 8>&-; die "forge '$forge' is not declared" 2; }
       local py_script
       read -r -d '' py_script <<'PY' || true
 import datetime, json, os, sys
@@ -2286,12 +2463,37 @@ PY
       exec 8>&-
       [ "$rc" -eq 0 ] || exit "$rc"
       ;;
-    forge-ssh-key)
+    rm-token)
+      [ "$#" -eq 1 ] || usage
+      local forge="$1"
+      forge_name_ok "$forge" || die "invalid forge name '$forge'" 2
+      mkdir -p "$SECRETS_DIR" "$TOKEN_DIR"
+      chmod 0700 "$SECRETS_DIR" "$TOKEN_DIR"
+      exec 8>"$SECRETS_LOCK"; flock 8
+      forge_exists "$forge" || { exec 8>&-; die "forge '$forge' is not declared" 2; }
+      rm -f "$TOKEN_DIR/$forge.token"
+      exec 8>&-
+      jq -nc --arg name "$forge" '{name: $name, hasToken: false, tokenUpdatedAt: ""}'
+      ;;
+    ssh-key)
       [ "$#" -eq 1 ] || usage
       local forge="$1"
       forge_exists "$forge" || die "forge '$forge' is not declared" 2
       [ -x "$RELAY_KEY_HELPER" ] || die "git-broker relay key helper is not installed" 3
       sudo -n "$RELAY_KEY_HELPER" set-forge-key "$forge"
+      ;;
+    gen-ssh-key)
+      [ "$#" -eq 1 ] || usage
+      local forge="$1"
+      forge_exists "$forge" || die "forge '$forge' is not declared" 2
+      [ -x "$RELAY_KEY_HELPER" ] || die "git-broker relay key helper is not installed" 3
+      sudo -n "$RELAY_KEY_HELPER" gen-forge-key "$forge"
+      ;;
+    scan-host-key)
+      [ "$#" -ge 1 ] && [ "$#" -le 2 ] || usage
+      local host="$1" port="${2:-22}"
+      [ -x "$RELAY_KEY_HELPER" ] || die "git-broker relay key helper is not installed" 3
+      sudo -n "$RELAY_KEY_HELPER" scan-host-key "$host" "$port"
       ;;
     *) usage ;;
   esac
@@ -2376,6 +2578,7 @@ case "${1:-}" in
   resume)         shift; cmd_resume "$@" ;;
   keep-alive)     shift; cmd_keep_alive "$@" ;;
   secret)         shift; cmd_secret "$@" ;;
+  forge)          shift; cmd_forge "$@" ;;
   import)         shift; cmd_import "$@" ;;
   cleanup-import) shift; cmd_cleanup_import "$@" ;;
   ls)             shift; cmd_ls "$@" ;;

@@ -25,7 +25,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState, useCallback, type ReactNode } from "react";
 import { KeyboardAvoidingView, Linking, Modal as RNModal, Platform, Pressable, Text, useWindowDimensions, View } from "react-native";
 import { DevboxScreen, DevboxSidebarItem } from "./client/devbox-screen";
-import { cardStyle, errMsg, PillButton, textInputStyle, useDevboxSecrets, type Colors } from "./client/ui";
+import { cardStyle, CompactSwitch, errMsg, PillButton, textInputStyle, useDevboxSecrets, type Colors } from "./client/ui";
 import { BOTS_PLUGIN_ROOTS, LAN_ENABLED, WORK_ROOT, WORKER_MEMORY_DEFAULT_GB, WORKER_MEMORY_PRESETS_GB } from "./shared/config";
 import { sanitizeBranchName } from "./shared/git";
 import {
@@ -144,70 +144,6 @@ function resolveSelectedProfile(projectName: string | null | undefined, hasProje
   const defaultProfile: SandboxProfile = !isImportedRepo && (projectName === "bot" || projectName === "Bots") ? "bot" : "worker";
   if ((explicit === "bot" && hasProject) || explicit === "worker" || explicit === "full") return explicit;
   return defaultProfile;
-}
-
-function CompactSwitch({
-  c,
-  label,
-  icon,
-  iconTint,
-  value,
-  disabled,
-  dimWhenDisabled = true,
-  onValueChange,
-}: {
-  c: Colors;
-  label: string;
-  icon?: string;
-  iconTint?: string;
-  value: boolean;
-  disabled?: boolean;
-  dimWhenDisabled?: boolean;
-  onValueChange: (next: boolean) => void;
-}) {
-  return (
-    <Pressable
-      accessibilityRole="switch"
-      accessibilityLabel={label}
-      accessibilityState={{ checked: value }}
-      hitSlop={6}
-      disabled={disabled}
-      onPress={() => onValueChange(!value)}
-      style={{
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 6,
-        opacity: disabled && dimWhenDisabled ? 0.45 : 1,
-      }}
-    >
-      {icon ? <Icon name={icon} size={13} color={iconTint ?? (value ? c.foreground : c.foregroundMuted)} /> : null}
-      <Text style={{ color: value ? c.foreground : c.foregroundMuted, fontSize: 12, fontWeight: "500" }} numberOfLines={1}>
-        {label}
-      </Text>
-      <View
-        style={{
-          width: 32,
-          height: 18,
-          borderRadius: 999,
-          padding: 2,
-          justifyContent: "center",
-          backgroundColor: value ? c.accent : c.surface2,
-          borderWidth: 1,
-          borderColor: value ? c.accent : c.border,
-        }}
-      >
-        <View
-          style={{
-            width: 12,
-            height: 12,
-            borderRadius: 999,
-            backgroundColor: value ? c.accentForeground : c.foregroundMuted,
-            alignSelf: value ? "flex-end" : "flex-start",
-          }}
-        />
-      </View>
-    </Pressable>
-  );
 }
 
 type AnchorRect = { x: number; y: number; width: number; height: number };

@@ -3,6 +3,13 @@
 
 self="$0"
 raw="${2:-}"
+FORGES_FILE="{{ git_broker_forges_file }}"
+KNOWN_HOSTS="{{ git_broker_known_hosts }}"
+BROKER_SSH_DIR="{{ git_broker_home }}/.ssh"
+LFS_PLACEHOLDER='{{ git_broker_lfs_placeholder }}'
+LFS_AUTH_B64='{{ (git_broker_lfs_placeholder ~ ":") | b64encode }}'
+LFS_EXPIRY_SECONDS='{{ git_broker_lfs_expiry_seconds }}'
+{% raw %}
 
 refuse() {
   local msg="$*"
@@ -34,6 +41,7 @@ else
 fi
 
 [ -n "$forge" ] && [ -n "$repo" ] || refuse "forced command without --forge and --repo"
+[[ "$forge" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] || refuse "invalid forge"
 [[ "$repo" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || refuse "invalid repo"
 [ -n "$cmd" ] || refuse "empty request"
 
@@ -57,6 +65,27 @@ canonical() { local p="${1#\'}"; p="${p%\'}"; p="${p#/}"; printf '%s' "${p%.git}
 [ "$(canonical "$path")" = "$(canonical "$repo")" ] \
   || refuse "repository ${path:0:80} is not the one this key reaches"
 
+# Resolve forge coordinates dynamically from the root-owned registry and re-validate every field.
+[ -r "$FORGES_FILE" ] || refuse "forge registry unavailable"
+fout="$(/usr/bin/jq -er --arg f "$forge" '
+  .[$f] | select(type == "object")
+  | (.host // ""), ((.port // 22) | tostring), (.sshUser // "git"), (.lfsBase // ""), (.repoPrefix // "")
+' "$FORGES_FILE" 2>/dev/null)" || refuse "forge ${forge} is not declared"
+mapfile -t ffields <<< "$fout"
+
+fhost="${ffields[0]:-}"
+fport="${ffields[1]:-22}"
+fuser="${ffields[2]:-git}"
+flfs="${ffields[3]:-}"
+fprefix="${ffields[4]:-}"
+
+[[ "$fhost" =~ ^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$ ]] || refuse "invalid forge host"
+[[ "$fport" =~ ^[0-9]+$ ]] && [ "$fport" -ge 1 ] && [ "$fport" -le 65535 ] || refuse "invalid forge port"
+[[ "$fuser" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$ ]] || refuse "invalid forge ssh user"
+if [ -n "$fprefix" ]; then
+  [[ "$fprefix" =~ ^[A-Za-z0-9._/-]{1,64}$ ]] && [[ "$fprefix" != *..* ]] || refuse "invalid forge repo prefix"
+fi
+
 # Return LFS HTTPS endpoint with a placeholder token substituted by msb outside the guest.
 if [ "$verb" = "git-lfs-authenticate" ]; then
   case "${3:-}" in
@@ -64,36 +93,23 @@ if [ "$verb" = "git-lfs-authenticate" ]; then
     upload) [ "$readonly" = 0 ] || refuse "lfs upload disabled on readonly session" ;;
     *) refuse "lfs operation ${3:-none}" ;;
   esac
-  case "$forge" in
-{% for forge in git_broker_forges %}
-    {{ forge.name }})
-{% if forge.lfs_base | default('') | length > 0 %}
-      [ -n '{{ git_broker_lfs_placeholder }}' ] || refuse "no placeholder configured for LFS"
-      printf '{"href":"%s/%s/info/lfs","header":{"Authorization":"Basic %s"},"expires_at":"%s"}\n' \
-        '{{ forge.lfs_base | regex_replace('/+$', '') }}' "$repo" \
-        '{{ (git_broker_lfs_placeholder ~ ":") | b64encode }}' \
-        "$(date -u -d '+{{ git_broker_lfs_expiry_seconds }} seconds' +%Y-%m-%dT%H:%M:%SZ)"
-      exit 0
-{% else %}
-      refuse "forge {{ forge.name }} declares no lfs_base: LFS is not served"
-{% endif %}
-      ;;
-{% endfor %}
-    *) refuse "forge ${forge} is not declared" ;;
-  esac
+  [ -n "$flfs" ] || refuse "forge ${forge} declares no lfs_base: LFS is not served"
+  [[ "$flfs" =~ ^https://[A-Za-z0-9._:/-]+$ ]] || refuse "invalid forge lfs_base"
+  [ -n "$LFS_PLACEHOLDER" ] || refuse "no placeholder configured for LFS"
+  exp="$(date -u -d "+${LFS_EXPIRY_SECONDS} seconds" +%Y-%m-%dT%H:%M:%SZ)"
+  /usr/bin/jq -nc \
+    --arg href "${flfs%/}/${repo}/info/lfs" \
+    --arg auth "Basic ${LFS_AUTH_B64}" \
+    --arg exp "$exp" \
+    '{href: $href, header: {Authorization: $auth}, expires_at: $exp}'
+  exit 0
 fi
 
 # The upstream session is re-originated with this forge's key: no credential ever travels down.
-case "$forge" in
-{% for forge in git_broker_forges %}
-  {{ forge.name }})
-    exec ssh -F /dev/null -i {{ git_broker_home }}/.ssh/forge-{{ forge.name }} \
-      -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
-      -o UserKnownHostsFile={{ git_broker_known_hosts }} -o SendEnv=GIT_PROTOCOL \
-      -o ClearAllForwardings=yes \
-      -p {{ forge.port | default(22) }} {{ forge.ssh_user | default('git') }}@{{ forge.host }} \
-      "$verb '{{ forge.repo_prefix | default('') }}${repo}'"
-    ;;
-{% endfor %}
-  *) refuse "forge ${forge} is not declared" ;;
-esac
+exec /usr/bin/ssh -F /dev/null -i "${BROKER_SSH_DIR}/forge-${forge}" \
+  -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
+  -o UserKnownHostsFile="$KNOWN_HOSTS" -o SendEnv=GIT_PROTOCOL \
+  -o ClearAllForwardings=yes \
+  -p "$fport" -- "${fuser}@${fhost}" \
+  "$verb '${fprefix}${repo}'"
+{% endraw %}

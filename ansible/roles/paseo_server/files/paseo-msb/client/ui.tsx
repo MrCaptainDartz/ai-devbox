@@ -167,6 +167,70 @@ export function PillButton({
   );
 }
 
+export function CompactSwitch({
+  c,
+  label,
+  icon,
+  iconTint,
+  value,
+  disabled,
+  dimWhenDisabled = true,
+  onValueChange,
+}: {
+  c: Colors;
+  label: string;
+  icon?: string;
+  iconTint?: string;
+  value: boolean;
+  disabled?: boolean;
+  dimWhenDisabled?: boolean;
+  onValueChange: (next: boolean) => void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="switch"
+      accessibilityLabel={label}
+      accessibilityState={{ checked: value }}
+      hitSlop={6}
+      disabled={disabled}
+      onPress={() => onValueChange(!value)}
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 6,
+        opacity: disabled && dimWhenDisabled ? 0.45 : 1,
+      }}
+    >
+      {icon ? <Icon name={icon} size={13} color={iconTint ?? (value ? c.foreground : c.foregroundMuted)} /> : null}
+      <Text style={{ color: value ? c.foreground : c.foregroundMuted, fontSize: 12, fontWeight: "500" }} numberOfLines={1}>
+        {label}
+      </Text>
+      <View
+        style={{
+          width: 32,
+          height: 18,
+          borderRadius: 999,
+          padding: 2,
+          justifyContent: "center",
+          backgroundColor: value ? c.accent : c.surface2,
+          borderWidth: 1,
+          borderColor: value ? c.accent : c.border,
+        }}
+      >
+        <View
+          style={{
+            width: 12,
+            height: 12,
+            borderRadius: 999,
+            backgroundColor: value ? c.accentForeground : c.foregroundMuted,
+            alignSelf: value ? "flex-end" : "flex-start",
+          }}
+        />
+      </View>
+    </Pressable>
+  );
+}
+
 const FORGE_LABELS: Record<string, string> = { all: "All", public: "Public", github: "GitHub", gitlab: "GitLab" };
 export function forgeLabel(name: string): string {
   return FORGE_LABELS[name] ?? (name ? name[0].toUpperCase() + name.slice(1) : name);

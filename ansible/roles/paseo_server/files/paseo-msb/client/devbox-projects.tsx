@@ -55,6 +55,7 @@ export function DevboxProjectsTab({ theme, host, layout }: TabProps) {
       setImportOpen(false);
       toast.show(`Imported ${res.path.split("/").slice(-3).join("/")}`, { variant: "success" });
       void queryClient.invalidateQueries({ queryKey });
+      void queryClient.invalidateQueries({ queryKey: ["devbox-forge-credentials", host.id] });
     },
     onError: (err) => setImportError(errMsg(err)),
   });
@@ -78,6 +79,7 @@ export function DevboxProjectsTab({ theme, host, layout }: TabProps) {
       setDeleteTarget(null);
       toast.show(`Deleted ${res.deleted}`, { variant: "success" });
       void queryClient.invalidateQueries({ queryKey });
+      void queryClient.invalidateQueries({ queryKey: ["devbox-forge-credentials", host.id] });
     },
     onError: (err) => toast.error(errMsg(err)),
   });

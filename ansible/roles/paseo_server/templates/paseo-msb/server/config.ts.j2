@@ -14,7 +14,6 @@ export const RUNTIME_CONFIG = {
   botsPluginSettingsFile: {{ (paseo_server_user_home ~ '/.paseo/plugin-settings/paseo-bots/bots.json') | to_json }},
   workRoot: {{ paseo_workspace_mount_dir | default(paseo_server_user_home ~ '/work') | to_json }},
   stateFile: {{ (paseo_server_user_home ~ '/.paseo/msb-workspaces.json') | to_json }},
-  forgesFile: {{ (paseo_server_config_dir ~ '/forges.json') | to_json }},
   lanEnabled: {{ (devbox_workspace_lan_enabled | default(true)) | bool | to_json }},
   forwardPortBase: {{ devbox_workspace_forward_port_base | default(2400) | int }},
   forwardPortSpan: {{ devbox_workspace_forward_port_span | default(100) | int }},

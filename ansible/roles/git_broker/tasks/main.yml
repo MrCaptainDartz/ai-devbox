@@ -15,32 +15,35 @@
       and from the account this play connects as.
   when: git_broker_enabled | default(false)
 
-- name: Assert the declared forges are complete and distinct
+- name: Assert kickstart forges are complete and distinct
+  vars:
+    reserved_names: ['public', 'none', 'all', 'bot', '_bot', '_scratch']
   ansible.builtin.assert:
     that:
-      - git_broker_forges | length > 0
       - git_broker_forges | map(attribute='name') | unique | length == git_broker_forges | length
       - git_broker_forges | map(attribute='name') | select('search', '[^a-z0-9-]') | length == 0
+      - git_broker_forges | map(attribute='name') | select('in', reserved_names) | list | length == 0
       - git_broker_forges | map(attribute='host') | select('string') | length == git_broker_forges | length
       - git_broker_forges | map(attribute='host_key') | select('string') | length == git_broker_forges | length
-      - git_broker_forges | map(attribute='key_src') | select('string') | length == git_broker_forges | length
     fail_msg: >-
-      Every forge needs a lowercase name, a host, a pinned host key and the path of the account key
-      that reaches it: that key is a secret, kept outside the repository, and the play does not
-      generate one — a key the forge has never seen would fail at the first push.
-  when: git_broker_enabled | default(false)
+      Every kickstart forge needs a unique lowercase name (not reserved), a host, and a pinned SSH host_key.
+  when:
+    - git_broker_enabled | default(false)
+    - git_broker_forges | length > 0
 
 - name: Assert a declared LFS base is an https URL
   ansible.builtin.assert:
     that:
-      - item.lfs_base | default('') | length == 0 or item.lfs_base is match('^https://[^/]+')
+      - item.lfs_base | default('', true) | length == 0 or item.lfs_base is match('^https://[A-Za-z0-9._:/-]+$')
     fail_msg: >-
       {{ item.name }} declares lfs_base '{{ item.lfs_base | default('') }}': LFS is fetched over
       HTTPS with the token placeholder, so a plain-http or bare host would either leak or fail.
   loop: "{{ git_broker_forges }}"
   loop_control:
     label: "{{ item.name }}"
-  when: git_broker_enabled | default(false)
+  when:
+    - git_broker_enabled | default(false)
+    - git_broker_forges | length > 0
 
 # Reject msb destination-group keywords, bad shapes, and duplicates across forge.host and api_hosts.
 - name: Assert forge host and api_hosts declarations are valid
@@ -64,7 +67,9 @@
   loop_control:
     loop_var: forge
     label: "{{ forge.name }}"
-  when: git_broker_enabled | default(false)
+  when:
+    - git_broker_enabled | default(false)
+    - git_broker_forges | length > 0
 
 - name: Assert every forge API host is a qualified DNS name
   ansible.builtin.assert:
@@ -77,19 +82,23 @@
       api_hosts entry {{ item | to_json }} must be a qualified DNS name (no scheme, port, wildcard,
       IP literal, msb group keyword, or host.microsandbox.internal).
   loop: "{{ git_broker_forges | map(attribute='api_hosts', default=[]) | flatten(levels=1) }}"
-  when: git_broker_enabled | default(false)
+  when:
+    - git_broker_enabled | default(false)
+    - git_broker_forges | length > 0
 
-- name: Assert every declared forge key is readable
+- name: Assert every declared forge key is readable when key_src is provided
   ansible.builtin.assert:
     that:
       - (lookup('ansible.builtin.file', item.key_src, errors='ignore') | default('', true) | trim | length) > 0
     fail_msg: >-
       {{ item.key_src }} is missing or empty. This is the account key for forge '{{ item.name }}':
-      put it there (it is deliberately not committed) or point key_src at it.
+      put it there (it is deliberately not committed), point key_src at it, or omit key_src to manage the key in Paseo.
   loop: "{{ git_broker_forges }}"
   loop_control:
     label: "{{ item.name }}"
-  when: git_broker_enabled | default(false)
+  when:
+    - git_broker_enabled | default(false)
+    - item.key_src | default('', true) | length > 0
 
 - name: Create the trust zone account for the broker
   ansible.builtin.user:
@@ -128,7 +137,6 @@
     group: root
     mode: '0755'
   when: git_broker_enabled | default(false)
-  notify: Restart git broker
 
 - name: Create the broker configuration directory
   ansible.builtin.file:
@@ -165,42 +173,6 @@
     mode: '0700'
   when: git_broker_enabled | default(false)
 
-# Owned by git_broker_user (0600) so ssh accepts the private keys.
-- name: Deploy each forge's account key
-  ansible.builtin.copy:
-    src: "{{ item.key_src }}"
-    dest: "{{ git_broker_home }}/.ssh/forge-{{ item.name }}"
-    owner: "{{ git_broker_user }}"
-    group: "{{ git_broker_user }}"
-    mode: '0600'
-  loop: "{{ git_broker_forges }}"
-  loop_control:
-    label: "{{ item.name }}"
-  when: git_broker_enabled | default(false)
-  notify: Restart git broker
-  no_log: true
-
-# Pinned verbatim, one line per forge: the relay cannot be pointed at an impostor.
-- name: Pin each forge's host key
-  ansible.builtin.copy:
-    content: "{% for forge in git_broker_forges %}{{ forge.host_key }}\n{% endfor %}"
-    dest: "{{ git_broker_known_hosts }}"
-    owner: root
-    group: root
-    mode: '0644'
-  when: git_broker_enabled | default(false)
-  notify: Restart git broker
-
-# What the key helper validates against: the names a session line may carry, nothing else.
-- name: Declare the forge names for the key helper
-  ansible.builtin.copy:
-    content: "{% for forge in git_broker_forges %}{{ forge.name }}\n{% endfor %}"
-    dest: "{{ git_broker_config_dir }}/forges"
-    owner: root
-    group: root
-    mode: '0644'
-  when: git_broker_enabled | default(false)
-
 - name: Create the sandbox configuration directory
   ansible.builtin.file:
     path: /etc/devbox
@@ -210,15 +182,98 @@
     mode: '0750'
   when: git_broker_enabled | default(false)
 
-# Forge coordinates and pinned relay host key used by devbox-workspace.
-- name: Declare the forges for the workspace helper
-  ansible.builtin.copy:
-    content: "{% for forge in git_broker_forges %}{{ forge.name }} {{ forge.host }} {{ forge.port | default(22) }} {{ forge.ssh_user | default('git') }}{% if forge.api_hosts | default([]) | length > 0 %} {{ forge.api_hosts | map('lower') | join(',') }}{% endif %}{{ '\n' }}{% endfor %}"
-    dest: /etc/devbox/forges.detail
-    owner: root
-    group: "{{ git_broker_sandbox_user }}"
-    mode: '0644'
+- name: Ensure the devbox secrets parent directories exist for the forge mirror
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ (git_broker_devbox_forges_file | dirname | dirname | dirname) }}", owner: root, group: root, mode: '0755' }
+    - { path: "{{ (git_broker_devbox_forges_file | dirname | dirname) }}", owner: "{{ git_broker_sandbox_user }}", group: "{{ git_broker_sandbox_user }}", mode: '0700' }
+    - { path: "{{ (git_broker_devbox_forges_file | dirname) }}", owner: "{{ git_broker_sandbox_user }}", group: "{{ git_broker_sandbox_user }}", mode: '0700' }
   when: git_broker_enabled | default(false)
+
+# Root helper that manages single-repo session entries and the dynamic forge registry.
+- name: Deploy the relay key helper
+  ansible.builtin.template:
+    src: devbox-relay-key.j2
+    dest: "{{ git_broker_relay_key_helper }}"
+    owner: root
+    group: root
+    mode: '0755'
+  when: git_broker_enabled | default(false)
+
+- name: Initialize empty dynamic forge registry files if absent
+  ansible.builtin.copy:
+    content: "{{ item.content }}"
+    dest: "{{ item.dest }}"
+    owner: "{{ item.owner }}"
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+    force: false
+  loop:
+    - { dest: "{{ git_broker_forges_file }}", content: "{}\n", owner: root, group: "{{ git_broker_user }}", mode: '0640' }
+    - { dest: "{{ git_broker_known_hosts }}", content: "", owner: root, group: "{{ git_broker_user }}", mode: '0640' }
+    - { dest: "{{ git_broker_devbox_forges_file }}", content: "{}\n", owner: "{{ git_broker_sandbox_user }}", group: "{{ git_broker_sandbox_user }}", mode: '0600' }
+  when: git_broker_enabled | default(false)
+
+# copy with force: false skips mode/owner fixes on pre-existing files (e.g. upgraded known_hosts).
+- name: Enforce ownership and permissions on dynamic forge registry files
+  ansible.builtin.file:
+    path: "{{ item.dest }}"
+    state: file
+    owner: "{{ item.owner }}"
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { dest: "{{ git_broker_forges_file }}", owner: root, group: "{{ git_broker_user }}", mode: '0640' }
+    - { dest: "{{ git_broker_known_hosts }}", owner: root, group: "{{ git_broker_user }}", mode: '0640' }
+    - { dest: "{{ git_broker_devbox_forges_file }}", owner: "{{ git_broker_sandbox_user }}", group: "{{ git_broker_sandbox_user }}", mode: '0600' }
+  when: git_broker_enabled | default(false)
+
+# Seed or update kickstart forges without overwriting forges added from the Paseo UI.
+- name: Seed or update kickstart forges in the dynamic registry
+  ansible.builtin.command:
+    argv:
+      - "{{ git_broker_relay_key_helper }}"
+      - upsert-forge
+      - "{{ item.name }}"
+    stdin: >-
+      {{ {
+        'host': item.host,
+        'port': (item.port | default(22) | int),
+        'sshUser': (item.ssh_user | default('git')),
+        'apiHosts': (item.api_hosts | default([], true) | map('lower') | list),
+        'lfsBase': (item.lfs_base | default('', true)),
+        'repoPrefix': (item.repo_prefix | default('', true)),
+        'hostKey': item.host_key
+      } | to_json }}
+  loop: "{{ git_broker_forges }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: git_broker_forge_seed
+  changed_when: (git_broker_forge_seed.stdout | default('{}') | from_json).changed | default(false)
+  when:
+    - git_broker_enabled | default(false)
+    - git_broker_forges | length > 0
+
+# Owned by git_broker_user (0600) so ssh accepts the private keys.
+- name: Deploy each kickstart forge's account key
+  ansible.builtin.copy:
+    src: "{{ item.key_src }}"
+    dest: "{{ git_broker_home }}/.ssh/forge-{{ item.name }}"
+    owner: "{{ git_broker_user }}"
+    group: "{{ git_broker_user }}"
+    mode: '0600'
+  loop: "{{ git_broker_forges }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when:
+    - git_broker_enabled | default(false)
+    - item.key_src | default('', true) | length > 0
+  no_log: true
 
 - name: Read the broker's own host public key
   ansible.builtin.slurp:
@@ -237,23 +292,21 @@
     mode: '0640'
   when: git_broker_enabled | default(false)
 
-# Root helper that manages single-repo session entries in git-broker's authorized_keys.
-- name: Deploy the relay key helper
-  ansible.builtin.template:
-    src: devbox-relay-key.j2
-    dest: "{{ git_broker_relay_key_helper }}"
-    owner: root
-    group: root
-    mode: '0755'
-  when: git_broker_enabled | default(false)
-
-- name: Let the agent zone register a session key and update declared forge SSH keys
+# Strictly omits `upsert-forge` so only root/Ansible can overwrite an existing forge's coordinates.
+- name: Let the agent zone manage session keys and non-overwriting forge operations
   ansible.builtin.copy:
     content: |
       Defaults:{{ git_broker_sandbox_user }} env_reset, !setenv
-      {{ git_broker_sandbox_user }} ALL=(root) NOPASSWD: {{ git_broker_relay_key_helper }} add *, \
-        {{ git_broker_relay_key_helper }} rm *, {{ git_broker_relay_key_helper }} list, \
-        {{ git_broker_relay_key_helper }} forge-keys, {{ git_broker_relay_key_helper }} set-forge-key *
+      {{ git_broker_sandbox_user }} ALL=(root) NOPASSWD: \
+        {{ git_broker_relay_key_helper }} add *, \
+        {{ git_broker_relay_key_helper }} rm *, \
+        {{ git_broker_relay_key_helper }} list, \
+        {{ git_broker_relay_key_helper }} forge-keys, \
+        {{ git_broker_relay_key_helper }} set-forge-key *, \
+        {{ git_broker_relay_key_helper }} gen-forge-key *, \
+        {{ git_broker_relay_key_helper }} scan-host-key *, \
+        {{ git_broker_relay_key_helper }} add-forge *, \
+        {{ git_broker_relay_key_helper }} rm-forge *
     dest: "/etc/sudoers.d/devbox-relay-key"
     owner: root
     group: root
@@ -326,6 +379,8 @@
 - name: Check that the relay refuses an undeclared forge
   ansible.builtin.command:
     cmd: "{{ git_broker_relay }} -c '{{ git_broker_relay }} --forge not-a-forge --repo owner/repo.git'"
+  environment:
+    SSH_ORIGINAL_COMMAND: "git-upload-pack '/owner/repo.git'"
   register: git_broker_bad_forge
   changed_when: false
   failed_when: >-
@@ -335,7 +390,7 @@
 
 - name: Check that a session key cannot reach another repository
   ansible.builtin.command:
-    cmd: "{{ git_broker_relay }} -c '{{ git_broker_relay }} --forge {{ (git_broker_forges | first).name }} --repo declared/repo.git'"
+    cmd: "{{ git_broker_relay }} -c '{{ git_broker_relay }} --forge probe --repo declared/repo.git'"
   environment:
     SSH_ORIGINAL_COMMAND: "git-upload-pack '/neighbour/repo.git'"
   register: git_broker_other_repo
@@ -347,7 +402,7 @@
 
 - name: Check that a readonly session key refuses git-receive-pack
   ansible.builtin.command:
-    cmd: "{{ git_broker_relay }} -c '{{ git_broker_relay }} --forge {{ (git_broker_forges | first).name }} --repo declared/repo.git --readonly'"
+    cmd: "{{ git_broker_relay }} -c '{{ git_broker_relay }} --forge probe --repo declared/repo.git --readonly'"
   environment:
     SSH_ORIGINAL_COMMAND: "git-receive-pack '/declared/repo.git'"
   register: git_broker_ro_push

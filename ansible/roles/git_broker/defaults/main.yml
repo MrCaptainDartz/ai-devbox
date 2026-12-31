@@ -16,6 +16,8 @@ git_broker_config_dir: /etc/git-broker
 git_broker_host_key: "{{ git_broker_config_dir }}/ssh_host_ecdsa_key"
 git_broker_sshd_conf: "{{ git_broker_config_dir }}/sshd.conf"
 git_broker_known_hosts: "{{ git_broker_config_dir }}/known_hosts"
+git_broker_forges_file: "{{ git_broker_config_dir }}/forges.json"
+git_broker_devbox_forges_file: "{{ devbox_secrets_dir | default('/var/lib/devbox/secrets') }}/forges/index.json"
 git_broker_authorized_keys: "{{ git_broker_config_dir }}/authorized_keys"
 git_broker_sessions_dir: "{{ git_broker_config_dir }}/sessions"
 
@@ -23,6 +25,6 @@ git_broker_sessions_dir: "{{ git_broker_config_dir }}/sessions"
 git_broker_lfs_placeholder: '$MSB_FORGE_TOKEN'
 git_broker_lfs_expiry_seconds: 3600
 
-# Forge entries: { name, host, port, ssh_user, key_src, api_token_src, host_key, lfs_base, api_hosts }.
+# Optional kickstart forge entries: { name, host, port (22), ssh_user (git), host_key, key_src?, api_token_src?, lfs_base?, api_hosts?, repo_prefix? }.
 # api_hosts must belong to the same provider/account as host: the same token is substituted there.
 git_broker_forges: []

@@ -43,7 +43,8 @@ audit_secret_dirs: >-
   {{ [inference_gateway_config_dir | default('/etc/inference-gateway'),
       git_broker_config_dir | default('/etc/git-broker'),
       inference_gateway_home | default('/var/lib/infer-gateway'),
-      '/etc/devbox']
+      '/etc/devbox',
+      devbox_secrets_dir | default('/var/lib/devbox/secrets')]
      + ([git_broker_home | default('/var/lib/git-broker')] if git_broker_enabled | default(false) else []) }}
 
 audit_doors: >-

@@ -40,9 +40,9 @@ RestartSec=5
 # NoNewPrivileges omitted intentionally so paseo-msb can invoke whitelisted sudo devbox-workspace.
 ProtectSystem=strict
 ReadWritePaths={{ paseo_server_user_home }} -/run/user/{{ paseo_server_uid.stdout }}
-ReadWritePaths=/home/{{ sandbox_user_name }} {{ paseo_workspace_mount_dir }}
+ReadWritePaths=/home/{{ sandbox_user_name }} {{ paseo_workspace_mount_dir }} {{ devbox_secrets_dir | default('/var/lib/devbox/secrets') }}
 {% if git_broker_enabled | default(false) %}
-ReadWritePaths={{ git_broker_config_dir | default('/etc/git-broker') }}
+ReadWritePaths={{ git_broker_config_dir | default('/etc/git-broker') }} {{ git_broker_home | default('/var/lib/git-broker') }}/.ssh
 {% endif %}
 PrivateTmp=true
 ProtectKernelTunables=true

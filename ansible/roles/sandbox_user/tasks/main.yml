@@ -71,6 +71,7 @@
         {{ sandbox_user_helper }} stop *, \
         {{ sandbox_user_helper }} resume *, \
         {{ sandbox_user_helper }} keep-alive *, \
+        {{ sandbox_user_helper }} secret *, \
         {{ sandbox_user_helper }} import *, \
         {{ sandbox_user_helper }} cleanup-import *, \
         {{ sandbox_user_helper }} ls, \

@@ -29,7 +29,13 @@ import { useEffect, useMemo, useRef, useState, useCallback, type ReactNode } fro
 import { KeyboardAvoidingView, Linking, Modal as RNModal, Platform, Pressable, Text, useWindowDimensions, View } from "react-native";
 import { BOTS_PLUGIN_ROOTS, LAN_ENABLED, WORK_ROOT, WORKER_MEMORY_DEFAULT_GB, WORKER_MEMORY_PRESETS_GB } from "./shared/config";
 import { sanitizeBranchName } from "./shared/git";
-import { listLanRequestsRpc, parseLanRules, resolveLanRequestRpc, validateLanRules, type LanApprovalRequest } from "./shared/lan";
+import {
+  listWorkspaceApprovalsRpc,
+  parseLanRules,
+  resolveWorkspaceApprovalRpc,
+  validateLanRules,
+  type WorkspaceApprovalRequest,
+} from "./shared/lan";
 import { listPortsRpc, startPortForwardRpc, stopPortForwardRpc } from "./shared/ports";
 import { deleteProjectRpc, importProjectRpc, listProjectsRpc, syncProjectsRpc } from "./shared/projects";
 import {
@@ -40,6 +46,21 @@ import {
   type InternetPolicy,
   type SandboxStatus,
 } from "./shared/sandbox";
+import {
+  deleteSecretRpc,
+  formatSecretEndpoint,
+  listForgeCredentialsRpc,
+  listSecretsRpc,
+  parseSecretHosts,
+  updateForgeSshKeyRpc,
+  updateForgeTokenRpc,
+  upsertSecretRpc,
+  validateSecretEnv,
+  validateSecretHosts,
+  validateSecretName,
+  type ForgeCredential,
+  type SecretMetadata,
+} from "./shared/secrets";
 
 type Colors = PluginScreenProps["theme"]["colors"];
 type SandboxProfile = "worker" | "full" | "bot";
@@ -80,6 +101,7 @@ function formatNetworkSummary(
   forgeAccess: boolean,
   hasForge: boolean,
   compact = false,
+  secretCount = 0,
 ): string {
   const lanPart = lanRules.length === 0
     ? ""
@@ -93,10 +115,31 @@ function formatNetworkSummary(
     : internet === "inference"
       ? (lanPart ? `Inference · ${lanPart}` : "Inference")
       : (lanPart ? `LAN only · ${lanPart}` : "Offline");
-  if (!hasForge) return base;
-  if (!forgeAccess) return `${base} · Forge off`;
-  if (internet === "deny") return `${base} · Forge`;
-  return base;
+  const forgePart = !hasForge ? "" : !forgeAccess ? " · Forge off" : internet === "deny" ? " · Forge" : "";
+  const apiPart = secretCount > 0 ? ` · ${secretCount === 1 ? "1 secret" : `${secretCount} secrets`}` : "";
+  return `${base}${forgePart}${apiPart}`;
+}
+
+const secretsQueryKey = (hostId: string) => ["devbox-secrets", hostId] as const;
+
+function useDevboxSecrets(hostId: string, enabled = true) {
+  const listSecrets = useRpc(listSecretsRpc);
+  return useQuery({
+    queryKey: secretsQueryKey(hostId),
+    queryFn: () => listSecrets({}),
+    enabled,
+    staleTime: 15_000,
+  });
+}
+
+function toggleSecretSelection(current: readonly string[], name: string, catalog: readonly { name: string; env: string }[]): string[] {
+  if (current.includes(name)) return current.filter((n) => n !== name);
+  const picked = catalog.find((s) => s.name === name);
+  const byName = new Map(catalog.map((s) => [s.name, s]));
+  const next = picked
+    ? current.filter((n) => byName.get(n)?.env !== picked.env)
+    : [...current];
+  return [...next, name];
 }
 
 function useNewWorkspaceProjectInfo(hostId: string, projectId: string | undefined): { loaded: boolean; isImportedRepo: boolean; hasDeclaredForge: boolean } {
@@ -208,6 +251,70 @@ function PillButton({
           {label}
         </Text>
       ) : null}
+    </Pressable>
+  );
+}
+
+function CompactSwitch({
+  c,
+  label,
+  icon,
+  iconTint,
+  value,
+  disabled,
+  dimWhenDisabled = true,
+  onValueChange,
+}: {
+  c: Colors;
+  label: string;
+  icon?: string;
+  iconTint?: string;
+  value: boolean;
+  disabled?: boolean;
+  dimWhenDisabled?: boolean;
+  onValueChange: (next: boolean) => void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="switch"
+      accessibilityLabel={label}
+      accessibilityState={{ checked: value }}
+      hitSlop={6}
+      disabled={disabled}
+      onPress={() => onValueChange(!value)}
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 6,
+        opacity: disabled && dimWhenDisabled ? 0.45 : 1,
+      }}
+    >
+      {icon ? <Icon name={icon} size={13} color={iconTint ?? (value ? c.foreground : c.foregroundMuted)} /> : null}
+      <Text style={{ color: value ? c.foreground : c.foregroundMuted, fontSize: 12, fontWeight: "500" }} numberOfLines={1}>
+        {label}
+      </Text>
+      <View
+        style={{
+          width: 32,
+          height: 18,
+          borderRadius: 999,
+          padding: 2,
+          justifyContent: "center",
+          backgroundColor: value ? c.accent : c.surface2,
+          borderWidth: 1,
+          borderColor: value ? c.accent : c.border,
+        }}
+      >
+        <View
+          style={{
+            width: 12,
+            height: 12,
+            borderRadius: 999,
+            backgroundColor: value ? c.accentForeground : c.foregroundMuted,
+            alignSelf: value ? "flex-end" : "flex-start",
+          }}
+        />
+      </View>
     </Pressable>
   );
 }
@@ -603,12 +710,17 @@ function NetworkPolicyFields({
   lanErr,
   forgeAccess,
   hasForge,
+  availableSecrets,
+  selectedSecrets,
+  secretsLoaded,
+  secretsError,
   disabled,
   mobile,
   onInternetChange,
   onLanChange,
   onLanSubmit,
   onForgeChange,
+  onSecretsChange,
 }: {
   c: Colors;
   internet: InternetPolicy;
@@ -616,12 +728,17 @@ function NetworkPolicyFields({
   lanErr: string | null;
   forgeAccess: boolean;
   hasForge: boolean;
+  availableSecrets: readonly SecretMetadata[];
+  selectedSecrets: readonly string[];
+  secretsLoaded: boolean;
+  secretsError?: boolean;
   disabled: boolean;
   mobile: boolean;
   onInternetChange: (next: InternetPolicy) => void;
   onLanChange: (next: string) => void;
   onLanSubmit: () => void;
   onForgeChange: (next: boolean) => void;
+  onSecretsChange: (next: string[]) => void;
 }) {
   const yellow = c.statusWarning ?? c.accent;
   const btnSize = mobile ? "sm" : "xs";
@@ -631,6 +748,26 @@ function NetworkPolicyFields({
   const lanPreset = lanTrim === "" ? "deny" : lanTrim.toLowerCase() === "private" ? "private" : "custom";
   const [customLanOpen, setCustomLanOpen] = useState(lanPreset === "custom");
   const showCustomInput = customLanOpen || lanPreset === "custom" || Boolean(lanErr);
+  const [secretsExpanded, setSecretsExpanded] = useState(selectedSecrets.length > 0);
+  const showSecretsControl = availableSecrets.length > 0 || selectedSecrets.length > 0 || Boolean(secretsError);
+  const secretsSwitchOn = secretsExpanded || selectedSecrets.length > 0;
+  const availableNames = useMemo(() => new Set(availableSecrets.map((s) => s.name)), [availableSecrets]);
+  const deletedSelected = useMemo(
+    () => (secretsLoaded ? selectedSecrets.filter((n) => !availableNames.has(n)) : []),
+    [secretsLoaded, selectedSecrets, availableNames],
+  );
+
+  const handleSecretsSwitch = (next: boolean) => {
+    if (next) {
+      setSecretsExpanded(true);
+      if (selectedSecrets.length === 0 && availableSecrets.length === 1) {
+        onSecretsChange([availableSecrets[0].name]);
+      }
+    } else {
+      setSecretsExpanded(false);
+      if (selectedSecrets.length > 0) onSecretsChange([]);
+    }
+  };
 
   return (
     <View style={{ gap: 10 }}>
@@ -700,31 +837,119 @@ function NetworkPolicyFields({
         </View>
       ) : null}
 
-      {hasForge ? (
-        <View style={{ gap: 6 }}>
-          <Text style={{ color: c.foregroundMuted, fontSize: labelSize, fontWeight: "500" }}>Forge</Text>
-          <View style={{ flexDirection: "row", gap: 6 }}>
-            <PillButton
-              c={c}
-              label="Allow"
-              variant={forgeAccess ? "primary" : "outline"}
-              size={btnSize}
-              disabled={disabled}
-              onPress={() => onForgeChange(true)}
-            />
-            <PillButton
-              c={c}
-              label="Deny"
-              variant={!forgeAccess ? "primary" : "outline"}
-              size={btnSize}
-              disabled={disabled}
-              onPress={() => onForgeChange(false)}
-            />
+      {hasForge || showSecretsControl ? (
+        <View style={{ gap: 8 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+            {hasForge ? (
+              <CompactSwitch
+                c={c}
+                label="Forge"
+                value={forgeAccess}
+                disabled={disabled}
+                onValueChange={onForgeChange}
+              />
+            ) : null}
+            {showSecretsControl ? (
+              <CompactSwitch
+                c={c}
+                label="API secrets"
+                icon="KeyRound"
+                iconTint={selectedSecrets.length > 0 ? yellow : c.foregroundMuted}
+                value={secretsSwitchOn}
+                disabled={disabled}
+                onValueChange={handleSecretsSwitch}
+              />
+            ) : null}
           </View>
-          {!forgeAccess ? (
+          {hasForge && !forgeAccess ? (
             <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>
               Blocks git push/pull and forge API access.
             </Text>
+          ) : null}
+          {secretsError && !secretsSwitchOn && availableSecrets.length === 0 ? (
+            <Text style={{ color: c.statusDanger, fontSize: 11 }}>
+              Could not load secrets catalog.
+            </Text>
+          ) : null}
+          {showSecretsControl && secretsSwitchOn ? (
+            <View style={{ gap: 5 }}>
+              {secretsLoaded && availableSecrets.length > 1 && selectedSecrets.length === 0 ? (
+                <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>
+                  Select at least one secret to attach.
+                </Text>
+              ) : null}
+              {!secretsLoaded && availableSecrets.length === 0 ? (
+                <Text style={{ color: secretsError ? c.statusDanger : c.foregroundMuted, fontSize: 11 }}>
+                  {secretsError ? "Could not load secrets catalog." : "Loading secrets…"}
+                  {selectedSecrets.length > 0 ? ` (${selectedSecrets.join(", ")})` : ""}
+                </Text>
+              ) : null}
+              {availableSecrets.map((sec) => {
+                const checked = selectedSecrets.includes(sec.name);
+                return (
+                  <Pressable
+                    key={sec.name}
+                    accessibilityRole="checkbox"
+                    accessibilityState={{ checked }}
+                    disabled={disabled}
+                    onPress={() => onSecretsChange(toggleSecretSelection(selectedSecrets, sec.name, availableSecrets))}
+                    style={({ pressed }) => ({
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 8,
+                      paddingHorizontal: 8,
+                      paddingVertical: 6,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: checked ? c.accent : c.border,
+                      backgroundColor: checked || pressed ? c.surface2 : c.surface1,
+                      opacity: disabled ? 0.45 : 1,
+                    })}
+                  >
+                    <Icon name={checked ? "CheckSquare" : "Square"} size={14} color={checked ? c.accent : c.foregroundMuted} />
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                        <Text style={{ color: c.foreground, fontSize: 12, fontWeight: "600" }} numberOfLines={1}>
+                          {sec.name}
+                        </Text>
+                        <Text style={{ color: c.foregroundMuted, fontSize: 11, flexShrink: 1 }} numberOfLines={1}>
+                          {sec.env}
+                        </Text>
+                      </View>
+                      <Text style={{ color: c.foregroundMuted, fontSize: 11 }} numberOfLines={1}>
+                        {formatSecretEndpoint(sec.hosts, sec.port)}{sec.description ? ` · ${sec.description}` : ""}
+                      </Text>
+                    </View>
+                  </Pressable>
+                );
+              })}
+              {deletedSelected.map((name) => (
+                <Pressable
+                  key={`deleted-${name}`}
+                  accessibilityRole="checkbox"
+                  accessibilityState={{ checked: true }}
+                  disabled={disabled}
+                  onPress={() => onSecretsChange(selectedSecrets.filter((n) => n !== name))}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    paddingHorizontal: 8,
+                    paddingVertical: 6,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: c.statusDanger,
+                    backgroundColor: c.surface1,
+                  }}
+                >
+                  <Text style={{ color: c.statusDanger, fontSize: 12, fontWeight: "500" }} numberOfLines={1}>
+                    {name} (deleted — tap to remove)
+                  </Text>
+                  <Icon name="X" size={13} color={c.statusDanger} />
+                </Pressable>
+              ))}
+            </View>
           ) : null}
         </View>
       ) : null}
@@ -736,6 +961,8 @@ function NetworkPolicyField({ theme, layout, host }: PluginNewWorkspaceItemProps
   const c = theme.colors;
   const nw = useNewWorkspace();
   const { loaded: projectLoaded, isImportedRepo, hasDeclaredForge } = useNewWorkspaceProjectInfo(host.id, nw.project?.id);
+  const secretsQuery = useDevboxSecrets(host.id);
+  const availableSecrets = secretsQuery.data?.secrets ?? [];
   const profile = resolveSelectedProfile(nw.project?.name, Boolean(nw.project), nw.metadata["paseo-msb.profile"], isImportedRepo);
   const hasForge = profile !== "bot" && hasDeclaredForge;
   const currentInternet = parseInternetPolicy(nw.metadata["paseo-msb.internet"]);
@@ -746,10 +973,16 @@ function NetworkPolicyField({ theme, layout, host }: PluginNewWorkspaceItemProps
     LAN_ENABLED && Array.isArray(rawRules) && rawRules.every((r) => typeof r === "string") && rawRules.length > 0
       ? (rawRules as string[])
       : [];
+  const rawSecrets = nw.metadata["paseo-msb.secrets"];
+  const currentSecrets =
+    Array.isArray(rawSecrets) && rawSecrets.every((s) => typeof s === "string") && rawSecrets.length > 0
+      ? (rawSecrets as string[])
+      : [];
 
   const [internetDraft, setInternetDraft] = useState<InternetPolicy>(currentInternet);
   const [lanDraft, setLanDraft] = useState("");
   const [forgeDraft, setForgeDraft] = useState<boolean>(currentForgeAccess);
+  const [secretsDraft, setSecretsDraft] = useState<string[]>(currentSecrets);
   const [err, setErr] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const forgeTouchedRef = useRef(false);
@@ -763,21 +996,23 @@ function NetworkPolicyField({ theme, layout, host }: PluginNewWorkspaceItemProps
   }, [editor.open, projectLoaded, hasForge, rawForgeAccess]);
 
   const hasLan = currentRules.length > 0;
+  const hasSecrets = currentSecrets.length > 0;
   const summaryHasForge = projectLoaded ? hasForge : rawForgeAccess === false;
   const summaryForgeAccess = projectLoaded ? currentForgeAccess : rawForgeAccess !== false;
   const restricted = currentInternet !== "allow" || (summaryHasForge && !summaryForgeAccess);
-  const customized = hasLan || restricted;
+  const customized = hasLan || hasSecrets || restricted;
   const yellow = c.statusWarning ?? c.accent;
-  const icon = currentInternet === "deny" && !hasLan ? "WifiOff" : "Network";
-  const iconTint = hasLan ? yellow : restricted ? c.accent : c.foregroundMuted;
-  const accentBorder = hasLan ? yellow : restricted ? c.accent : undefined;
-  const fullSummary = formatNetworkSummary(currentInternet, currentRules, summaryForgeAccess, summaryHasForge);
-  const compactSummary = formatNetworkSummary(currentInternet, currentRules, summaryForgeAccess, summaryHasForge, true);
+  const icon = currentInternet === "deny" && !hasLan && !hasSecrets ? "WifiOff" : "Network";
+  const iconTint = hasLan || hasSecrets ? yellow : restricted ? c.accent : c.foregroundMuted;
+  const accentBorder = hasLan || hasSecrets ? yellow : restricted ? c.accent : undefined;
+  const fullSummary = formatNetworkSummary(currentInternet, currentRules, summaryForgeAccess, summaryHasForge, false, currentSecrets.length);
+  const compactSummary = formatNetworkSummary(currentInternet, currentRules, summaryForgeAccess, summaryHasForge, true, currentSecrets.length);
 
   const showEditor = () => {
     setInternetDraft(currentInternet);
     setLanDraft(currentRules.join(", "));
     setForgeDraft(hasForge ? rawForgeAccess !== false : true);
+    setSecretsDraft(currentSecrets);
     forgeTouchedRef.current = false;
     setErr(null);
     editor.show();
@@ -791,12 +1026,15 @@ function NetworkPolicyField({ theme, layout, host }: PluginNewWorkspaceItemProps
       const problem = validateLanRules(parsed);
       if (problem) { setErr(problem); return; }
     }
+    const validNames = new Set(availableSecrets.map((s) => s.name));
+    const finalSecrets = secretsQuery.isSuccess ? secretsDraft.filter((n) => validNames.has(n)) : secretsDraft;
     setSaving(true);
     setErr(null);
     try {
       await nw.setMetadata({
         "paseo-msb.internet": internetDraft === "allow" ? null : internetDraft,
         "paseo-msb.lanAllow": parsed.length > 0 ? parsed : null,
+        "paseo-msb.secrets": finalSecrets.length > 0 ? finalSecrets : null,
         ...(projectLoaded
           ? { "paseo-msb.forgeAccess": hasForge && !forgeDraft ? false : null }
           : {}),
@@ -842,12 +1080,17 @@ function NetworkPolicyField({ theme, layout, host }: PluginNewWorkspaceItemProps
               lanErr={err}
               forgeAccess={forgeDraft}
               hasForge={projectLoaded && hasForge}
+              availableSecrets={availableSecrets}
+              selectedSecrets={secretsDraft}
+              secretsLoaded={secretsQuery.isSuccess}
+              secretsError={secretsQuery.isError}
               disabled={saving}
               mobile={isMobile}
               onInternetChange={setInternetDraft}
               onLanChange={(value) => { setLanDraft(value); if (err) setErr(null); }}
               onLanSubmit={() => void apply()}
               onForgeChange={(next) => { forgeTouchedRef.current = true; setForgeDraft(next); }}
+              onSecretsChange={setSecretsDraft}
             />
             <EditorActions c={c} saving={saving} mobile={isMobile} onCancel={editor.dismiss} onApply={() => void apply()} />
           </View>
@@ -1055,91 +1298,183 @@ function SandboxProfileBadge({ workspaceId }: PluginWorkspaceRowBadgeItemProps) 
   return <WorkspaceRowBadge icon={spec.icon} label={spec.label} tone={spec.tone} accessibilityLabel={spec.a11y} />;
 }
 
-function LanApprovalFooter({ agentId, host, theme }: PluginChatFooterItemProps) {
+function WorkspaceApprovalFooter({ agentId, host, theme }: PluginChatFooterItemProps) {
   const c = theme.colors;
   const toast = useToast();
   const queryClient = useQueryClient();
-  const listRequests = useRpc(listLanRequestsRpc);
-  const resolveRequest = useRpc(resolveLanRequestRpc);
-  const canRequestLan = Boolean(useAgent(agentId, (a) => isBotPath(a?.cwd) || isFullPath(a?.cwd)));
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const listRequests = useRpc(listWorkspaceApprovalsRpc);
+  const resolveRequest = useRpc(resolveWorkspaceApprovalRpc);
+  const canRequestWorkspace = Boolean(useAgent(agentId, (a) => isBotPath(a?.cwd) || isFullPath(a?.cwd)));
+  const [lanDrafts, setLanDrafts] = useState<Record<string, string>>({});
+  const [secretDrafts, setSecretDrafts] = useState<Record<string, string[]>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
 
   const query = useQuery({
-    queryKey: ["devbox-lan-requests", host.id, agentId],
+    queryKey: ["devbox-approval-requests", host.id, agentId],
     queryFn: () => listRequests({ agentId }),
-    enabled: LAN_ENABLED && canRequestLan,
+    enabled: canRequestWorkspace,
     refetchInterval: 2_000,
   });
 
   const decideMut = useMutation({
-    mutationFn: (payload: { id: string; approved: boolean; lanAllow?: string[] }) => resolveRequest(payload),
+    mutationFn: (payload: { id: string; approved: boolean; lanAllow?: string[]; secrets?: string[] }) => resolveRequest(payload),
     onSuccess: (res, vars) => {
       setErrors(({ [vars.id]: _drop, ...rest }) => rest);
-      toast.show(
-        vars.approved ? `LAN rules approved (${(res.lanAllow ?? []).join(", ")})` : "Denied LAN workspace request",
-        { variant: vars.approved ? "success" : "info" },
-      );
-      void queryClient.invalidateQueries({ queryKey: ["devbox-lan-requests", host.id, agentId] });
+      setLanDrafts(({ [vars.id]: _drop, ...rest }) => rest);
+      setSecretDrafts(({ [vars.id]: _drop, ...rest }) => rest);
+      if (!vars.approved) {
+        toast.show("Denied workspace request", { variant: "info" });
+      } else {
+        const parts = [
+          ...(res.lanAllow?.length ? [`LAN: ${res.lanAllow.join(", ")}`] : []),
+          ...(res.secrets?.length ? [`Secrets: ${res.secrets.join(", ")}`] : []),
+        ];
+        toast.show(parts.length ? `Approved (${parts.join(" · ")})` : "Workspace approved", { variant: "success" });
+      }
+      void queryClient.invalidateQueries({ queryKey: ["devbox-approval-requests", host.id, agentId] });
     },
     onError: (err, vars) => setErrors((prev) => ({ ...prev, [vars.id]: errMsg(err) })),
   });
 
   const requests = query.data?.requests ?? [];
-  if (!LAN_ENABLED || requests.length === 0) return null;
+  if (requests.length === 0) return null;
 
-  const handleApprove = (req: LanApprovalRequest) => {
-    const parsed = parseLanRules(drafts[req.id] ?? req.proposedLanAllow.join(", "));
-    const problem = validateLanRules(parsed);
-    if (problem) { setErrors((prev) => ({ ...prev, [req.id]: problem })); return; }
-    decideMut.mutate({ id: req.id, approved: true, lanAllow: parsed });
+  const handleApprove = (req: WorkspaceApprovalRequest) => {
+    let lanAllow: string[] | undefined;
+    if (req.proposedLanAllow.length > 0) {
+      const parsed = parseLanRules(lanDrafts[req.id] ?? req.proposedLanAllow.join(", "));
+      const problem = validateLanRules(parsed);
+      if (problem) { setErrors((prev) => ({ ...prev, [req.id]: problem })); return; }
+      lanAllow = parsed;
+    }
+    const secrets = req.proposedSecrets.length > 0
+      ? (secretDrafts[req.id] ?? req.proposedSecrets.map((s) => s.name))
+      : undefined;
+    if (req.proposedSecrets.length > 0 && (!secrets || secrets.length === 0)) {
+      setErrors((prev) => ({ ...prev, [req.id]: "Select at least one secret to approve (or Deny)." }));
+      return;
+    }
+    decideMut.mutate({ id: req.id, approved: true, ...(lanAllow ? { lanAllow } : {}), ...(secrets !== undefined ? { secrets } : {}) });
   };
 
   return (
     <View style={{ gap: 8, paddingHorizontal: 12, paddingBottom: 8 }}>
       {requests.map((req) => {
-        const value = drafts[req.id] ?? req.proposedLanAllow.join(", ");
+        const hasLan = req.proposedLanAllow.length > 0;
+        const hasSecrets = req.proposedSecrets.length > 0;
+        const lanValue = lanDrafts[req.id] ?? req.proposedLanAllow.join(", ");
+        const selectedSecs = secretDrafts[req.id] ?? req.proposedSecrets.map((s) => s.name);
         const err = errors[req.id];
+        const headerIcon = hasLan && hasSecrets ? "ShieldAlert" : hasSecrets ? "KeyRound" : "Network";
+        const headerTitle = hasLan && hasSecrets
+          ? "Workspace access approval"
+          : hasSecrets
+            ? "API secrets approval"
+            : "LAN workspace approval";
+        const yellow = c.statusWarning ?? c.accent;
+        const netBadges = [
+          ...(req.internet && req.internet !== "allow" ? [req.internet === "deny" ? "Offline" : "Inference"] : []),
+          ...(req.forgeAccess === false ? ["Forge off"] : []),
+        ];
         return (
-          <View key={req.id} style={{ ...cardStyle(c, c.statusWarning ?? c.accent), borderRadius: 12, gap: 10 }}>
+          <View key={req.id} style={{ ...cardStyle(c, yellow), borderRadius: 12, gap: 10 }}>
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}>
-                <Icon name="Network" size={15} color={c.statusWarning ?? c.accent} />
-                <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}>LAN workspace approval</Text>
+                <Icon name={headerIcon} size={15} color={yellow} />
+                <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}>{headerTitle}</Text>
               </View>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1 }}>
                 <Text style={{ color: c.foregroundMuted, fontSize: 12, flexShrink: 1 }} numberOfLines={1}>
                   {req.project}{req.branch ? ` · ${req.branch}` : ""}
                 </Text>
                 {req.memoryGb && req.memoryGb !== WORKER_MEMORY_DEFAULT_GB ? (
-                  <Text style={{ color: c.statusWarning ?? c.accent, fontSize: 12, fontWeight: "600", flexShrink: 0 }}>
+                  <Text style={{ color: yellow, fontSize: 12, fontWeight: "600", flexShrink: 0 }}>
                     {req.memoryGb}G
                   </Text>
                 ) : null}
               </View>
             </View>
             <Text style={{ color: c.foreground, fontSize: 13 }}>{req.reason}</Text>
-            <View style={{ gap: 4 }}>
-              <Text style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "500" }}>
-                Allowed LAN rules (editable before approval)
-              </Text>
-              <TextInput
-                value={value}
-                onChangeText={(text) => {
-                  setDrafts((prev) => ({ ...prev, [req.id]: text }));
-                  if (err) setErrors(({ [req.id]: _drop, ...rest }) => rest);
-                }}
-                placeholder="private, 10.1.1.1:tcp:22, 10.1.1.2:icmp"
-                placeholderTextColor={c.foregroundMuted}
-                autoCapitalize="none"
-                autoCorrect={false}
-                style={textInputStyle(c)}
-              />
-              {err ? <Text style={{ color: c.statusDanger, fontSize: 12 }}>{err}</Text> : null}
-            </View>
+            {netBadges.length > 0 ? (
+              <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>Policy: {netBadges.join(" · ")}</Text>
+            ) : null}
+            {hasLan ? (
+              <View style={{ gap: 4 }}>
+                <Text style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "500" }}>
+                  Allowed LAN rules (editable before approval)
+                </Text>
+                <TextInput
+                  value={lanValue}
+                  onChangeText={(text) => {
+                    setLanDrafts((prev) => ({ ...prev, [req.id]: text }));
+                    if (err) setErrors(({ [req.id]: _drop, ...rest }) => rest);
+                  }}
+                  placeholder="private, 10.1.1.1:tcp:22, 10.1.1.2:icmp"
+                  placeholderTextColor={c.foregroundMuted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  style={textInputStyle(c)}
+                />
+              </View>
+            ) : null}
+            {hasSecrets ? (
+              <View style={{ gap: 6 }}>
+                <Text style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "500" }}>
+                  API secrets (opens outbound HTTPS to listed hosts)
+                </Text>
+                <View style={{ gap: 5 }}>
+                  {req.proposedSecrets.map((sec) => {
+                    const checked = selectedSecs.includes(sec.name);
+                    const endpoints = sec.hosts.map((h) => (sec.port !== 443 ? `${h}:${sec.port}` : h)).join(", ");
+                    return (
+                      <Pressable
+                        key={sec.name}
+                        accessibilityRole="checkbox"
+                        accessibilityState={{ checked }}
+                        disabled={decideMut.isPending}
+                        onPress={() => {
+                          const next = toggleSecretSelection(selectedSecs, sec.name, req.proposedSecrets);
+                          setSecretDrafts((prev) => ({ ...prev, [req.id]: next }));
+                          if (err) setErrors(({ [req.id]: _drop, ...rest }) => rest);
+                        }}
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "flex-start",
+                          gap: 8,
+                          paddingHorizontal: 10,
+                          paddingVertical: 7,
+                          borderRadius: 8,
+                          borderWidth: 1,
+                          borderColor: checked ? c.accent : c.border,
+                          backgroundColor: checked ? c.surface2 : c.surface0,
+                        }}
+                      >
+                        <View style={{ paddingTop: 2 }}>
+                          <Icon name={checked ? "CheckSquare" : "Square"} size={14} color={checked ? c.accent : c.foregroundMuted} />
+                        </View>
+                        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                            <Text style={{ color: c.foreground, fontSize: 12, fontWeight: "600" }}>
+                              {sec.name}
+                            </Text>
+                            <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>
+                              {sec.env}
+                            </Text>
+                          </View>
+                          <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>
+                            {endpoints}{sec.description ? ` · ${sec.description}` : ""}
+                          </Text>
+                        </View>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </View>
+            ) : null}
+            {err ? <Text style={{ color: c.statusDanger, fontSize: 12 }}>{err}</Text> : null}
             <View style={{ flexDirection: "row", gap: 8, justifyContent: "flex-end" }}>
               <PillButton c={c} label="Deny" variant="secondary" size="xs" disabled={decideMut.isPending} onPress={() => decideMut.mutate({ id: req.id, approved: false })} />
-              <PillButton c={c} label="Approve & create" variant="primary" size="xs" disabled={decideMut.isPending} onPress={() => handleApprove(req)} />
+              <PillButton c={c} label="Approve & create" variant="primary" size="xs" disabled={decideMut.isPending || (hasSecrets && selectedSecs.length === 0)} onPress={() => handleApprove(req)} />
             </View>
           </View>
         );
@@ -1356,6 +1691,674 @@ function ProjectsSidebarItem({ currentScreen, openScreen }: PluginSidebarItemPro
       active={currentScreen?.screenId === "projects"}
       onPress={() => openScreen({ screenId: "projects" })}
     />
+  );
+}
+
+function SecretsSidebarItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
+  return (
+    <SidebarRow
+      icon="KeyRound"
+      active={currentScreen?.screenId === "secrets"}
+      onPress={() => openScreen({ screenId: "secrets" })}
+    />
+  );
+}
+
+function SecretsScreen({ theme, host, layout }: PluginScreenProps) {
+  const c = theme.colors;
+  const toast = useToast();
+  const queryClient = useQueryClient();
+  const upsertSecret = useRpc(upsertSecretRpc);
+  const deleteSecret = useRpc(deleteSecretRpc);
+  const listForges = useRpc(listForgeCredentialsRpc);
+  const updateForgeToken = useRpc(updateForgeTokenRpc);
+  const updateForgeSshKey = useRpc(updateForgeSshKeyRpc);
+  const query = useDevboxSecrets(host.id);
+  const forgesQueryKey = ["devbox-forge-credentials", host.id] as const;
+  const forgesQuery = useQuery({
+    queryKey: forgesQueryKey,
+    queryFn: () => listForges({}),
+    staleTime: 15_000,
+  });
+  const secrets = query.data?.secrets ?? [];
+  const forges = forgesQuery.data?.forges ?? [];
+
+  const [addOpen, setAddOpen] = useState(false);
+  const [nameInput, setNameInput] = useState("");
+  const [envInput, setEnvInput] = useState("");
+  const [hostsInput, setHostsInput] = useState("");
+  const [portInput, setPortInput] = useState("443");
+  const [descInput, setDescInput] = useState("");
+  const [valueInput, setValueInput] = useState("");
+  const [formErr, setFormErr] = useState<string | null>(null);
+  const [rotateTarget, setRotateTarget] = useState<SecretMetadata | null>(null);
+  const [rotateValue, setRotateValue] = useState("");
+  const [rotateErr, setRotateErr] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<SecretMetadata | null>(null);
+  const [forgeTokenTarget, setForgeTokenTarget] = useState<ForgeCredential | null>(null);
+  const [forgeTokenInput, setForgeTokenInput] = useState("");
+  const [forgeTokenErr, setForgeTokenErr] = useState<string | null>(null);
+  const [forgeKeyTarget, setForgeKeyTarget] = useState<ForgeCredential | null>(null);
+  const [forgeKeyInput, setForgeKeyInput] = useState("");
+  const [forgeKeyErr, setForgeKeyErr] = useState<string | null>(null);
+
+  const openAddModal = () => {
+    setNameInput("");
+    setEnvInput("");
+    setHostsInput("");
+    setPortInput("443");
+    setDescInput("");
+    setValueInput("");
+    setFormErr(null);
+    setAddOpen(true);
+  };
+
+  const openRotateModal = (sec: SecretMetadata) => {
+    setRotateTarget(sec);
+    setRotateValue("");
+    setRotateErr(null);
+  };
+
+  const addMut = useMutation({
+    mutationFn: () => upsertSecret({
+      name: nameInput.trim().toLowerCase(),
+      env: envInput.trim().toUpperCase(),
+      hosts: parseSecretHosts(hostsInput),
+      port: Number(portInput.trim() || "443"),
+      description: descInput.trim(),
+      value: valueInput,
+    }),
+    onSuccess: ({ secret }) => {
+      setAddOpen(false);
+      setValueInput("");
+      setFormErr(null);
+      toast.show(`Added secret ${secret.name}`, { variant: "success" });
+      void queryClient.invalidateQueries({ queryKey: secretsQueryKey(host.id) });
+      void queryClient.invalidateQueries({ queryKey: ["devbox-sandbox-status", host.id] });
+    },
+    onError: (err) => setFormErr(errMsg(err)),
+  });
+
+  const rotateMut = useMutation({
+    mutationFn: (sec: SecretMetadata) => upsertSecret({
+      name: sec.name,
+      env: sec.env,
+      hosts: sec.hosts,
+      port: sec.port,
+      description: sec.description,
+      value: rotateValue,
+    }),
+    onSuccess: ({ secret }) => {
+      setRotateTarget(null);
+      setRotateValue("");
+      setRotateErr(null);
+      toast.show(
+        secret.usedByCount > 0
+          ? `Rotated ${secret.name} (Sleep/Wake running VMs; sleeping VMs pick it up on Wake)`
+          : `Rotated ${secret.name}`,
+        { variant: "success" },
+      );
+      void queryClient.invalidateQueries({ queryKey: secretsQueryKey(host.id) });
+      void queryClient.invalidateQueries({ queryKey: ["devbox-sandbox-status", host.id] });
+    },
+    onError: (err) => setRotateErr(errMsg(err)),
+  });
+
+  const deleteMut = useMutation({
+    mutationFn: (name: string) => deleteSecret({ name }),
+    onSuccess: ({ deleted, affectedInstances }) => {
+      setDeleteTarget(null);
+      toast.show(
+        affectedInstances.length > 0
+          ? `Deleted ${deleted} (rebuild ${affectedInstances.length} workspace(s) to drop it)`
+          : `Deleted secret ${deleted}`,
+        { variant: "info" },
+      );
+      void queryClient.invalidateQueries({ queryKey: secretsQueryKey(host.id) });
+      void queryClient.invalidateQueries({ queryKey: ["devbox-sandbox-status", host.id] });
+    },
+    onError: (err) => toast.error(errMsg(err)),
+  });
+
+  const forgeTokenMut = useMutation({
+    mutationFn: (forge: ForgeCredential) => updateForgeToken({ forge: forge.name, token: forgeTokenInput }),
+    onSuccess: ({ name }, forge) => {
+      setForgeTokenTarget(null);
+      setForgeTokenInput("");
+      setForgeTokenErr(null);
+      toast.show(
+        forge.hasToken
+          ? `Updated ${name} API token (Sleep/Wake running VMs; sleeping VMs pick it up on Wake)`
+          : `Saved ${name} API token (Rebuild existing ${name} workspaces to attach $FORGE_TOKEN)`,
+        { variant: "success" },
+      );
+      void queryClient.invalidateQueries({ queryKey: forgesQueryKey });
+    },
+    onError: (err) => setForgeTokenErr(errMsg(err)),
+  });
+
+  const forgeKeyMut = useMutation({
+    mutationFn: (forge: ForgeCredential) => updateForgeSshKey({ forge: forge.name, privateKey: forgeKeyInput }),
+    onSuccess: ({ name }) => {
+      setForgeKeyTarget(null);
+      setForgeKeyInput("");
+      setForgeKeyErr(null);
+      toast.show(`Updated ${name} SSH key (takes effect on next Git fetch/push)`, { variant: "success" });
+      void queryClient.invalidateQueries({ queryKey: forgesQueryKey });
+    },
+    onError: (err) => setForgeKeyErr(errMsg(err)),
+  });
+
+  const submitAddForm = () => {
+    if (addMut.isPending) return;
+    const name = nameInput.trim().toLowerCase();
+    const nameErr = validateSecretName(name);
+    if (nameErr) { setFormErr(nameErr); return; }
+    if (secrets.some((s) => s.name === name)) {
+      setFormErr(`Secret '${name}' already exists. Rotate or delete it instead.`);
+      return;
+    }
+    const envErr = validateSecretEnv(envInput);
+    if (envErr) { setFormErr(envErr); return; }
+    const hosts = parseSecretHosts(hostsInput);
+    const hostErr = validateSecretHosts(hosts);
+    if (hostErr) { setFormErr(hostErr); return; }
+    const port = Number(portInput.trim() || "443");
+    if (!Number.isInteger(port) || port < 1 || port > 65535) { setFormErr("Port must be between 1 and 65535."); return; }
+    if (!valueInput) { setFormErr("Secret value is required."); return; }
+    if (/[\0\r\n]/.test(valueInput)) { setFormErr("Secret value must be a single line."); return; }
+    setFormErr(null);
+    addMut.mutate();
+  };
+
+  const submitRotate = () => {
+    if (rotateMut.isPending || !rotateTarget) return;
+    if (!rotateValue) { setRotateErr("New secret value is required."); return; }
+    if (/[\0\r\n]/.test(rotateValue)) { setRotateErr("Secret value must be a single line."); return; }
+    setRotateErr(null);
+    rotateMut.mutate(rotateTarget);
+  };
+
+  const submitForgeToken = () => {
+    if (forgeTokenMut.isPending || !forgeTokenTarget) return;
+    if (!forgeTokenInput) { setForgeTokenErr("Forge API token is required."); return; }
+    if (/[\0\r\n]/.test(forgeTokenInput)) { setForgeTokenErr("Forge API token must be a single line."); return; }
+    setForgeTokenErr(null);
+    forgeTokenMut.mutate(forgeTokenTarget);
+  };
+
+  const submitForgeKey = () => {
+    if (forgeKeyMut.isPending || !forgeKeyTarget) return;
+    if (!forgeKeyInput.trim()) { setForgeKeyErr("SSH private key is required."); return; }
+    setForgeKeyErr(null);
+    forgeKeyMut.mutate(forgeKeyTarget);
+  };
+
+  const pad = layout.compact ? 14 : 24;
+  const busy = addMut.isPending || rotateMut.isPending || deleteMut.isPending || forgeTokenMut.isPending || forgeKeyMut.isPending;
+
+  return (
+    <View style={{ flex: 1, backgroundColor: c.surface0 }}>
+      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: pad, gap: 16 }}>
+        <View style={{ flexDirection: layout.compact ? "column" : "row", justifyContent: "space-between", alignItems: layout.compact ? "stretch" : "center", gap: 12 }}>
+          <View style={{ gap: 2 }}>
+            <Text style={{ color: c.foreground, fontSize: 15, fontWeight: "600" }}>
+              Custom API secrets{secrets.length > 0 ? ` (${secrets.length})` : ""}
+            </Text>
+            <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
+              Host-proxied HTTPS tokens, opt-in per workspace under Network.
+            </Text>
+          </View>
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: layout.compact ? "flex-end" : "flex-start", gap: 8 }}>
+            <PillButton c={c} icon="Plus" label="Add secret" variant="surface" disabled={busy} onPress={openAddModal} />
+          </View>
+        </View>
+
+        {query.isLoading ? (
+          <View style={{ borderColor: c.border, borderWidth: 1, borderRadius: 12, padding: 24, alignItems: "center" }}>
+            <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>Loading secrets…</Text>
+          </View>
+        ) : query.isError ? (
+          <View style={{ borderColor: c.statusDanger, borderWidth: 1, borderRadius: 12, padding: 24, alignItems: "center", gap: 10 }}>
+            <Text style={{ color: c.statusDanger, fontSize: 13, textAlign: "center" }}>
+              Could not load custom API secrets: {errMsg(query.error)}
+            </Text>
+            <PillButton c={c} icon="RefreshCw" label="Retry" variant="surface" size="xs" onPress={() => void query.refetch()} />
+          </View>
+        ) : secrets.length === 0 ? (
+          <View style={{ borderColor: c.border, borderWidth: 1, borderRadius: 12, padding: 32, alignItems: "center", gap: 10 }}>
+            <Icon name="KeyRound" size={24} color={c.foregroundMuted} />
+            <Text style={{ color: c.foreground, fontSize: 14, fontWeight: "600" }}>No custom API secrets configured</Text>
+            <Text style={{ color: c.foregroundMuted, fontSize: 13, textAlign: "center" }}>
+              Write-only under devbox, never exposed inside microVMs.
+            </Text>
+            <PillButton c={c} icon="Plus" label="Add secret" variant="surface" disabled={busy} onPress={openAddModal} />
+          </View>
+        ) : (
+          <View style={{ gap: 10 }}>
+            {secrets.map((sec) => (
+              <View
+                key={sec.name}
+                style={{
+                  backgroundColor: c.surface0,
+                  borderColor: c.border,
+                  borderWidth: 1,
+                  borderRadius: 12,
+                  paddingHorizontal: 16,
+                  paddingVertical: 14,
+                  flexDirection: layout.compact ? "column" : "row",
+                  alignItems: layout.compact ? "stretch" : "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                }}
+              >
+                <View style={{ flex: 1, flexDirection: "row", alignItems: "flex-start", gap: 12 }}>
+                  <View style={{ paddingTop: 2 }}>
+                    <Icon name="KeyRound" size={16} color={c.foregroundMuted} />
+                  </View>
+                  <View style={{ flex: 1, gap: 3 }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                      <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 14, fontWeight: "600" }}>{sec.name}</Text>
+                      <View style={{ backgroundColor: c.surface1, borderColor: c.border, borderWidth: 1, borderRadius: 999, paddingHorizontal: 8, paddingVertical: 2 }}>
+                        <Text style={{ color: c.statusSuccess, fontSize: 11, fontWeight: "500" }}>{sec.env}</Text>
+                      </View>
+                    </View>
+                    <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 13 }}>
+                      {sec.hosts.map((h) => (sec.port !== 443 ? `${h}:${sec.port}` : h)).join(", ")}
+                    </Text>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                      {sec.description ? (
+                        <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 12, flexShrink: 1 }}>
+                          {sec.description}
+                        </Text>
+                      ) : null}
+                      <Text style={{ color: c.foregroundMuted, fontSize: 11, opacity: 0.75, flexShrink: 0 }}>
+                        {sec.usedByCount > 0 ? `${sec.usedByCount} workspace${sec.usedByCount === 1 ? "" : "s"}` : "Unused"}
+                      </Text>
+                    </View>
+                  </View>
+                </View>
+
+                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: layout.compact ? "flex-end" : "flex-start", gap: 8 }}>
+                  <PillButton c={c} icon="RefreshCw" label="Rotate" variant="surface" size="xs" disabled={busy} onPress={() => openRotateModal(sec)} />
+                  <PillButton c={c} icon="Trash2" variant="outline" accessibilityLabel={`Delete ${sec.name}`} disabled={busy} onPress={() => setDeleteTarget(sec)} />
+                </View>
+              </View>
+            ))}
+          </View>
+        )}
+
+        {forgesQuery.isError || forges.length > 0 ? (
+          <View style={{ gap: 12, marginTop: 8 }}>
+            <View style={{ height: 1, backgroundColor: c.border }} />
+            <View style={{ gap: 2 }}>
+              <Text style={{ color: c.foreground, fontSize: 15, fontWeight: "600" }}>
+                Forge credentials{forges.length > 0 ? ` (${forges.length})` : ""}
+              </Text>
+              <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
+                Git SSH keys and $FORGE_TOKEN, auto-applied to matching forge workspaces.
+              </Text>
+            </View>
+            {forgesQuery.isError ? (
+              <View style={{ borderColor: c.statusDanger, borderWidth: 1, borderRadius: 12, padding: 18, alignItems: "center", gap: 8 }}>
+                <Text style={{ color: c.statusDanger, fontSize: 13, textAlign: "center" }}>
+                  Could not load forge credentials: {errMsg(forgesQuery.error)}
+                </Text>
+                <PillButton c={c} icon="RefreshCw" label="Retry" variant="surface" size="xs" onPress={() => void forgesQuery.refetch()} />
+              </View>
+            ) : (
+              <View style={{ gap: 10 }}>
+                {forges.map((forge) => {
+                  const hostsLabel = [
+                    forge.port !== 22 ? `${forge.host}:${forge.port}` : forge.host,
+                    ...forge.apiHosts,
+                  ].join(", ");
+                  return (
+                    <View
+                      key={forge.name}
+                      style={{
+                        backgroundColor: c.surface0,
+                        borderColor: c.border,
+                        borderWidth: 1,
+                        borderRadius: 12,
+                        paddingHorizontal: 16,
+                        paddingVertical: 14,
+                        flexDirection: layout.compact ? "column" : "row",
+                        alignItems: layout.compact ? "stretch" : "center",
+                        justifyContent: "space-between",
+                        gap: 12,
+                      }}
+                    >
+                      <View style={{ flex: 1, flexDirection: "row", alignItems: "flex-start", gap: 12 }}>
+                        <View style={{ paddingTop: 2 }}>
+                          <Icon name="GitBranch" size={16} color={c.foregroundMuted} />
+                        </View>
+                        <View style={{ flex: 1, gap: 4 }}>
+                          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                            <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 14, fontWeight: "600" }}>{forgeLabel(forge.name)}</Text>
+                            <View style={{ backgroundColor: c.surface1, borderColor: c.border, borderWidth: 1, borderRadius: 999, paddingHorizontal: 8, paddingVertical: 2 }}>
+                              <Text style={{ color: forge.hasSshKey ? c.statusSuccess : (c.statusWarning ?? c.accent), fontSize: 11, fontWeight: "500" }}>
+                                {forge.hasSshKey ? "SSH" : "No SSH key"}
+                              </Text>
+                            </View>
+                            <View style={{ backgroundColor: c.surface1, borderColor: c.border, borderWidth: 1, borderRadius: 999, paddingHorizontal: 8, paddingVertical: 2 }}>
+                              <Text style={{ color: forge.hasToken ? c.statusSuccess : c.foregroundMuted, fontSize: 11, fontWeight: "500" }}>
+                                {forge.hasToken ? "API token" : "No API token"}
+                              </Text>
+                            </View>
+                          </View>
+                          <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 13 }}>{hostsLabel}</Text>
+                        </View>
+                      </View>
+
+                      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", justifyContent: layout.compact ? "flex-end" : "flex-start", gap: 8 }}>
+                        {forge.sshPublicKey ? (
+                          <PillButton
+                            c={c}
+                            icon="Copy"
+                            variant="outline"
+                            size="xs"
+                            accessibilityLabel={`Copy ${forge.name} SSH public key`}
+                            disabled={busy}
+                            onPress={() => {
+                              void copyText(forge.sshPublicKey);
+                              toast.show(`Copied ${forge.name} SSH public key`, { variant: "success" });
+                            }}
+                          />
+                        ) : null}
+                        <PillButton
+                          c={c}
+                          icon="KeyRound"
+                          label="SSH key"
+                          variant="surface"
+                          size="xs"
+                          disabled={busy}
+                          onPress={() => { setForgeKeyTarget(forge); setForgeKeyInput(""); setForgeKeyErr(null); }}
+                        />
+                        <PillButton
+                          c={c}
+                          icon="RefreshCw"
+                          label="API token"
+                          variant="surface"
+                          size="xs"
+                          disabled={busy}
+                          onPress={() => { setForgeTokenTarget(forge); setForgeTokenInput(""); setForgeTokenErr(null); }}
+                        />
+                      </View>
+                    </View>
+                  );
+                })}
+              </View>
+            )}
+          </View>
+        ) : null}
+      </ScrollView>
+
+      <Modal
+        title="Add API secret"
+        open={addOpen}
+        onOpenChange={(next) => { if (!addMut.isPending) { setAddOpen(next); if (!next) { setFormErr(null); setValueInput(""); } } }}
+      >
+        <Modal.Content>
+          <View style={{ gap: 12 }}>
+            <View style={{ gap: 4 }}>
+              <Text style={{ color: c.foreground, fontSize: 12, fontWeight: "500" }}>Name (slug)</Text>
+              <TextInput
+                value={nameInput}
+                onChangeText={(t) => { setNameInput(t); if (formErr) setFormErr(null); }}
+                placeholder="proxmox-ro"
+                placeholderTextColor={c.foregroundMuted}
+                autoCapitalize="none"
+                autoCorrect={false}
+                editable={!addMut.isPending}
+                style={textInputStyle(c, 13)}
+              />
+            </View>
+
+            <View style={{ flexDirection: layout.compact ? "column" : "row", gap: 10 }}>
+              <View style={{ flex: 2, gap: 4 }}>
+                <Text style={{ color: c.foreground, fontSize: 12, fontWeight: "500" }}>Env variable</Text>
+                <TextInput
+                  value={envInput}
+                  onChangeText={(t) => { setEnvInput(t.toUpperCase()); if (formErr) setFormErr(null); }}
+                  placeholder="PROXMOX_API_TOKEN"
+                  placeholderTextColor={c.foregroundMuted}
+                  autoCapitalize="characters"
+                  autoCorrect={false}
+                  editable={!addMut.isPending}
+                  style={textInputStyle(c, 13)}
+                />
+              </View>
+              <View style={{ flex: 1, gap: 4 }}>
+                <Text style={{ color: c.foreground, fontSize: 12, fontWeight: "500" }}>HTTPS port</Text>
+                <TextInput
+                  value={portInput}
+                  onChangeText={(t) => { setPortInput(t); if (formErr) setFormErr(null); }}
+                  placeholder="443"
+                  placeholderTextColor={c.foregroundMuted}
+                  keyboardType="numeric"
+                  editable={!addMut.isPending}
+                  style={textInputStyle(c, 13)}
+                />
+              </View>
+            </View>
+
+            <View style={{ gap: 4 }}>
+              <Text style={{ color: c.foreground, fontSize: 12, fontWeight: "500" }}>Allowed hosts (domain or IPv4)</Text>
+              <TextInput
+                value={hostsInput}
+                onChangeText={(t) => { setHostsInput(t); if (formErr) setFormErr(null); }}
+                placeholder="pve.infra.local, api.stripe.com"
+                placeholderTextColor={c.foregroundMuted}
+                autoCapitalize="none"
+                autoCorrect={false}
+                editable={!addMut.isPending}
+                style={textInputStyle(c, 13)}
+              />
+            </View>
+
+            <View style={{ gap: 4 }}>
+              <Text style={{ color: c.foreground, fontSize: 12, fontWeight: "500" }}>Secret value</Text>
+              <TextInput
+                value={valueInput}
+                onChangeText={(t) => { setValueInput(t); if (formErr) setFormErr(null); }}
+                placeholder="Paste API token or key"
+                placeholderTextColor={c.foregroundMuted}
+                autoCapitalize="none"
+                autoCorrect={false}
+                secureTextEntry
+                editable={!addMut.isPending}
+                style={textInputStyle(c, 13)}
+              />
+            </View>
+
+            <View style={{ gap: 4 }}>
+              <Text style={{ color: c.foreground, fontSize: 12, fontWeight: "500" }}>Description (optional, visible to Bots & Full Access)</Text>
+              <TextInput
+                value={descInput}
+                onChangeText={(t) => { setDescInput(t); if (formErr) setFormErr(null); }}
+                placeholder="Proxmox VE API (read-only)"
+                placeholderTextColor={c.foregroundMuted}
+                editable={!addMut.isPending}
+                style={textInputStyle(c, 13)}
+              />
+            </View>
+
+            <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>
+              Write-only under devbox, injected in HTTPS headers outside microVMs.
+            </Text>
+
+            {formErr ? (
+              <View style={cardStyle(c, c.statusDanger)}>
+                <Text style={{ color: c.statusDanger, fontSize: 12 }}>{formErr}</Text>
+              </View>
+            ) : null}
+
+            <View style={{ flexDirection: "row", gap: 10, marginTop: 4 }}>
+              <PillButton c={c} label="Cancel" variant="secondary" size="md" flex disabled={addMut.isPending} onPress={() => { setAddOpen(false); setFormErr(null); setValueInput(""); }} />
+              <PillButton c={c} label={addMut.isPending ? "Saving…" : "Add secret"} variant="primary" size="md" flex disabled={addMut.isPending} onPress={submitAddForm} />
+            </View>
+          </View>
+        </Modal.Content>
+      </Modal>
+
+      <Modal
+        title={rotateTarget ? `Rotate ${rotateTarget.name}` : "Rotate secret"}
+        open={rotateTarget !== null}
+        onOpenChange={(next) => { if (!rotateMut.isPending && !next) { setRotateTarget(null); setRotateValue(""); setRotateErr(null); } }}
+      >
+        <Modal.Content>
+          <View style={{ gap: 12 }}>
+            {rotateTarget ? (
+              <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                <View style={{ backgroundColor: c.surface1, borderColor: c.border, borderWidth: 1, borderRadius: 999, paddingHorizontal: 8, paddingVertical: 2 }}>
+                  <Text style={{ color: c.statusSuccess, fontSize: 11, fontWeight: "500" }}>{rotateTarget.env}</Text>
+                </View>
+                <Text style={{ color: c.foregroundMuted, fontSize: 12, flexShrink: 1 }}>
+                  {rotateTarget.hosts.map((h) => (rotateTarget.port !== 443 ? `${h}:${rotateTarget.port}` : h)).join(", ")}
+                </Text>
+              </View>
+            ) : null}
+            <View style={{ gap: 8 }}>
+              <Text style={{ color: c.foreground, fontSize: 12, fontWeight: "500" }}>New secret value</Text>
+              <TextInput
+                value={rotateValue}
+                onChangeText={(t) => { setRotateValue(t); if (rotateErr) setRotateErr(null); }}
+                placeholder="Paste new API token or key"
+                placeholderTextColor={c.foregroundMuted}
+                autoCapitalize="none"
+                autoCorrect={false}
+                secureTextEntry
+                editable={!rotateMut.isPending}
+                style={textInputStyle(c, 13)}
+              />
+            </View>
+            <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>
+              Sleep & Wake running workspaces to apply.
+            </Text>
+            {rotateErr ? (
+              <View style={cardStyle(c, c.statusDanger)}>
+                <Text style={{ color: c.statusDanger, fontSize: 12 }}>{rotateErr}</Text>
+              </View>
+            ) : null}
+            <View style={{ flexDirection: "row", gap: 10, marginTop: 4 }}>
+              <PillButton c={c} label="Cancel" variant="secondary" size="md" flex disabled={rotateMut.isPending} onPress={() => { setRotateTarget(null); setRotateValue(""); setRotateErr(null); }} />
+              <PillButton c={c} label={rotateMut.isPending ? "Rotating…" : "Rotate value"} variant="primary" size="md" flex disabled={rotateMut.isPending} onPress={submitRotate} />
+            </View>
+          </View>
+        </Modal.Content>
+      </Modal>
+
+      <Modal title="Delete secret" open={deleteTarget !== null} onOpenChange={(next) => { if (!deleteMut.isPending && !next) setDeleteTarget(null); }}>
+        <Modal.Content>
+          <View style={{ gap: 14 }}>
+            <Text style={{ color: c.foreground, fontSize: 14 }}>
+              Delete secret <Text style={{ fontWeight: "600" }}>{deleteTarget?.name}</Text> ({deleteTarget?.env})?
+            </Text>
+            <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>
+              {deleteTarget && deleteTarget.usedByCount > 0
+                ? `Used by ${deleteTarget.usedByCount} workspace${deleteTarget.usedByCount === 1 ? "" : "s"}.\nStopped workspaces must be rebuilt before waking.`
+                : "Permanently removed from devbox."}
+            </Text>
+            <View style={{ flexDirection: "row", gap: 10, marginTop: 4 }}>
+              <PillButton c={c} label="Cancel" variant="secondary" size="md" flex disabled={deleteMut.isPending} onPress={() => setDeleteTarget(null)} />
+              <PillButton c={c} label={deleteMut.isPending ? "Deleting…" : "Delete secret"} variant="danger" size="md" flex disabled={deleteMut.isPending || !deleteTarget} onPress={() => deleteTarget && deleteMut.mutate(deleteTarget.name)} />
+            </View>
+          </View>
+        </Modal.Content>
+      </Modal>
+
+      <Modal
+        title={forgeTokenTarget ? `Update ${forgeLabel(forgeTokenTarget.name)} API token` : "Update forge API token"}
+        open={forgeTokenTarget !== null}
+        onOpenChange={(next) => { if (!forgeTokenMut.isPending && !next) { setForgeTokenTarget(null); setForgeTokenInput(""); setForgeTokenErr(null); } }}
+      >
+        <Modal.Content>
+          <View style={{ gap: 12 }}>
+            {forgeTokenTarget ? (
+              <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                <View style={{ backgroundColor: c.surface1, borderColor: c.border, borderWidth: 1, borderRadius: 999, paddingHorizontal: 8, paddingVertical: 2 }}>
+                  <Text style={{ color: c.statusSuccess, fontSize: 11, fontWeight: "500" }}>FORGE_TOKEN</Text>
+                </View>
+                <Text style={{ color: c.foregroundMuted, fontSize: 12, flexShrink: 1 }}>
+                  {[forgeTokenTarget.host, ...forgeTokenTarget.apiHosts].join(", ")}
+                </Text>
+              </View>
+            ) : null}
+            <View style={{ gap: 8 }}>
+              <Text style={{ color: c.foreground, fontSize: 12, fontWeight: "500" }}>API token</Text>
+              <TextInput
+                value={forgeTokenInput}
+                onChangeText={(t) => { setForgeTokenInput(t); if (forgeTokenErr) setForgeTokenErr(null); }}
+                placeholder="Paste forge API token"
+                placeholderTextColor={c.foregroundMuted}
+                autoCapitalize="none"
+                autoCorrect={false}
+                secureTextEntry
+                editable={!forgeTokenMut.isPending}
+                style={textInputStyle(c, 13)}
+              />
+            </View>
+            <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>
+              {"Write-only under devbox.\nSleep & Wake running workspaces to apply (or Rebuild if none was set)."}
+            </Text>
+            {forgeTokenErr ? (
+              <View style={cardStyle(c, c.statusDanger)}>
+                <Text style={{ color: c.statusDanger, fontSize: 12 }}>{forgeTokenErr}</Text>
+              </View>
+            ) : null}
+            <View style={{ flexDirection: "row", gap: 10, marginTop: 4 }}>
+              <PillButton c={c} label="Cancel" variant="secondary" size="md" flex disabled={forgeTokenMut.isPending} onPress={() => { setForgeTokenTarget(null); setForgeTokenInput(""); setForgeTokenErr(null); }} />
+              <PillButton c={c} label={forgeTokenMut.isPending ? "Saving…" : "Update token"} variant="primary" size="md" flex disabled={forgeTokenMut.isPending} onPress={submitForgeToken} />
+            </View>
+          </View>
+        </Modal.Content>
+      </Modal>
+
+      <Modal
+        title={forgeKeyTarget ? `Update ${forgeLabel(forgeKeyTarget.name)} SSH key` : "Update forge SSH key"}
+        open={forgeKeyTarget !== null}
+        onOpenChange={(next) => { if (!forgeKeyMut.isPending && !next) { setForgeKeyTarget(null); setForgeKeyInput(""); setForgeKeyErr(null); } }}
+      >
+        <Modal.Content>
+          <View style={{ gap: 12 }}>
+            {forgeKeyTarget ? (
+              <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
+                {`${forgeKeyTarget.sshUser}@${forgeKeyTarget.host}${forgeKeyTarget.port !== 22 ? `:${forgeKeyTarget.port}` : ""}`}
+              </Text>
+            ) : null}
+            <View style={{ gap: 8 }}>
+              <Text style={{ color: c.foreground, fontSize: 12, fontWeight: "500" }}>OpenSSH private key (unencrypted)</Text>
+              <TextInput
+                value={forgeKeyInput}
+                onChangeText={(t) => { setForgeKeyInput(t); if (forgeKeyErr) setForgeKeyErr(null); }}
+                placeholder={"-----BEGIN OPENSSH PRIVATE KEY-----\n...\n-----END OPENSSH PRIVATE KEY-----"}
+                placeholderTextColor={c.foregroundMuted}
+                autoCapitalize="none"
+                autoCorrect={false}
+                multiline
+                numberOfLines={6}
+                textAlignVertical="top"
+                editable={!forgeKeyMut.isPending}
+                style={{ ...textInputStyle(c, 12), minHeight: 112 }}
+              />
+            </View>
+            <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>
+              {"Write-only under git-broker, active on next Git fetch/push.\nRegister the matching public key on the forge."}
+            </Text>
+            {forgeKeyErr ? (
+              <View style={cardStyle(c, c.statusDanger)}>
+                <Text style={{ color: c.statusDanger, fontSize: 12 }}>{forgeKeyErr}</Text>
+              </View>
+            ) : null}
+            <View style={{ flexDirection: "row", gap: 10, marginTop: 4 }}>
+              <PillButton c={c} label="Cancel" variant="secondary" size="md" flex disabled={forgeKeyMut.isPending} onPress={() => { setForgeKeyTarget(null); setForgeKeyInput(""); setForgeKeyErr(null); }} />
+              <PillButton c={c} label={forgeKeyMut.isPending ? "Saving…" : "Update SSH key"} variant="primary" size="md" flex disabled={forgeKeyMut.isPending} onPress={submitForgeKey} />
+            </View>
+          </View>
+        </Modal.Content>
+      </Modal>
+    </View>
   );
 }
 
@@ -1678,11 +2681,14 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
     refetchInterval: (q) => (q.state.data?.sandbox?.rebuild?.status === "running" ? 2_000 : false),
   });
   const sandbox = query.data?.sandbox ?? null;
+  const secretsQuery = useDevboxSecrets(host.id);
+  const availableSecrets = secretsQuery.data?.secrets ?? [];
 
   const [selectedMemGb, setSelectedMemGb] = useState<number | null>(null);
   const [internetDraft, setInternetDraft] = useState<InternetPolicy>("allow");
   const [lanDraft, setLanDraft] = useState("");
   const [forgeDraft, setForgeDraft] = useState(true);
+  const [secretsDraft, setSecretsDraft] = useState<string[]>([]);
   const [lanErr, setLanErr] = useState<string | null>(null);
   const [editingMem, setEditingMem] = useState(false);
   const [editingNet, setEditingNet] = useState(false);
@@ -1696,8 +2702,9 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
     setInternetDraft(sandbox.internet);
     setLanDraft(sandbox.lanAllow.join(", "));
     setForgeDraft(sandbox.forgeAccess);
+    setSecretsDraft(sandbox.secrets);
     setLanErr(null);
-  }, [sandbox?.instance, sandbox?.memoryMb, sandbox?.internet, sandbox?.forgeAccess, sandbox?.lanAllow.join(",")]);
+  }, [sandbox?.instance, sandbox?.memoryMb, sandbox?.internet, sandbox?.forgeAccess, sandbox?.lanAllow.join(","), sandbox?.secrets.join(",")]);
 
   const rebuildState = sandbox?.rebuild;
   const isServerRebuilding = rebuildState?.status === "running";
@@ -1736,12 +2743,13 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
   }, [isServerRebuilding, rebuildState?.startedAt]);
 
   const rebuildMut = useMutation({
-    mutationFn: (payload: { memoryGb?: number; lanAllow?: string[]; internet?: InternetPolicy; forgeAccess?: boolean }) =>
+    mutationFn: (payload: { memoryGb?: number; lanAllow?: string[]; secrets?: string[]; internet?: InternetPolicy; forgeAccess?: boolean }) =>
       rebuildSandbox({ workspaceId, ...payload }),
     onSuccess: (res, vars) => {
       const changed =
         vars.memoryGb !== undefined
         || vars.lanAllow !== undefined
+        || vars.secrets !== undefined
         || vars.internet !== undefined
         || vars.forgeAccess !== undefined;
       if (res.sandbox.rebuild?.status === "running") {
@@ -1808,10 +2816,11 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
   const internetChanged = internetDraft !== sandbox.internet;
   const lanChanged = showLan && !sameRules(parsedLan, sandbox.lanAllow);
   const forgeChanged = sandbox.hasForge && forgeDraft !== sandbox.forgeAccess;
-  const netChanged = internetChanged || lanChanged || forgeChanged;
+  const secretsChanged = !sameRules(secretsDraft, sandbox.secrets);
+  const netChanged = internetChanged || lanChanged || forgeChanged || secretsChanged;
   const lanBlockedByPolicy = !LAN_ENABLED && parsedLan.length > 0;
   const hasChanges = memChanged || netChanged;
-  const netSummary = formatNetworkSummary(internetDraft, showLan ? parsedLan : [], forgeDraft, sandbox.hasForge);
+  const netSummary = formatNetworkSummary(internetDraft, showLan ? parsedLan : [], forgeDraft, sandbox.hasForge, false, secretsDraft.length);
   const modeLabel = sandbox.mode === "full" ? "FULL" : sandbox.mode === "bot" ? "BOT" : "WORKER";
   const currentImageInfo = [shortDate(sandbox.imageBuilt), shortDigest(sandbox.imageDigest)].filter(Boolean).join(" · ");
   const latestImageInfo = [shortDate(sandbox.latestImageBuilt), shortDigest(sandbox.latestImageDigest)].filter(Boolean).join(" · ");
@@ -1850,11 +2859,14 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
     }
     setLanErr(null);
     resetActionErrors();
+    const availableNames = new Set(availableSecrets.map((s) => s.name));
+    const finalSecrets = secretsQuery.isSuccess ? secretsDraft.filter((n) => availableNames.has(n)) : secretsDraft;
     rebuildMut.mutate({
       ...(memChanged ? { memoryGb: effectiveMemGb } : {}),
       ...(internetChanged ? { internet: internetDraft } : {}),
       ...(lanChanged ? { lanAllow: parsedLan } : {}),
       ...(forgeChanged ? { forgeAccess: forgeDraft } : {}),
+      ...(secretsChanged ? { secrets: finalSecrets } : {}),
     });
   };
 
@@ -1911,51 +2923,19 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
             }}
           />
           {sandbox.mode !== "bot" ? (
-            <Pressable
-              accessibilityRole="switch"
-              accessibilityLabel="Keep alive"
-              accessibilityState={{ checked: sandbox.keepAlive }}
-              hitSlop={6}
+            <CompactSwitch
+              c={c}
+              label="Keep alive"
+              icon="Coffee"
+              iconTint={sandbox.keepAlive ? yellow : c.foregroundMuted}
+              value={sandbox.keepAlive}
               disabled={isPowerBusy}
-              onPress={() => {
+              onValueChange={(next) => {
                 if (isBusy) return;
                 resetActionErrors();
-                keepAliveMut.mutate(!sandbox.keepAlive);
+                keepAliveMut.mutate(next);
               }}
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 6,
-                opacity: isPowerBusy ? 0.45 : 1,
-              }}
-            >
-              <Icon name="Coffee" size={13} color={sandbox.keepAlive ? yellow : c.foregroundMuted} />
-              <Text style={{ color: sandbox.keepAlive ? c.foreground : c.foregroundMuted, fontSize: 12, fontWeight: "500" }}>
-                Keep alive
-              </Text>
-              <View
-                style={{
-                  width: 32,
-                  height: 18,
-                  borderRadius: 999,
-                  padding: 2,
-                  justifyContent: "center",
-                  backgroundColor: sandbox.keepAlive ? c.accent : c.surface2,
-                  borderWidth: 1,
-                  borderColor: sandbox.keepAlive ? c.accent : c.border,
-                }}
-              >
-                <View
-                  style={{
-                    width: 12,
-                    height: 12,
-                    borderRadius: 999,
-                    backgroundColor: sandbox.keepAlive ? c.accentForeground : c.foregroundMuted,
-                    alignSelf: sandbox.keepAlive ? "flex-end" : "flex-start",
-                  }}
-                />
-              </View>
-            </Pressable>
+            />
           ) : null}
         </View>
 
@@ -2067,12 +3047,17 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
               lanErr={lanErr}
               forgeAccess={forgeDraft}
               hasForge={sandbox.hasForge}
+              availableSecrets={availableSecrets}
+              selectedSecrets={secretsDraft}
+              secretsLoaded={secretsQuery.isSuccess}
+              secretsError={secretsQuery.isError}
               disabled={isRebuilding}
               mobile={layout.compact || layout.platform !== "web"}
               onInternetChange={(next) => { dirtyRef.current = true; setInternetDraft(next); }}
               onLanChange={setLanValue}
               onLanSubmit={closeNetEditor}
               onForgeChange={(next) => { dirtyRef.current = true; setForgeDraft(next); }}
+              onSecretsChange={(next) => { dirtyRef.current = true; setSecretsDraft(next); }}
             />
           ) : null}
         </View>
@@ -2118,11 +3103,13 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
 export default function contribute(client: PluginClientContext) {
   const disposers = [
     client.addNewWorkspaceItem({ id: "sandbox-controls", Component: SandboxControlsField }),
-    ...(LAN_ENABLED ? [client.addChatFooterItem({ id: "lan-approval", Component: LanApprovalFooter })] : []),
+    client.addChatFooterItem({ id: "workspace-approval", Component: WorkspaceApprovalFooter }),
     client.addComposerItem({ id: "ask-questions", Component: AskQuestionsToggle }),
     client.addWorkspaceRowBadgeItem({ id: "sandbox-profile-badge", title: "Sandbox profile", icon: "Shield", Component: SandboxProfileBadge }),
     client.addScreen({ id: "projects", title: "Projects", Component: ProjectsScreen }),
     client.addSidebarFooterItem({ id: "projects", title: "Projects", Component: ProjectsSidebarItem }),
+    client.addScreen({ id: "secrets", title: "Secrets", Component: SecretsScreen }),
+    client.addSidebarFooterItem({ id: "secrets", title: "Secrets", Component: SecretsSidebarItem }),
   ];
 
   const headerButtons = new Map<string, { ports?: { remove(): void }; sandbox?: { remove(): void } }>();

@@ -1,5 +1,5 @@
 ---
-# Separate UID from paseo: owns /dev/kvm, msb, clones, and /etc/devbox/*.token.
+# Separate UID from paseo: owns /dev/kvm, msb, clones, and /var/lib/devbox/secrets/.
 sandbox_user_name: devbox
 sandbox_user_shared_group: devbox-paseo
 sandbox_user_orchestrator_name: "{{ dev_name }}"

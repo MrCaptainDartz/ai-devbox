@@ -3,7 +3,7 @@
 
 # Orchestrator account (Paseo daemon + plugin); holds no secrets and no /dev/kvm access.
 dev_name: "paseo"
-# Sandbox account (msb microVMs, /dev/kvm, /etc/devbox/*.token).
+# Sandbox account (msb microVMs, /dev/kvm, /var/lib/devbox/secrets/).
 sandbox_user_name: "devbox"
 dev_ssh_keys: []
 ssh_allow_tcp_forwarding: false
@@ -112,3 +112,14 @@ inference_gateway_log_prompts: false
 git_broker_enabled: true
 git_broker_ssh_port: 2222
 git_broker_forges: []
+
+# Optional custom API secrets kickstart (msb --secret; pre-populated/overwritten on Ansible run,
+# and also addable, rotatable, or deletable from the Paseo Secrets UI).
+# Entries: { name, env, hosts, port (default 443), value_src, description }.
+devbox_workspace_secrets: []
+#  - name: proxmox-ro
+#    env: PROXMOX_API_TOKEN
+#    hosts: ["pve.infra.local"]
+#    port: 8006
+#    value_src: "~/.secrets/proxmox-ro.token"
+#    description: "Proxmox VE API (read-only)"

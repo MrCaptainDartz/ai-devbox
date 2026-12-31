@@ -13,11 +13,12 @@ import { registerOllamaUsageSource } from "./server/ollama-usage";
 import { WORKER_MEMORY_DEFAULT_GB, WORKER_MEMORY_PRESETS_GB } from "./shared/config";
 import { branchNameFromRef, sanitizeBranchName } from "./shared/git";
 import {
-  listLanRequestsRpc,
+  listWorkspaceApprovalsRpc,
   normalizeLanRules,
-  resolveLanRequestRpc,
+  resolveWorkspaceApprovalRpc,
   validateLanRules,
-  type LanApprovalRequest,
+  type ApprovalSecretPreview,
+  type WorkspaceApprovalRequest,
 } from "./shared/lan";
 import { listPortsRpc, startPortForwardRpc, stopPortForwardRpc, type PortForward } from "./shared/ports";
 import {
@@ -29,6 +30,22 @@ import {
   type SandboxRebuildState,
   type SandboxStatus,
 } from "./shared/sandbox";
+import {
+  deleteSecretRpc,
+  formatSecretEndpoint,
+  listForgeCredentialsRpc,
+  listSecretsRpc,
+  MAX_WORKSPACE_SECRETS,
+  SECRET_NAME_RE,
+  updateForgeSshKeyRpc,
+  updateForgeTokenRpc,
+  upsertSecretRpc,
+  validateSecretEnv,
+  validateSecretHosts,
+  validateSecretName,
+  type ForgeCredential,
+  type SecretMetadata,
+} from "./shared/secrets";
 import {
   deleteProjectRpc,
   FORGE_RE,
@@ -95,6 +112,7 @@ interface SandboxRecord {
   branch: string;
   memoryMb?: number;
   lanAllow?: string[];
+  secrets?: string[];
   internet?: InternetPolicy;
   forgeAccess?: boolean;
   keepAlive?: boolean;
@@ -117,12 +135,12 @@ interface ProjectEntry { projectId?: string; id?: string; projectRootPath?: stri
 const projectEntryPath = (p: ProjectEntry): string | undefined => p.projectRootPath ?? p.rootPath ?? p.directory ?? p.path ?? p.cwd;
 interface WorkspaceEntry { id?: string; workspaceId?: string; workspaceDirectory?: string; directory?: string; cwd?: string; path?: string; }
 interface SyncResult { project: string; ok: boolean; sha?: string; error?: string; }
-interface PendingLanRequest extends LanApprovalRequest {
-  resolve: (decision: { approved: boolean; lanAllow?: string[]; reason?: string }) => void;
+interface PendingApprovalRequest extends WorkspaceApprovalRequest {
+  resolve: (decision: { approved: boolean; lanAllow?: string[]; secrets?: string[]; reason?: string }) => void;
 }
 interface ActivePortForward extends PortForward { proc: ChildProcess; closeTls?: () => void; }
 
-const pendingLanRequests = new Map<string, PendingLanRequest>();
+const pendingApprovalRequests = new Map<string, PendingApprovalRequest>();
 const activePortForwards = new Map<string, ActivePortForward>();
 const reservedForwardPorts = new Set<number>();
 const rebuildJobs = new Map<string, SandboxRebuildState>();
@@ -210,6 +228,16 @@ function findSandboxForPath(targetPath: string | null | undefined): SandboxRecor
   }) ?? null;
 }
 
+function formatHelperError(stderr: string, fallback: unknown): Error {
+  const detail = stderr
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l && !/^devbox-workspace:\s*rolling back\b/.test(l))
+    .pop()
+    ?.replace(/^(?:devbox-workspace|devbox-relay-key):\s*/, "");
+  return new Error(detail || errMsg(fallback));
+}
+
 async function runHelper(args: string[], timeoutMs = 25_000): Promise<string> {
   try {
     const { stdout } = await execFileAsync("sudo", ["-n", "-u", SANDBOX_USER, HELPER_BIN, ...args], {
@@ -219,14 +247,132 @@ async function runHelper(args: string[], timeoutMs = 25_000): Promise<string> {
     return stdout.trim();
   } catch (err) {
     const stderr = typeof (err as { stderr?: unknown })?.stderr === "string" ? (err as { stderr: string }).stderr : "";
-    const detail = stderr
-      .split("\n")
-      .map((l) => l.trim())
-      .filter((l) => l && !/^devbox-workspace:\s*rolling back\b/.test(l))
-      .pop()
-      ?.replace(/^devbox-workspace:\s*/, "");
-    throw new Error(detail || errMsg(err));
+    throw formatHelperError(stderr, err);
   }
+}
+
+// Pipe secret values over stdin so they never appear in argv, env, or host temp files.
+function runHelperWithStdin(args: string[], stdinText: string, timeoutMs = 15_000): Promise<string> {
+  return new Promise((resolveOut, rejectOut) => {
+    const child = spawn("sudo", ["-n", "-u", SANDBOX_USER, HELPER_BIN, ...args], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const finish = (err: Error | null, out = "") => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) rejectOut(err);
+      else resolveOut(out.trim());
+    };
+    const timer = setTimeout(() => {
+      try { child.kill("SIGTERM"); } catch {}
+      setTimeout(() => { try { child.kill("SIGKILL"); } catch {} }, 1_000).unref?.();
+      finish(new Error("devbox-workspace timed out."));
+    }, timeoutMs);
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => { if (stdout.length < 4 * 1024 * 1024) stdout += chunk; });
+    child.stderr.on("data", (chunk: string) => { if (stderr.length < 1024 * 1024) stderr += chunk; });
+    child.once("error", (err) => finish(err));
+    child.once("close", (code) => {
+      if (code === 0) finish(null, stdout);
+      else finish(formatHelperError(stderr, `devbox-workspace exited with code ${code ?? "?"}`));
+    });
+    child.stdin.on("error", () => {});
+    child.stdin.end(stdinText, "utf8");
+  });
+}
+
+async function listSecrets(): Promise<SecretMetadata[]> {
+  const raw = JSON.parse(await runHelper(["secret", "list", "--json"], 10_000)) as unknown;
+  return Array.isArray(raw) ? (raw as SecretMetadata[]) : [];
+}
+
+async function upsertSecret(input: {
+  name: string;
+  env: string;
+  hosts: string[];
+  port?: number;
+  description?: string;
+  value: string;
+}): Promise<{ secret: SecretMetadata }> {
+  const name = input.name.trim().toLowerCase();
+  const env = input.env.trim().toUpperCase();
+  const hosts = Array.from(new Set(input.hosts.map((h) => h.trim().toLowerCase()).filter(Boolean)));
+  const port = input.port ?? 443;
+  const description = (input.description ?? "").replace(/[\x00-\x1f\x7f]+/g, " ").trim();
+
+  const nameErr = validateSecretName(name);
+  if (nameErr) throw new Error(nameErr);
+  const envErr = validateSecretEnv(env);
+  if (envErr) throw new Error(envErr);
+  const hostErr = validateSecretHosts(hosts);
+  if (hostErr) throw new Error(hostErr);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Port must be between 1 and 65535.");
+  if (description.length > 200) throw new Error("Description must be at most 200 characters.");
+  if (!input.value) throw new Error("Secret value is required.");
+  if (Buffer.byteLength(input.value, "utf8") > 8192) throw new Error("Secret value exceeds 8192 bytes.");
+  if (/[\0\r\n]/.test(input.value)) throw new Error("Secret value must be a single line.");
+
+  const args = [
+    "secret", "set", name,
+    "--env", env,
+    "--hosts", hosts.join(","),
+    "--port", String(port),
+    "--description", description,
+  ];
+  const out = await runHelperWithStdin(args, input.value, 10_000);
+  const parsed = JSON.parse(out) as { secret: SecretMetadata };
+  await refreshSandboxState(true);
+  return { secret: parsed.secret };
+}
+
+async function deleteSecret(rawName: string): Promise<{ deleted: string; affectedInstances: string[] }> {
+  const name = rawName.trim().toLowerCase();
+  const nameErr = validateSecretName(name);
+  if (nameErr) throw new Error(nameErr);
+  const parsed = JSON.parse(await runHelper(["secret", "rm", name], 10_000)) as {
+    deleted: string;
+    affectedInstances: string[];
+  };
+  await refreshSandboxState(true);
+  return {
+    deleted: parsed.deleted ?? name,
+    affectedInstances: Array.isArray(parsed.affectedInstances) ? parsed.affectedInstances : [],
+  };
+}
+
+const FORGE_NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+
+async function listForgeCredentials(): Promise<ForgeCredential[]> {
+  const raw = JSON.parse(await runHelper(["secret", "forges", "--json"], 10_000)) as unknown;
+  return Array.isArray(raw) ? (raw as ForgeCredential[]) : [];
+}
+
+async function updateForgeToken(rawForge: string, token: string): Promise<{ name: string; hasToken: boolean; tokenUpdatedAt: string }> {
+  const forge = rawForge.trim().toLowerCase();
+  if (!FORGE_NAME_RE.test(forge)) throw new Error("Invalid forge name.");
+  if (!token) throw new Error("API token is required.");
+  if (Buffer.byteLength(token, "utf8") > 8192) throw new Error("Forge API token exceeds 8192 bytes.");
+  if (/[\0\r\n]/.test(token)) throw new Error("Forge API token must be a single line.");
+  const out = await runHelperWithStdin(["secret", "forge-token", forge], token, 10_000);
+  return JSON.parse(out) as { name: string; hasToken: boolean; tokenUpdatedAt: string };
+}
+
+async function updateForgeSshKey(
+  rawForge: string,
+  privateKey: string,
+): Promise<{ name: string; hasKey: boolean; keyType: string; fingerprint: string; publicKey: string; updatedAt: string }> {
+  const forge = rawForge.trim().toLowerCase();
+  if (!FORGE_NAME_RE.test(forge)) throw new Error("Invalid forge name.");
+  if (!privateKey.trim()) throw new Error("SSH private key is required.");
+  if (Buffer.byteLength(privateKey, "utf8") > 16384) throw new Error("SSH private key exceeds 16384 bytes.");
+  if (privateKey.includes("\0")) throw new Error("Invalid SSH private key.");
+  const out = await runHelperWithStdin(["secret", "forge-ssh-key", forge], privateKey, 10_000);
+  return JSON.parse(out) as { name: string; hasKey: boolean; keyType: string; fingerprint: string; publicKey: string; updatedAt: string };
 }
 
 // Only invoked on host-owned PROJECTS_ROOT mirrors (never guest-writable clones).
@@ -329,6 +475,7 @@ async function refreshSandboxState(fresh = false, throwOnError = false): Promise
           branch: item.branch,
           ...(typeof item.memoryMb === "number" && item.memoryMb > 0 ? { memoryMb: item.memoryMb } : {}),
           ...(Array.isArray(item.lanAllow) && item.lanAllow.length > 0 ? { lanAllow: item.lanAllow } : {}),
+          ...(Array.isArray(item.secrets) && item.secrets.length > 0 ? { secrets: item.secrets.filter((s): s is string => typeof s === "string" && SECRET_NAME_RE.test(s)) } : {}),
           ...(item.internet === "inference" || item.internet === "deny" ? { internet: item.internet } : {}),
           ...(item.forgeAccess === false ? { forgeAccess: false } : {}),
           ...(item.keepAlive === true ? { keepAlive: true } : {}),
@@ -402,6 +549,29 @@ function parseOptionalLanAllow(rawRules: unknown): string[] {
   return lanAllow;
 }
 
+function parseOptionalSecrets(rawSecrets: unknown): string[] {
+  if (rawSecrets === undefined || rawSecrets === null) return [];
+  if (Array.isArray(rawSecrets) && rawSecrets.length === 0) return [];
+  if (!Array.isArray(rawSecrets) || !rawSecrets.every((s) => typeof s === "string")) {
+    throw new Error("[paseo-msb] 'paseo-msb.secrets' must be an array of secret names.");
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of rawSecrets as string[]) {
+    const s = raw.trim().toLowerCase();
+    if (!s) continue;
+    if (!SECRET_NAME_RE.test(s)) throw new Error(`[paseo-msb] Invalid secret name '${raw.slice(0, 40)}'.`);
+    if (!seen.has(s)) {
+      seen.add(s);
+      out.push(s);
+    }
+  }
+  if (out.length > MAX_WORKSPACE_SECRETS) {
+    throw new Error(`[paseo-msb] Too many secrets (max ${MAX_WORKSPACE_SECRETS}).`);
+  }
+  return out;
+}
+
 function requireSandboxOrThrow(record: SandboxRecord | null, cwd: string | null | undefined, action: string): SandboxRecord {
   if (!record) throw new Error(`[paseo-msb] Refused ${action} for '${cwd ?? "(unknown)"}': host execution is disabled.`);
   return record;
@@ -441,6 +611,7 @@ const sandboxMeta = (record: SandboxRecord) => ({
   hasForge: hasDeclaredForge(record),
   ...(record.memoryMb ? { memoryMb: record.memoryMb } : {}),
   ...(record.lanAllow?.length ? { lanAllow: record.lanAllow } : {}),
+  ...(record.secrets?.length ? { secrets: record.secrets } : {}),
   ...(record.internet && record.internet !== "allow" ? { internet: record.internet } : {}),
   ...(record.forgeAccess === false ? { forgeAccess: false } : {}),
 });
@@ -479,6 +650,7 @@ const toSandboxStatus = (record: SandboxRecord): SandboxStatus => {
     state: record.state ?? "unknown",
     ...(record.memoryMb ? { memoryMb: record.memoryMb } : {}),
     lanAllow: record.lanAllow ?? [],
+    secrets: record.secrets ?? [],
     internet: record.internet ?? "allow",
     hasForge: hasDeclaredForge(record),
     forgeAccess: hasDeclaredForge(record) && record.forgeAccess !== false,
@@ -571,7 +743,7 @@ async function setSandboxKeepAliveForWorkspace(
 
 // Run rebuild asynchronously so long operations never hit Paseo's 30s plugin RPC timeout.
 async function startSandboxRebuildForWorkspace(
-  input: { workspaceId: string; memoryGb?: number; lanAllow?: string[]; internet?: InternetPolicy; forgeAccess?: boolean },
+  input: { workspaceId: string; memoryGb?: number; lanAllow?: string[]; secrets?: string[]; internet?: InternetPolicy; forgeAccess?: boolean },
   callerPaseo: PluginServerContext["paseo"],
   bgPaseo: PluginServerContext["paseo"],
   isDisposed: () => boolean,
@@ -601,6 +773,14 @@ async function startSandboxRebuildForWorkspace(
     } else {
       const rules = parseOptionalLanAllow(input.lanAllow);
       helperArgs.push(...rules.flatMap((r) => ["--lan-allow", r]));
+    }
+  }
+  if (input.secrets !== undefined) {
+    if (input.secrets.length === 0) {
+      helperArgs.push("--clear-secrets");
+    } else {
+      const secs = parseOptionalSecrets(input.secrets);
+      helperArgs.push(...secs.flatMap((s) => ["--secret", s]));
     }
   }
 
@@ -1106,6 +1286,7 @@ async function createWorkerWorkspace(
   sourcePath: string,
   input: { branch?: string; baseBranch?: string; title?: string; memoryGb?: number; internet?: InternetPolicy; forgeAccess?: boolean },
   lanAllow: string[] = [],
+  secrets: string[] = [],
 ) {
   const ws = await paseo.workspaces.create({
     source: {
@@ -1121,9 +1302,10 @@ async function createWorkerWorkspace(
       ...(input.internet && input.internet !== "allow" ? { "paseo-msb.internet": input.internet } : {}),
       ...(input.forgeAccess === false ? { "paseo-msb.forgeAccess": false } : {}),
       ...(lanAllow.length ? { "paseo-msb.lanAllow": lanAllow } : {}),
+      ...(secrets.length ? { "paseo-msb.secrets": secrets } : {}),
     },
   });
-  const meta = (ws.metadata?.["paseo-msb"] as { instance?: string; branch?: string; repo?: string; memoryMb?: number; lanAllow?: string[]; internet?: InternetPolicy; forgeAccess?: boolean } | undefined) ?? {};
+  const meta = (ws.metadata?.["paseo-msb"] as { instance?: string; branch?: string; repo?: string; memoryMb?: number; lanAllow?: string[]; secrets?: string[]; internet?: InternetPolicy; forgeAccess?: boolean } | undefined) ?? {};
   return {
     workspaceId: ws.id,
     projectId: ws.projectId,
@@ -1137,6 +1319,7 @@ async function createWorkerWorkspace(
     ...(meta.internet && meta.internet !== "allow" ? { internet: meta.internet } : {}),
     ...(meta.forgeAccess === false ? { forgeAccess: false } : {}),
     ...(meta.lanAllow?.length ? { lanAllow: meta.lanAllow } : {}),
+    ...(meta.secrets?.length ? { secrets: meta.secrets } : {}),
   };
 }
 
@@ -1177,6 +1360,33 @@ const syncProjectsTool = defineAgentTool({
   },
 });
 
+const listSecretsTool = defineAgentTool({
+  name: "devbox_list_secrets",
+  title: "List Devbox Custom API Secrets",
+  description: "List host-managed custom API secrets available to attach to a new Worker workspace via devbox_create_workspace({ secrets, reason }). Returns metadata only (names, env var names, allowed hosts/ports, descriptions); secret values are never exposed.",
+  input: z.object({}),
+  async execute() {
+    try {
+      const secrets = await listSecrets();
+      if (secrets.length === 0) {
+        return { text: "No custom API secrets are configured on this Devbox.", structuredContent: { secrets: [] } };
+      }
+      const lines = secrets.map((s) => {
+        const endpoint = formatSecretEndpoint(s.hosts, s.port);
+        return `- ${s.name}: env=${s.env}, hosts=${endpoint}${s.description ? ` — ${s.description}` : ""}`;
+      });
+      return {
+        text: `Available custom API secrets (pass names in devbox_create_workspace({ secrets, reason }) for operator approval):\n${lines.join("\n")}`,
+        structuredContent: {
+          secrets: secrets.map(({ name, env, hosts, port, description }) => ({ name, env, hosts, port, description })),
+        },
+      };
+    } catch (err) {
+      return { isError: true, text: `devbox_list_secrets failed: ${errMsg(err)}` };
+    }
+  },
+});
+
 const WORKER_MEMORY_OPTIONS = WORKER_MEMORY_PRESETS_GB.map((gb) => `${gb}G`) as [string, ...string[]];
 const HIGHER_MEMORY_LABELS = WORKER_MEMORY_PRESETS_GB.slice(1).map((gb) => `'${gb}G'`);
 
@@ -1187,8 +1397,8 @@ function makeCreateWorkspaceTool(parentInternet: InternetPolicy, parentForgeAcce
   name: "devbox_create_workspace",
   title: "Create Devbox MicroVM Workspace",
   description: LAN_ENABLED
-    ? "Create an isolated Worker microVM workspace (standalone git clone + Docker, no Paseo control) for an imported project ('forge/owner/name'). Omit lanAllow for standard no-LAN workspaces (auto-approved). Pass lanAllow + reason whenever a task needs RFC1918 LAN egress (do not ask in chat first; the UI prompts the operator to confirm or adjust the rules)."
-    : "Create an isolated Worker microVM workspace without LAN access (standalone git clone + Docker, no Paseo control) for an imported project ('forge/owner/name').",
+    ? "Create an isolated Worker microVM workspace (standalone git clone + Docker, no Paseo control) for an imported project ('forge/owner/name'). Omit lanAllow and secrets for standard workspaces (auto-approved). Pass lanAllow and/or secrets + reason directly whenever a task needs RFC1918 LAN egress or custom API secrets (call devbox_list_secrets first to discover secret names; do not ask in chat first — the UI prompts the operator to confirm or adjust)."
+    : "Create an isolated Worker microVM workspace without LAN access (standalone git clone + Docker, no Paseo control) for an imported project ('forge/owner/name'). Omit secrets for standard workspaces (auto-approved). Pass secrets + reason when a task needs host-managed custom API secrets (call devbox_list_secrets first; the UI prompts the operator to approve).",
   input: z.object({
     project: z.string().regex(PROJECT_ID_RE).describe("Imported project id matching /projects/<forge>/<owner>/<name> (e.g. 'forgejo/Owner/repo')."),
     branch: z.string().trim().min(1).max(120).optional().describe("New Git branch name for this workspace."),
@@ -1205,13 +1415,16 @@ function makeCreateWorkspaceTool(parentInternet: InternetPolicy, parentForgeAcce
     lanAllow: z
       .array(z.string().trim().min(1)).max(16).optional()
       .describe("Optional RFC1918 LAN allow rules (omit or [] for no LAN): 'private' or IP/CIDR, optionally with ':icmp' / ':icmpv4' / ':tcp' / ':udp' or ':(tcp|udp):<port[-port]>'. Triggers operator approval when non-empty."),
+    secrets: z
+      .array(z.string().trim().min(1)).max(MAX_WORKSPACE_SECRETS).optional()
+      .describe("Optional custom API secret names from devbox_list_secrets (injected via msb --secret outside the microVM; auto-opens HTTPS egress to each secret's hosts:port). Always triggers operator approval when non-empty."),
     internet: z
       .enum(["allow", "inference", "deny"]).optional()
       .describe("Optional Internet egress policy (defaults to this workspace's policy and cannot exceed it). 'inference' blocks public internet while keeping AI inference endpoints allowed; 'deny' blocks all internet & cloud agents (local host:4000 inference only)."),
     forgeAccess: z
       .boolean().optional()
       .describe("Optional forge access on declared forge repos (defaults to this workspace's policy and cannot be enabled when blocked here). Set false to block git-broker and forge API inside the microVM after cloning."),
-    reason: z.string().trim().min(3).max(400).optional().describe("Short explanation of why LAN access is needed (required when lanAllow is non-empty; displayed to the operator)."),
+    reason: z.string().trim().min(3).max(400).optional().describe("Short explanation of why LAN access and/or custom API secrets are needed (required when lanAllow or secrets is non-empty; displayed to the operator)."),
   }),
   async execute(input, { agent, paseo, notifications, signal }) {
     const resolved = resolveImportedProject(input.project);
@@ -1237,62 +1450,117 @@ function makeCreateWorkspaceTool(parentInternet: InternetPolicy, parentForgeAcce
       memoryGb, internet: effectiveInternet, forgeAccess: effectiveForgeAccess,
     };
 
-    let approvedLan: string[] | undefined;
     const proposedRules = input.lanAllow ? normalizeLanRules(input.lanAllow) : [];
     if (proposedRules.length > 0) {
       if (!LAN_ENABLED) return { isError: true, text: "LAN access is disabled by host policy (devbox_workspace_lan_enabled: false)." };
       const ruleErr = validateLanRules(proposedRules);
       if (ruleErr) return { isError: true, text: `Invalid lanAllow: ${ruleErr}` };
-      const reason = input.reason?.trim() ?? "";
-      if (reason.length < 3) return { isError: true, text: "A short 'reason' (min 3 characters) is required when requesting lanAllow rules." };
+    }
 
-      const reqId = `lan-${randomBytes(6).toString("hex")}`;
-      const decision = await new Promise<{ approved: boolean; lanAllow?: string[]; reason?: string }>((resolveDecision) => {
+    let proposedSecrets: ApprovalSecretPreview[] = [];
+    if (input.secrets?.length) {
+      let requestedNames: string[];
+      try { requestedNames = parseOptionalSecrets(input.secrets); }
+      catch (err) { return { isError: true, text: errMsg(err) }; }
+      if (requestedNames.length > 0) {
+        let catalog: SecretMetadata[];
+        try { catalog = await listSecrets(); }
+        catch (err) { return { isError: true, text: `Failed to load available secrets: ${errMsg(err)}` }; }
+        const byName = new Map(catalog.map((s) => [s.name, s]));
+        const seenEnvs = new Map<string, string>();
+        for (const name of requestedNames) {
+          const entry = byName.get(name);
+          if (!entry) return { isError: true, text: `Unknown secret '${name}'. Call devbox_list_secrets to list configured secrets.` };
+          const dup = seenEnvs.get(entry.env);
+          if (dup) return { isError: true, text: `Secrets '${dup}' and '${name}' both map to env variable '${entry.env}'.` };
+          seenEnvs.set(entry.env, name);
+          proposedSecrets.push({
+            name: entry.name,
+            env: entry.env,
+            hosts: entry.hosts,
+            port: entry.port,
+            description: entry.description,
+          });
+        }
+      }
+    }
+
+    let approvedLan: string[] | undefined;
+    let approvedSecrets: string[] | undefined;
+    if (proposedRules.length > 0 || proposedSecrets.length > 0) {
+      const reason = input.reason?.trim() ?? "";
+      if (reason.length < 3) {
+        return { isError: true, text: "A short 'reason' (min 3 characters) is required when requesting lanAllow or secrets." };
+      }
+
+      const reqId = `req-${randomBytes(6).toString("hex")}`;
+      const decision = await new Promise<{ approved: boolean; lanAllow?: string[]; secrets?: string[]; reason?: string }>((resolveDecision) => {
         let settled = false;
-        const finish = (res: { approved: boolean; lanAllow?: string[]; reason?: string }) => {
+        const finish = (res: { approved: boolean; lanAllow?: string[]; secrets?: string[]; reason?: string }) => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
           signal.removeEventListener("abort", onAbort);
-          pendingLanRequests.delete(reqId);
+          pendingApprovalRequests.delete(reqId);
           resolveDecision(res);
         };
         const onAbort = () => finish({ approved: false, reason: "Request cancelled." });
         const timer = setTimeout(() => finish({ approved: false, reason: "Approval timed out after 30 minutes." }), LAN_APPROVAL_TIMEOUT_MS);
 
-        pendingLanRequests.set(reqId, {
+        pendingApprovalRequests.set(reqId, {
           id: reqId, agentId: agent.id, project: input.project, branch: input.branch,
-          baseBranch: input.baseBranch, title: input.title, ...(memoryGb ? { memoryGb } : {}), reason,
-          proposedLanAllow: proposedRules, createdAt: new Date().toISOString(), resolve: finish,
+          baseBranch: input.baseBranch, title: input.title, ...(memoryGb ? { memoryGb } : {}),
+          ...(effectiveInternet !== "allow" ? { internet: effectiveInternet } : {}),
+          ...(effectiveForgeAccess === false ? { forgeAccess: false } : {}),
+          reason, proposedLanAllow: proposedRules, proposedSecrets,
+          createdAt: new Date().toISOString(), resolve: finish,
         });
 
         if (signal.aborted) { onAbort(); return; }
         signal.addEventListener("abort", onAbort, { once: true });
+        const notifTitle = proposedRules.length > 0 && proposedSecrets.length > 0
+          ? "Workspace access approval needed"
+          : proposedSecrets.length > 0
+            ? "API secrets approval needed"
+            : "LAN workspace approval needed";
         void notifications.send({
-          title: "LAN workspace approval needed",
+          title: notifTitle,
           body: `${input.project}: ${reason}`,
           key: reqId,
           open: { type: "agent", agentId: agent.id },
         }).catch(() => {});
       });
 
-      if (!decision.approved || !decision.lanAllow?.length) {
+      if (!decision.approved) {
         const denyReason = decision.reason ?? "denied by operator";
-        return { isError: true, text: `LAN workspace request rejected: ${denyReason}.`, structuredContent: { approved: false, reason: denyReason } };
+        return { isError: true, text: `Workspace request rejected: ${denyReason}.`, structuredContent: { approved: false, reason: denyReason } };
       }
-      approvedLan = decision.lanAllow;
+      if (proposedRules.length > 0 && !decision.lanAllow?.length) {
+        return { isError: true, text: "Workspace request rejected: no LAN rules approved.", structuredContent: { approved: false, reason: "No LAN rules approved." } };
+      }
+      if (proposedSecrets.length > 0 && !decision.secrets?.length) {
+        return { isError: true, text: "Workspace request rejected: no secrets approved.", structuredContent: { approved: false, reason: "No secrets approved." } };
+      }
+      approvedLan = decision.lanAllow?.length ? decision.lanAllow : undefined;
+      approvedSecrets = decision.secrets?.length ? decision.secrets : undefined;
     }
 
     try {
-      const result = await createWorkerWorkspace(paseo, resolved.sourcePath, createOpts, approvedLan);
+      const result = await createWorkerWorkspace(paseo, resolved.sourcePath, createOpts, approvedLan ?? [], approvedSecrets ?? []);
       const effectiveLan = approvedLan ? (result.lanAllow ?? approvedLan) : undefined;
-      const prefix = effectiveLan ? "Approved and created worker" : "Created isolated worker";
+      const effectiveSecs = approvedSecrets ? (result.secrets ?? approvedSecrets) : undefined;
+      const prefix = effectiveLan || effectiveSecs ? "Approved and created worker" : "Created isolated worker";
       const lanPart = effectiveLan ? `, lanAllow=${effectiveLan.join(", ")}` : "";
+      const secPart = effectiveSecs ? `, secrets=${effectiveSecs.join(", ")}` : "";
       const netPart = result.internet ? `, internet=${result.internet}` : "";
       const forgePart = result.forgeAccess === false ? ", forgeAccess=deny" : "";
       return {
-        text: `${prefix} microVM workspace ${result.workspaceId} (branch=${result.branch ?? "auto"}, ram=${formatMemGb(result.memoryMb)}${netPart}${forgePart}${lanPart}, directory=${result.directory ?? "?"}). Launch an agent inside it with create_agent({ workspaceId: "${result.workspaceId}", title: "...", provider: "${DEFAULT_WORKER_PROVIDER}", initialPrompt: "..." }).`,
-        structuredContent: effectiveLan ? { ...result, lanAllow: effectiveLan } : result,
+        text: `${prefix} microVM workspace ${result.workspaceId} (branch=${result.branch ?? "auto"}, ram=${formatMemGb(result.memoryMb)}${netPart}${forgePart}${lanPart}${secPart}, directory=${result.directory ?? "?"}). Launch an agent inside it with create_agent({ workspaceId: "${result.workspaceId}", title: "...", provider: "${DEFAULT_WORKER_PROVIDER}", initialPrompt: "..." }).`,
+        structuredContent: {
+          ...result,
+          ...(effectiveLan ? { lanAllow: effectiveLan } : {}),
+          ...(effectiveSecs ? { secrets: effectiveSecs } : {}),
+        },
       };
     } catch (err) {
       return { isError: true, text: `devbox_create_workspace failed: ${errMsg(err)}` };
@@ -1303,10 +1571,10 @@ function makeCreateWorkspaceTool(parentInternet: InternetPolicy, parentForgeAcce
 
 async function createAndRecordSandbox(
   helperArgs: string[],
-  defaults: { instance: string; mode: SandboxMode; forge: string; repo: string; url?: string; branch: string; lanAllow: string[]; internet: InternetPolicy; forgeAccess: boolean },
+  defaults: { instance: string; mode: SandboxMode; forge: string; repo: string; url?: string; branch: string; lanAllow: string[]; secrets: string[]; internet: InternetPolicy; forgeAccess: boolean },
 ): Promise<SandboxRecord> {
   const created = JSON.parse(await runHelper(helperArgs, 28_000)) as {
-    instance?: string; mode?: SandboxMode; url?: string; memoryMb?: number; lanAllow?: string[];
+    instance?: string; mode?: SandboxMode; url?: string; memoryMb?: number; lanAllow?: string[]; secrets?: string[];
     internet?: InternetPolicy; forgeAccess?: boolean;
     imageKey?: string; imageDigest?: string; imageBuilt?: string; specHash?: string;
     projectRoot: string; sessionsDir?: string; connection: { port: number };
@@ -1314,6 +1582,7 @@ async function createAndRecordSandbox(
   const projectRoot = resolve(created.projectRoot);
   const url = created.url || defaults.url;
   const effectiveLan = created.lanAllow?.length ? created.lanAllow : defaults.lanAllow;
+  const effectiveSecrets = created.secrets?.length ? created.secrets : defaults.secrets;
   const effectiveInternet = created.internet ?? defaults.internet;
   const effectiveForgeAccess = created.forgeAccess !== undefined ? created.forgeAccess : defaults.forgeAccess;
   const record: SandboxRecord = {
@@ -1328,6 +1597,7 @@ async function createAndRecordSandbox(
     branch: defaults.branch,
     ...(created.memoryMb ? { memoryMb: created.memoryMb } : {}),
     ...(effectiveLan.length ? { lanAllow: effectiveLan } : {}),
+    ...(effectiveSecrets.length ? { secrets: effectiveSecrets } : {}),
     ...(effectiveInternet !== "allow" ? { internet: effectiveInternet } : {}),
     ...(effectiveForgeAccess === false ? { forgeAccess: false } : {}),
     ...(created.imageKey ? { imageKey: created.imageKey } : {}),
@@ -1354,24 +1624,57 @@ export default function contribute(server: PluginServerContext) {
     server.handle(importProjectRpc, async (input, { paseo }) => runImport(input, paseo)),
     server.handle(syncProjectsRpc, async (input) => ({ results: await runSync(input.project) })),
     server.handle(deleteProjectRpc, async (input, { paseo }) => runDeleteProject(input.project, paseo)),
-    server.handle(listLanRequestsRpc, async (input) => ({
-      requests: [...pendingLanRequests.values()]
+    server.handle(listSecretsRpc, async () => ({ secrets: await listSecrets() })),
+    server.handle(upsertSecretRpc, async (input) => upsertSecret(input)),
+    server.handle(deleteSecretRpc, async (input) => deleteSecret(input.name)),
+    server.handle(listForgeCredentialsRpc, async () => ({ forges: await listForgeCredentials() })),
+    server.handle(updateForgeTokenRpc, async (input) => updateForgeToken(input.forge, input.token)),
+    server.handle(updateForgeSshKeyRpc, async (input) => updateForgeSshKey(input.forge, input.privateKey)),
+    server.handle(listWorkspaceApprovalsRpc, async (input) => ({
+      requests: [...pendingApprovalRequests.values()]
         .filter((req) => !input.agentId || req.agentId === input.agentId)
         .map(({ resolve: _drop, ...pub }) => pub),
     })),
-    server.handle(resolveLanRequestRpc, async (input) => {
-      if (!LAN_ENABLED) throw new Error("LAN workspaces are disabled by host policy.");
-      const req = pendingLanRequests.get(input.id);
-      if (!req) throw new Error("LAN workspace request is no longer pending.");
+    server.handle(resolveWorkspaceApprovalRpc, async (input) => {
+      const req = pendingApprovalRequests.get(input.id);
+      if (!req) throw new Error("Workspace approval request is no longer pending.");
       if (!input.approved) {
         req.resolve({ approved: false, reason: "Denied by operator." });
         return { ok: true };
       }
-      const finalRules = normalizeLanRules(input.lanAllow?.length ? input.lanAllow : req.proposedLanAllow);
-      const err = validateLanRules(finalRules);
-      if (err) throw new Error(err);
-      req.resolve({ approved: true, lanAllow: finalRules });
-      return { ok: true, lanAllow: finalRules };
+      let finalLan: string[] | undefined;
+      if (req.proposedLanAllow.length > 0) {
+        if (!LAN_ENABLED) throw new Error("LAN workspaces are disabled by host policy.");
+        finalLan = normalizeLanRules(input.lanAllow?.length ? input.lanAllow : req.proposedLanAllow);
+        const err = validateLanRules(finalLan);
+        if (err) throw new Error(err);
+      }
+      let finalSecrets: string[] | undefined;
+      if (req.proposedSecrets.length > 0) {
+        const proposedByName = new Map(req.proposedSecrets.map((s) => [s.name, s]));
+        const chosen = input.secrets !== undefined ? parseOptionalSecrets(input.secrets) : req.proposedSecrets.map((s) => s.name);
+        if (chosen.length === 0) throw new Error("Select at least one secret to approve (or Deny the request).");
+        const liveByName = new Map((await listSecrets()).map((s) => [s.name, s]));
+        const seenEnvs = new Set<string>();
+        for (const name of chosen) {
+          const item = proposedByName.get(name);
+          if (!item) throw new Error(`Secret '${name}' was not part of this approval request.`);
+          const live = liveByName.get(name);
+          const sameSpec = Boolean(
+            live
+            && live.env === item.env
+            && live.port === item.port
+            && live.hosts.length === item.hosts.length
+            && live.hosts.every((h, i) => h === item.hosts[i]),
+          );
+          if (!sameSpec) throw new Error(`Secret '${name}' changed or was deleted since this request was created; deny and retry.`);
+          if (seenEnvs.has(item.env)) throw new Error(`Duplicate env variable '${item.env}' in approved secrets.`);
+          seenEnvs.add(item.env);
+        }
+        finalSecrets = chosen;
+      }
+      req.resolve({ approved: true, ...(finalLan ? { lanAllow: finalLan } : {}), ...(finalSecrets ? { secrets: finalSecrets } : {}) });
+      return { ok: true, ...(finalLan ? { lanAllow: finalLan } : {}), ...(finalSecrets ? { secrets: finalSecrets } : {}) };
     }),
     server.handle(listPortsRpc, async (input) => ({
       forwards: [...activePortForwards.values()]
@@ -1406,6 +1709,7 @@ export default function contribute(server: PluginServerContext) {
         const mode: "worker" | "full" = rawProfile === "full" ? "full" : "worker";
         const memoryGb = parseOptionalMemoryGb(request.metadata?.["paseo-msb.memoryGb"]);
         const lanAllow = parseOptionalLanAllow(request.metadata?.["paseo-msb.lanAllow"]);
+        const secrets = parseOptionalSecrets(request.metadata?.["paseo-msb.secrets"]);
         const internet = parseOptionalInternet(request.metadata?.["paseo-msb.internet"]);
         const instance = makeInstanceSlug(mode, lanAllow.length > 0);
         const record = await createAndRecordSandbox(
@@ -1414,8 +1718,9 @@ export default function contribute(server: PluginServerContext) {
             ...memoryCliArgs(memoryGb),
             ...(internet !== "allow" ? ["--internet", internet] : []),
             ...lanAllow.flatMap((r) => ["--lan-allow", r]),
+            ...secrets.flatMap((s) => ["--secret", s]),
           ],
-          { instance, mode, forge: "none", repo: "_scratch/ws", branch: "scratch", lanAllow, internet, forgeAccess: true },
+          { instance, mode, forge: "none", repo: "_scratch/ws", branch: "scratch", lanAllow, secrets, internet, forgeAccess: true },
         );
         // Path lies under ~/.paseo/workspaces -> _scratch so Paseo keeps projectId=null without managing host rm.
         return {
@@ -1479,6 +1784,7 @@ export default function contribute(server: PluginServerContext) {
 
       const memoryGb = effectiveMode === "bot" ? undefined : parseOptionalMemoryGb(request.metadata?.["paseo-msb.memoryGb"]);
       const lanAllow = parseOptionalLanAllow(request.metadata?.["paseo-msb.lanAllow"]);
+      const secrets = parseOptionalSecrets(request.metadata?.["paseo-msb.secrets"]);
       const internet = parseOptionalInternet(request.metadata?.["paseo-msb.internet"]);
       const requestedForgeAccess = parseOptionalForgeAccess(request.metadata?.["paseo-msb.forgeAccess"]);
 
@@ -1498,6 +1804,7 @@ export default function contribute(server: PluginServerContext) {
           ...(internet !== "allow" ? ["--internet", internet] : []),
           ...(pluginBotName ? ["--bot-name", pluginBotName] : []),
           ...lanAllow.flatMap((r) => ["--lan-allow", r]),
+          ...secrets.flatMap((s) => ["--secret", s]),
         ];
       } else {
         let parsedOrigin: { forge: string; repo?: string; url?: string; label: string };
@@ -1548,13 +1855,14 @@ export default function contribute(server: PluginServerContext) {
           ...(internet !== "allow" ? ["--internet", internet] : []),
           ...(effectiveForgeAccess === false ? ["--forge-access", "deny"] : []),
           ...lanAllow.flatMap((r) => ["--lan-allow", r]),
+          ...secrets.flatMap((s) => ["--secret", s]),
           ...(parsedOrigin.repo ? ["--repo", parsedOrigin.repo] : parsedOrigin.url ? ["--url", parsedOrigin.url] : []),
           ...(sha && /^[0-9a-f]{7,40}$/.test(sha) ? ["--sha", sha] : []),
         ];
       }
 
       const record = await createAndRecordSandbox(helperArgs, {
-        instance, mode: effectiveMode, forge: recordForge, repo: recordRepo, url: recordUrl, branch: recordBranch, lanAllow, internet, forgeAccess: effectiveForgeAccess,
+        instance, mode: effectiveMode, forge: recordForge, repo: recordRepo, url: recordUrl, branch: recordBranch, lanAllow, secrets, internet, forgeAccess: effectiveForgeAccess,
       });
 
       const nextMeta: Record<string, unknown> = { ...(request.metadata ?? {}), "paseo-msb": sandboxMeta(record) };
@@ -1582,7 +1890,24 @@ export default function contribute(server: PluginServerContext) {
       }
       const disableAskQuestions = isChildAgent || request.metadata?.["paseo-msb.askQuestions"] === false;
       const wrap = buildWrap("agent", live, request.cwd, disableAskQuestions);
-      if (live.mode === "worker") return { ...request, wrap };
+      let secretPromptNote = "";
+      if (live.secrets?.length) {
+        try {
+          const byName = new Map((await listSecrets()).map((s) => [s.name, s]));
+          const entries = live.secrets
+            .map((n) => byName.get(n))
+            .filter((s): s is SecretMetadata => Boolean(s))
+            .map((s) => `${s.env} -> ${formatSecretEndpoint(s.hosts, s.port)}${s.description ? ` (${s.description})` : ""}`);
+          if (entries.length > 0) {
+            secretPromptNote = `Host-proxied custom API secrets available as env vars in this microVM (real values are injected outside the microVM on HTTPS requests to their allowed hosts): ${entries.join("; ")}.`;
+          }
+        } catch {}
+      }
+      if (live.mode === "worker") {
+        return secretPromptNote
+          ? { ...request, wrap, appendSystemPrompt: [...(request.appendSystemPrompt ?? []), secretPromptNote] }
+          : { ...request, wrap };
+      }
       const altProviders: string[] = [
         ...(PI_ENABLED ? OTHER_MODELS.map((m) => `pi/devbox/${m}`) : []),
         ...(AGY_ENABLED && DEFAULT_WORKER_PROVIDER !== "antigravity" ? ["antigravity"] : []),
@@ -1590,8 +1915,8 @@ export default function contribute(server: PluginServerContext) {
       ];
       const otherModelsHint = altProviders.length ? ` (other providers/models: ${altProviders.join(", ")})` : "";
       const delegateHint = LAN_ENABLED
-        ? `create isolated Worker microVMs with devbox_create_workspace (omit lanAllow for no-LAN; pass narrowest RFC1918 lanAllow + reason directly without asking in text first when LAN is needed), then launch an agent in that new Worker workspace with create_agent({ workspaceId, title, provider: '${DEFAULT_WORKER_PROVIDER}', initialPrompt })${otherModelsHint}.`
-        : `create isolated Worker microVMs with devbox_create_workspace, then launch an agent in that new Worker workspace with create_agent({ workspaceId, title, provider: '${DEFAULT_WORKER_PROVIDER}', initialPrompt })${otherModelsHint}.`;
+        ? `create isolated Worker microVMs with devbox_create_workspace (omit lanAllow and secrets for standard workspaces; call devbox_list_secrets to discover available custom API secrets and pass narrowest RFC1918 lanAllow and/or secrets + reason directly without asking in text first when needed), then launch an agent in that new Worker workspace with create_agent({ workspaceId, title, provider: '${DEFAULT_WORKER_PROVIDER}', initialPrompt })${otherModelsHint}.`
+        : `create isolated Worker microVMs with devbox_create_workspace (call devbox_list_secrets to discover available custom API secrets and pass secrets + reason directly when needed), then launch an agent in that new Worker workspace with create_agent({ workspaceId, title, provider: '${DEFAULT_WORKER_PROVIDER}', initialPrompt })${otherModelsHint}.`;
       const prompt = live.mode === "bot"
         ? [
             "Isolated bot microVM: imported repositories are mounted read-only at /projects/<forge>/<owner>/<name>; keep persistent notes/AGENTS.md in /workspace.",
@@ -1609,8 +1934,8 @@ export default function contribute(server: PluginServerContext) {
       return {
         ...request,
         wrap,
-        tools: [...(request.tools ?? []), ...(allowHostGitTools ? [importProjectTool, syncProjectsTool] : []), createTool],
-        appendSystemPrompt: [...(request.appendSystemPrompt ?? []), prompt],
+        tools: [...(request.tools ?? []), ...(allowHostGitTools ? [importProjectTool, syncProjectsTool] : []), listSecretsTool, createTool],
+        appendSystemPrompt: [...(request.appendSystemPrompt ?? []), prompt, ...(secretPromptNote ? [secretPromptNote] : [])],
       };
     }),
 
@@ -1672,7 +1997,7 @@ export default function contribute(server: PluginServerContext) {
     if (botsInterval) clearInterval(botsInterval);
     botsWatcher?.close();
     for (const id of [...activePortForwards.keys()]) stopPortForwardById(id);
-    for (const req of [...pendingLanRequests.values()]) req.resolve({ approved: false, reason: "Plugin reloaded." });
+    for (const req of [...pendingApprovalRequests.values()]) req.resolve({ approved: false, reason: "Plugin reloaded." });
     rebuildJobs.clear();
     reservedForwardPorts.clear();
     for (const dispose of disposers) if (typeof dispose === "function") dispose();

@@ -68,7 +68,17 @@ export function validateLanRules(rules: readonly string[]): string | null {
   return null;
 }
 
-export const lanApprovalRequestSchema = z.object({
+export const approvalSecretPreviewSchema = z.object({
+  name: z.string(),
+  env: z.string(),
+  hosts: z.array(z.string()),
+  port: z.number().int().min(1).max(65535),
+  description: z.string(),
+});
+
+export type ApprovalSecretPreview = z.infer<typeof approvalSecretPreviewSchema>;
+
+export const workspaceApprovalRequestSchema = z.object({
   id: z.string(),
   agentId: z.string(),
   project: z.string(),
@@ -76,25 +86,33 @@ export const lanApprovalRequestSchema = z.object({
   baseBranch: z.string().optional(),
   title: z.string().optional(),
   memoryGb: z.number().int().positive().optional(),
+  internet: z.enum(["allow", "inference", "deny"]).optional(),
+  forgeAccess: z.boolean().optional(),
   reason: z.string(),
   proposedLanAllow: z.array(z.string()),
+  proposedSecrets: z.array(approvalSecretPreviewSchema),
   createdAt: z.string(),
 });
 
-export type LanApprovalRequest = z.infer<typeof lanApprovalRequestSchema>;
+export type WorkspaceApprovalRequest = z.infer<typeof workspaceApprovalRequestSchema>;
 
-export const listLanRequestsRpc = defineRpc({
-  name: "devbox.lan.requests.list",
+export const listWorkspaceApprovalsRpc = defineRpc({
+  name: "devbox.approvals.list",
   input: z.object({ agentId: z.string().optional() }),
-  output: z.object({ requests: z.array(lanApprovalRequestSchema) }),
+  output: z.object({ requests: z.array(workspaceApprovalRequestSchema) }),
 });
 
-export const resolveLanRequestRpc = defineRpc({
-  name: "devbox.lan.requests.resolve",
+export const resolveWorkspaceApprovalRpc = defineRpc({
+  name: "devbox.approvals.resolve",
   input: z.object({
     id: z.string().min(1),
     approved: z.boolean(),
     lanAllow: z.array(z.string()).optional(),
+    secrets: z.array(z.string()).optional(),
   }),
-  output: z.object({ ok: z.boolean(), lanAllow: z.array(z.string()).optional() }),
+  output: z.object({
+    ok: z.boolean(),
+    lanAllow: z.array(z.string()).optional(),
+    secrets: z.array(z.string()).optional(),
+  }),
 });

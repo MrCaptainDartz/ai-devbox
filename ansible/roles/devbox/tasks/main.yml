@@ -111,6 +111,18 @@
     group: "{{ devbox_msb_dev_name }}"
     mode: '0640'
 
+- name: Create secrets store directories owned exclusively by the sandbox account
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ devbox_msb_dev_name }}"
+    group: "{{ devbox_msb_dev_name }}"
+    mode: '0700'
+  loop:
+    - "{{ devbox_secrets_dir }}"
+    - "{{ devbox_secrets_dir }}/values"
+    - "{{ devbox_secrets_dir }}/forges"
+
 - name: Look for each forge's API token
   ansible.builtin.stat:
     path: "{{ item.api_token_src }}"
@@ -130,19 +142,21 @@
     label: "{{ item.item.name | default('?') }}"
   when:
     - not (item.skipped | default(false))
-    - not (item.stat.exists | default(false))
+    - not ((item.stat.exists | default(false)) and (item.stat.isreg | default(false)))
 
-- name: Install each forge's API token where the workspace helper reads it
+- name: Install each forge's API token in the unified secrets store
   ansible.builtin.copy:
     src: "{{ item.item.api_token_src }}"
-    dest: "/etc/devbox/{{ item.item.name }}.token"
-    owner: root
+    dest: "{{ devbox_secrets_dir }}/forges/{{ item.item.name }}.token"
+    owner: "{{ devbox_msb_dev_name }}"
     group: "{{ devbox_msb_dev_name }}"
-    mode: '0640'
+    mode: '0600'
   loop: "{{ devbox_forge_tokens.results | default([]) }}"
   loop_control:
     label: "{{ item.item.name | default('?') }}"
-  when: item.stat.exists | default(false)
+  when:
+    - item.stat.exists | default(false)
+    - item.stat.isreg | default(false)
   no_log: true
 
 - name: Create the download directory
@@ -361,6 +375,83 @@
     - { path: "{{ devbox_workspace_trees_root }}/_scratch/ws", mode: '0700' }
     # 0500 blocks direct mkdir in ~/.paseo/workspaces/ while _scratch/ws stays 0700 for devbox-workspace.
     - { path: "{{ devbox_workspace_trees_root }}/_scratch", mode: '0500' }
+
+- name: Validate kickstart custom API secrets declarations
+  vars:
+    _sec_list: "{{ devbox_workspace_secrets | default([], true) }}"
+  ansible.builtin.assert:
+    that:
+      - _sec_list is sequence and _sec_list is not string
+      - (_sec_list | map(attribute='name') | list | length) == (_sec_list | map(attribute='name') | unique | list | length)
+      - >-
+        _sec_list | rejectattr('name', 'match', '^[a-z0-9][a-z0-9_-]{0,31}$') | list | length == 0
+      - >-
+        _sec_list | rejectattr('env', 'match', '^[A-Z][A-Z0-9_]{0,63}$') | list | length == 0
+      - >-
+        _sec_list | selectattr('hosts', 'defined') | map(attribute='hosts')
+        | select('sequence') | reject('string') | map('length') | select('gt', 0) | list | length == (_sec_list | length)
+      - >-
+        _sec_list | selectattr('value_src', 'defined') | map(attribute='value_src')
+        | select('string') | map('trim') | reject('equalto', '') | list | length == (_sec_list | length)
+      - >-
+        _sec_list | selectattr('port', 'defined') | map(attribute='port')
+        | reject('integer') | list | length == 0
+      - >-
+        _sec_list | selectattr('port', 'defined') | map(attribute='port')
+        | select('lt', 1) | list | length == 0
+      - >-
+        _sec_list | selectattr('port', 'defined') | map(attribute='port')
+        | select('gt', 65535) | list | length == 0
+    fail_msg: "Invalid entry in devbox_workspace_secrets (each entry requires unique slug 'name', uppercase 'env', non-empty 'hosts' list, 'value_src', and optional int 'port' 1..65535)."
+  when: (devbox_workspace_secrets | default([], true)) | length > 0
+
+- name: Look for each kickstart secret value file on the control node
+  ansible.builtin.stat:
+    path: "{{ item.value_src }}"
+  loop: "{{ devbox_workspace_secrets | default([], true) }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: devbox_kickstart_secret_files
+  delegate_to: localhost
+  become: false
+
+- name: Report missing kickstart secret value files
+  ansible.builtin.debug:
+    msg: "{{ item.item.value_src }} is missing or not a regular file: skipping kickstart for custom secret '{{ item.item.name }}'."
+  loop: "{{ devbox_kickstart_secret_files.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item.name | default('?') }}"
+  when:
+    - not (item.skipped | default(false))
+    - not ((item.stat.exists | default(false)) and (item.stat.isreg | default(false)))
+
+- name: Seed or update kickstart custom API secrets in the unified store
+  ansible.builtin.command:
+    argv:
+      - "{{ devbox_workspace_helper }}"
+      - secret
+      - set
+      - "{{ item.item.name }}"
+      - --env
+      - "{{ item.item.env }}"
+      - --hosts
+      - "{{ (item.item.hosts | default([], true)) | join(',') }}"
+      - --port
+      - "{{ (item.item.port | default(443) | int) | string }}"
+      - --description
+      - "{{ (item.item.description | default('', true)) | string }}"
+    stdin: "{{ lookup('ansible.builtin.file', item.stat.path) }}"
+  become: true
+  become_user: "{{ devbox_msb_dev_name }}"
+  loop: "{{ devbox_kickstart_secret_files.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item.name | default('?') }}"
+  register: devbox_kickstart_secret_apply
+  changed_when: (devbox_kickstart_secret_apply.stdout | default('{}') | from_json).changed | default(false)
+  when:
+    - item.stat.exists | default(false)
+    - item.stat.isreg | default(false)
+  no_log: true
 
 - name: Create the user unit directory
   ansible.builtin.file:

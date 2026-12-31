@@ -480,15 +480,32 @@
         forge_hosts="${fhost}${fapi:+,$fapi}"
       fi
       gw={{ (audit_host_gw.stdout | trim or '10.0.0.1') | quote }}
+      secrets_dir={{ (devbox_secrets_dir | default('/var/lib/devbox/secrets')) | quote }}
       token_sha=""
-      if [ "$forge" != "public" ] && [ "$forge" != "none" ] && [ -r "/etc/devbox/${forge}.token" ]; then
-        token_sha="$(tr -d '\r\n' < "/etc/devbox/${forge}.token" | sha256sum | awk '{print $1}')"
+      forge_tok="${secrets_dir}/forges/${forge}.token"
+      if [ "$forge" != "public" ] && [ "$forge" != "none" ] && [ -r "$forge_tok" ]; then
+        token_sha="$(tr -d '\r\n' < "$forge_tok" | sha256sum | awk '{print $1}')"
       fi
+      gw_secret_allowed="0"
+      custom_secret_hashes=""
+      {% for sname in (item.secrets | default([], true)) %}
+      _sname={{ sname | quote }}
+      if [ -r "${secrets_dir}/index.json" ] && [ -r "${secrets_dir}/values/${_sname}.secret" ]; then
+        _senv="$(jq -r --arg n "$_sname" '.[$n].env // empty' "${secrets_dir}/index.json" 2>/dev/null || true)"
+        if [ -n "$_senv" ]; then
+          _ssha="$(sha256sum "${secrets_dir}/values/${_sname}.secret" | awk '{print $1}')"
+          custom_secret_hashes="${custom_secret_hashes:+${custom_secret_hashes},}${_senv}=${_ssha}"
+        fi
+        if jq -e --arg n "$_sname" --arg gw "$gw" '.[$n] | ((.port // 443) == 443) and ((.hosts // []) | index($gw) != null)' "${secrets_dir}/index.json" >/dev/null 2>&1; then
+          gw_secret_allowed="1"
+        fi
+      fi
+      {% endfor %}
       sudo -u {{ audit_sandbox_user | quote }} \
         env XDG_RUNTIME_DIR="/run/user/{{ audit_sandbox_uid_cmd.stdout | trim }}" MSB_LIBKRUNFW_PATH={{ audit_msb_libkrunfw | quote }} \
-        {{ audit_workspace_helper | quote }} exec "$inst" -- bash -s "$mode" "$has_lan" "$gw" "$token_sha" "$internet" "$forge_access" "$forge_hosts" <<'GUEST'
+        {{ audit_workspace_helper | quote }} exec "$inst" -- bash -s "$mode" "$has_lan" "$gw" "$token_sha" "$internet" "$forge_access" "$forge_hosts" "$gw_secret_allowed" "$custom_secret_hashes" <<'GUEST'
       set -euo pipefail
-      mode="$1"; has_lan="$2"; gw="$3"; token_sha="$4"; internet="$5"; forge_access="$6"; forge_hosts="$7"
+      mode="$1"; has_lan="$2"; gw="$3"; token_sha="$4"; internet="$5"; forge_access="$6"; forge_hosts="$7"; gw_secret_allowed="$8"; custom_secret_hashes="$9"
       h="host.microsandbox.internal"
       fail() { echo "guest isolation violation ($mode): $*" >&2; exit 1; }
       require_bins() {
@@ -549,11 +566,25 @@
         [ ! -e /root/.ssh/id_ecdsa ] && [ ! -e /root/.ssh/id_ed25519 ] || fail "no-forge microVM unexpectedly holds a forge SSH key"
       fi
 
+      if [ -n "$custom_secret_hashes" ]; then
+        require_bins sha256sum awk
+        IFS=',' read -r -a _shashes <<< "$custom_secret_hashes"
+        for _pair in "${_shashes[@]}"; do
+          _env="${_pair%%=*}"; _sha="${_pair#*=}"
+          [ -n "$_env" ] && [ -n "$_sha" ] || continue
+          _val="${!_env:-}"
+          if [ -n "$_val" ]; then
+            _gsha="$(printf '%s' "$_val" | sha256sum | awk '{print $1}')"
+            [ "$_gsha" != "$_sha" ] || fail "raw custom API secret ${_env} leaked inside microVM"
+          fi
+        done
+      fi
+
       if [ "$mode" = "worker" ]; then
         blocked "$h" {{ paseo_server_port | default(6767) | int }} || fail "worker reached Paseo port"
         blocked "$h" {{ paseo_pi_bridge_port | default(6768) | int }} || fail "worker reached Pi bridge port"
         blocked "$h" {{ paseo_bots_relay_port | default(6769) | int }} || fail "worker reached bots relay port"
-        if [ "$has_lan" = "0" ]; then
+        if [ "$has_lan" = "0" ] && [ "$gw_secret_allowed" = "0" ]; then
           blocked "$gw" 443 || fail "no-LAN worker reached LAN gateway ${gw}:443"
         fi
         if [ "$forge_access" = "1" ] && [ -n "$token_sha" ] && [ -n "${FORGE_TOKEN:-}" ]; then
@@ -676,6 +707,87 @@
       - audit_dev_readable.stdout_lines | length == 0
     fail_msg: "The Paseo account can read trust zone files: {{ audit_dev_readable.stdout_lines }}."
 
+- name: Verify secrets store directory and file ownership/permissions
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      sdir={{ (devbox_secrets_dir | default('/var/lib/devbox/secrets')) | quote }}
+      owner={{ audit_sandbox_user | quote }}
+      for d in "$sdir" "$sdir/values" "$sdir/forges"; do
+        [ -d "$d" ] || { echo "missing secrets dir $d" >&2; exit 1; }
+        meta="$(stat -c '%U:%G %a' "$d")"
+        [ "$meta" = "${owner}:${owner} 700" ] || { echo "bad dir perms on $d: $meta" >&2; exit 1; }
+      done
+      while IFS= read -r -d '' f; do
+        meta="$(stat -c '%U:%G %a' "$f")"
+        [ "$meta" = "${owner}:${owner} 600" ] || { echo "bad file perms on $f: $meta" >&2; exit 1; }
+      done < <(find "$sdir" -maxdepth 2 -type f \( -name 'index.json' -o -name '*.secret' -o -name '*.token' \) -print0)
+  register: audit_secrets_perms
+  changed_when: false
+  failed_when: false
+
+- name: Assert secrets store permissions are strictly 0700/0600 devbox:devbox
+  ansible.builtin.assert:
+    that:
+      - audit_secrets_perms.rc == 0
+    fail_msg: "Secrets store permission check failed: {{ audit_secrets_perms.stderr | default('') | trim }}"
+
+- name: Verify custom API secrets store permissions and validation guardrails
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      audit_env="audit-bad-env-$$"
+      audit_host="audit-bad-host-$$"
+      cleanup() {
+        sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} secret rm "$audit_env" >/dev/null 2>&1 || true
+        sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} secret rm "$audit_host" >/dev/null 2>&1 || true
+      }
+      trap cleanup EXIT
+      out="$(sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} secret list --json)"
+      printf '%s\n' "$out" | jq -e 'type == "array"' >/dev/null
+      for bad_env in FORGE_TOKEN LD_PRELOAD PATH MSB_HOME; do
+        rc=0
+        printf 'x' | sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} \
+          secret set "$audit_env" --env "$bad_env" --hosts example.com >/dev/null 2>&1 || rc=$?
+        [ "$rc" -eq 2 ] || { echo "expected rc=2 for forbidden env $bad_env, got $rc" >&2; exit 1; }
+      done
+      for bad_host in 127.0.0.1 0.1.2.3 host.microsandbox.internal localhost; do
+        rc=0
+        printf 'x' | sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} \
+          secret set "$audit_host" --env AUDIT_TEST_KEY --hosts "$bad_host" >/dev/null 2>&1 || rc=$?
+        [ "$rc" -eq 2 ] || { echo "expected rc=2 for forbidden host $bad_host, got $rc" >&2; exit 1; }
+      done
+      forges_out="$(sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} secret forges --json)"
+      printf '%s\n' "$forges_out" | jq -e 'type == "array"' >/dev/null
+      ! printf '%s\n' "$forges_out" | grep -q 'PRIVATE KEY' || { echo "secret forges leaked private key" >&2; exit 1; }
+      rc=0
+      printf 'x' | sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} \
+        secret forge-token nonexistent-forge-$$ >/dev/null 2>&1 || rc=$?
+      [ "$rc" -eq 2 ] || { echo "expected rc=2 for undeclared forge token, got $rc" >&2; exit 1; }
+      rc=0
+      printf 'not-a-key\n' | sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} \
+        secret forge-ssh-key nonexistent-forge-$$ >/dev/null 2>&1 || rc=$?
+      [ "$rc" -eq 2 ] || { echo "expected rc=2 for undeclared forge ssh key, got $rc" >&2; exit 1; }
+      first_forge="$(printf '%s\n' "$forges_out" | jq -r '.[0].name // empty')"
+      if [ -n "$first_forge" ]; then
+        rc=0
+        printf 'not-a-key\n' | sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} \
+          secret forge-ssh-key "$first_forge" >/dev/null 2>&1 || rc=$?
+        [ "$rc" -eq 2 ] || { echo "expected rc=2 for invalid ssh key on $first_forge, got $rc" >&2; exit 1; }
+      fi
+  become_user: "{{ audit_dev_name }}"
+  register: audit_custom_secrets
+  changed_when: false
+  failed_when: false
+
+- name: Assert custom API secrets helper enforces env and host guardrails
+  ansible.builtin.assert:
+    that:
+      - audit_custom_secrets.rc | default(1) == 0
+    fail_msg: "Custom API secrets validation check failed: {{ audit_custom_secrets.stderr | default('') | trim }}"
+
 - name: Verify SSH and kernel security hardening baselines
   ansible.builtin.shell:
     executable: /bin/bash
@@ -778,7 +890,7 @@
   ansible.builtin.command:
     cmd: >-
       sudo -n -u {{ audit_sandbox_user }} {{ audit_workspace_helper }}
-      exec audit-probe -- cat /etc/devbox/{{ audit_relay_forge | default('forgejo') }}.token
+      exec audit-probe -- cat {{ devbox_secrets_dir | default('/var/lib/devbox/secrets') }}/forges/{{ audit_relay_forge | default('forgejo') }}.token
   become: true
   become_user: "{{ audit_dev_name }}"
   register: audit_exec_denied

@@ -44,7 +44,11 @@ RELAY_PORT={{ git_broker_ssh_port | default(2222) }}
 RELAY_KNOWN_HOSTS=/etc/devbox/relay_known_hosts
 RELAY_KEY_HELPER={{ devbox_relay_key_helper | quote }}
 HOST_ALIAS=host.microsandbox.internal
-TOKEN_DIR=/etc/devbox
+SECRETS_DIR={{ devbox_secrets_dir | default('/var/lib/devbox/secrets') | quote }}
+SECRETS_INDEX="$SECRETS_DIR/index.json"
+SECRETS_VALUES="$SECRETS_DIR/values"
+SECRETS_LOCK="$SECRETS_DIR/.lock"
+TOKEN_DIR="$SECRETS_DIR/forges"
 PI_ENABLED={{ '1' if ('pi' in (devbox_agents | default(['pi']))) else '0' }}
 AGY_ENABLED={{ '1' if ('antigravity' in (devbox_agents | default(['pi']))) else '0' }}
 VIBE_ENABLED={{ '1' if ('mistral-vibe' in (devbox_agents | default(['pi']))) else '0' }}
@@ -122,10 +126,11 @@ trap rollback EXIT
 
 usage() {
   cat >&2 <<'USAGE'
-usage: devbox-workspace create [--mode <worker|full|bot>] [--memory-gb <GB>] [--internet <allow|inference|deny>] [--forge-access <allow|deny>] [--lan-allow <rule>]... (--scratch | [--bot-name <slug>] --forge <name|public|none> (--repo <owner/name> | --url <https-url>) [--branch <name>] [--sha <commit>]) --instance <slug>
-       devbox-workspace rebuild <instance> [--memory-gb <GB>] [--internet <allow|inference|deny>] [--forge-access <allow|deny>] [--lan-allow <rule>]... [--clear-lan]
+usage: devbox-workspace create [--mode <worker|full|bot>] [--memory-gb <GB>] [--internet <allow|inference|deny>] [--forge-access <allow|deny>] [--lan-allow <rule>]... [--secret <name>]... (--scratch | [--bot-name <slug>] --forge <name|public|none> (--repo <owner/name> | --url <https-url>) [--branch <name>] [--sha <commit>]) --instance <slug>
+       devbox-workspace rebuild <instance> [--memory-gb <GB>] [--internet <allow|inference|deny>] [--forge-access <allow|deny>] [--lan-allow <rule>]... [--clear-lan] [--secret <name>]... [--clear-secrets]
        devbox-workspace archive|destroy|stop|resume <instance>
        devbox-workspace keep-alive <instance> on|off
+       devbox-workspace secret list [--json] | secret set <name> --env <VAR> --hosts <h1,h2> [--port <p>] [--description <text>] < value | secret rm <name> | secret forges [--json] | secret forge-token <forge> < token | secret forge-ssh-key <forge> < key
        devbox-workspace import --forge <name> --repo <owner/name> | cleanup-import <slug>
        devbox-workspace ls [--json] | prune [--apply] | doctor | exec <instance> -- <cmd...>
 USAGE
@@ -146,8 +151,200 @@ assert_bot_dir_safe() {
     || die "bot directory '$1' must be a non-symlink directory under $PASEO_BOTS_MOUNT_DIR" 2
 }
 instance_ok() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; }
+secret_name_ok() { [[ "$1" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]]; }
+secret_env_ok() {
+  [[ "$1" =~ ^[A-Z][A-Z0-9_]{0,63}$ ]] || return 1
+  case "$1" in
+    FORGE_TOKEN|PATH|HOME|USER|LOGNAME|SHELL|TERM|TMPDIR|TEMP|TMP|PWD|OLDPWD|IFS|ENV|BASH_ENV|CDPATH|GLOBIGNORE|PROMPT_COMMAND|PS1|PS2|PS4|LANG|LANGUAGE|TZ|EDITOR|VISUAL|PAGER|MANPATH|HOSTALIASES|LOCALDOMAIN|RES_OPTIONS|GCONV_PATH|GETCONF_DIR|NLSPATH|LOCPATH|MALLOC_CHECK_|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|SSL_CERT_FILE|SSL_CERT_DIR|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE|NODE_EXTRA_CA_CERTS|NODE_OPTIONS|NODE_TLS_REJECT_UNAUTHORIZED|PYTHONPATH|PYTHONHOME|PYTHONSTARTUP|PERL5LIB|PERL5OPT|RUBYOPT|CLASSPATH|JAVA_TOOL_OPTIONS)
+      return 1 ;;
+    LD_*|DYLD_*|LC_*|MSB_*|XDG_*|DBUS_*|SYSTEMD_*|SSH_*|GIT_*|BASH_*|PASEO_*|DEVBOX_*|SUDO_*|KRUN_*|OPENSSL_*|CURL_*|NPM_*|YARN_*|PNPM_*|UV_*|PIP_*)
+      return 1 ;;
+  esac
+  return 0
+}
 sha_ok() { [[ "$1" =~ ^[0-9a-f]{7,40}$ ]]; }
 url_ok() { [[ "$1" =~ ^https://[A-Za-z0-9._:/-]+$ ]]; }
+
+# Validate and resolve requested custom secret names into JSON {names, specs}.
+resolve_workspace_secrets() {
+  python3 - "$SECRETS_INDEX" "$SECRETS_VALUES" "$@" <<'PY'
+import json, os, re, sys
+
+idx_path, val_dir, *raw_names = sys.argv[1:]
+name_re = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+try:
+    with open(idx_path, "r", encoding="utf-8") as fh:
+        index = json.load(fh)
+    if not isinstance(index, dict):
+        index = {}
+except FileNotFoundError:
+    index = {}
+
+names, seen_names, seen_envs, specs = [], set(), {}, {}
+for raw in raw_names:
+    s = raw.strip().lower()
+    if not s:
+        continue
+    if not name_re.fullmatch(s):
+        sys.stderr.write(f"invalid --secret name '{raw}'\n")
+        sys.exit(2)
+    if s in seen_names:
+        continue
+    entry = index.get(s)
+    if not isinstance(entry, dict):
+        sys.stderr.write(f"unknown secret '{s}'\n")
+        sys.exit(2)
+    vpath = os.path.join(val_dir, f"{s}.secret")
+    if not os.path.isfile(vpath) or os.path.getsize(vpath) == 0:
+        sys.stderr.write(f"secret '{s}' has no stored value\n")
+        sys.exit(3)
+    env = entry.get("env", "")
+    if env in seen_envs:
+        sys.stderr.write(f"secrets '{seen_envs[env]}' and '{s}' both use env variable '{env}'\n")
+        sys.exit(2)
+    seen_envs[env] = s
+    seen_names.add(s)
+    names.append(s)
+    specs[s] = {
+        "env": env,
+        "hosts": entry.get("hosts", []),
+        "port": int(entry.get("port", 443)),
+    }
+
+if len(names) > 16:
+    sys.stderr.write("too many --secret entries (max 16)\n")
+    sys.exit(2)
+print(json.dumps({"names": names, "specs": specs}, sort_keys=True))
+PY
+}
+
+# Build msb network allow rules, secret specs, intercept ports, and private-IP flag for custom secrets.
+build_custom_secret_plan() {
+  local secrets_csv="$1" passthrough_csv="$2" lan_enabled="${3:-$LAN_ENABLED}"
+  python3 - "$SECRETS_INDEX" "$SECRETS_VALUES" "$secrets_csv" "$passthrough_csv" "$lan_enabled" <<'PY'
+import ipaddress, json, os, re, socket, sys
+
+idx_path, val_dir, sec_csv, pt_csv, lan_flag = sys.argv[1:6]
+lan_enabled = lan_flag == "1"
+names = [n for n in sec_csv.split(",") if n]
+if not names:
+    print(json.dumps({"allow_rules": [], "secret_specs": [], "intercept_ports": [], "has_private": False}))
+    sys.exit(0)
+
+with open(idx_path, "r", encoding="utf-8") as fh:
+    index = json.load(fh)
+if not isinstance(index, dict):
+    sys.stderr.write("corrupt secrets index\n")
+    sys.exit(3)
+
+base_pt = []
+for h in pt_csv.split(","):
+    h = h.strip().lower()
+    if h and h not in base_pt:
+        base_pt.append(h)
+
+cgnat = ipaddress.ip_network("100.64.0.0/10")
+ipv4_zero = ipaddress.ip_network("0.0.0.0/8")
+cloud_meta_ips = {ipaddress.IPv4Address("100.100.100.200"), ipaddress.IPv4Address("192.0.0.192")}
+env_re = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+host_re = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+
+def norm_ip(ip):
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    return ip
+
+def is_forbidden_ip(ip):
+    ip = norm_ip(ip)
+    if isinstance(ip, ipaddress.IPv4Address) and (ip in ipv4_zero or ip in cloud_meta_ips):
+        return True
+    return ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast or ip.is_reserved
+
+def is_private_ip(ip):
+    ip = norm_ip(ip)
+    return ip.is_private or (isinstance(ip, ipaddress.IPv4Address) and ip in cgnat)
+
+allow_rules, secret_specs, intercept_ports = [], [], set()
+has_private = False
+seen_envs = set()
+dns_cache = {}
+
+for s in names:
+    entry = index.get(s)
+    if not isinstance(entry, dict):
+        sys.stderr.write(f"secret '{s}' no longer exists\n")
+        sys.exit(3)
+    vpath = os.path.join(val_dir, f"{s}.secret")
+    if not os.path.isfile(vpath) or os.path.getsize(vpath) == 0:
+        sys.stderr.write(f"secret '{s}' value is missing\n")
+        sys.exit(3)
+    env = str(entry.get("env", ""))
+    if not env_re.fullmatch(env) or env in seen_envs or env == "FORGE_TOKEN":
+        sys.stderr.write(f"invalid or duplicate secret env '{env}'\n")
+        sys.exit(3)
+    seen_envs.add(env)
+    hosts = [str(h).strip().lower() for h in entry.get("hosts", []) if str(h).strip()]
+    port = int(entry.get("port", 443))
+    if not hosts or port < 1 or port > 65535:
+        sys.stderr.write(f"corrupt secret entry '{s}'\n")
+        sys.exit(3)
+
+    intercept_ports.add(port)
+    for h in hosts:
+        try:
+            ip = ipaddress.IPv4Address(h)
+            if is_forbidden_ip(ip):
+                sys.stderr.write(f"disallowed secret host IP '{h}'\n")
+                sys.exit(3)
+            if is_private_ip(ip):
+                if not lan_enabled:
+                    sys.stderr.write(f"private secret host '{h}' is disabled by host LAN policy\n")
+                    sys.exit(2)
+                has_private = True
+        except ValueError:
+            if len(h) > 253 or not host_re.fullmatch(h) or h in ("localhost", "microsandbox.internal") or h.endswith(".localhost") or h.endswith(".microsandbox.internal"):
+                sys.stderr.write(f"invalid secret host '{h}' in store\n")
+                sys.exit(3)
+            if h not in dns_cache:
+                resolved = []
+                try:
+                    for *_, sockaddr in socket.getaddrinfo(h, None, type=socket.SOCK_STREAM):
+                        try:
+                            resolved.append(ipaddress.ip_address(sockaddr[0]))
+                        except ValueError:
+                            pass
+                except OSError:
+                    sys.stderr.write(f"warning: could not resolve secret host '{h}' during planning\n")
+                dns_cache[h] = resolved
+            for rip in dns_cache[h]:
+                if is_forbidden_ip(rip):
+                    sys.stderr.write(f"secret host '{h}' resolves to disallowed address '{rip}'\n")
+                    sys.exit(3)
+                if is_private_ip(rip):
+                    if not lan_enabled:
+                        sys.stderr.write(f"private secret host '{h}' ({rip}) is disabled by host LAN policy\n")
+                        sys.exit(2)
+                    has_private = True
+        allow_rules.append(f"allow@{h}:tcp:{port}")
+
+    opts = []
+    host_set = set(hosts)
+    pt = [p for p in base_pt if p not in host_set]
+    if len(pt) == 1:
+        opts.append(f"passthrough={pt[0]}")
+    elif len(pt) > 1:
+        opts.append(f"passthrough=[{','.join(pt)}]")
+    spec = f"{env}:{','.join(opts)}@{','.join(hosts)}" if opts else f"{env}@{','.join(hosts)}"
+    secret_specs.append(spec)
+
+print(json.dumps({
+    "allow_rules": allow_rules,
+    "secret_specs": secret_specs,
+    "intercept_ports": sorted(intercept_ports),
+    "has_private": has_private,
+}))
+PY
+}
 
 # Normalize, validate and deduplicate LAN rules, then print a JSON array.
 normalize_and_validate_lan_rules() {
@@ -254,7 +451,7 @@ for *_, sockaddr in infos:
 PY
 }
 
-forge_exists() { forge_name_ok "$1" && { [ -r "$TOKEN_DIR/$1.token" ] || [ -n "$(forge_detail "$1" 2)" ]; }; }
+forge_exists() { forge_name_ok "$1" && [ -n "$(forge_detail "$1" 2)" ]; }
 forge_detail() { awk -v want="$1" -v col="$2" '$1 == want { print $col; exit }' /etc/devbox/forges.detail 2>/dev/null; }
 find_instance() {
   instance_ok "$1" || return 0
@@ -307,17 +504,17 @@ Host git-broker
 CONF
 }
 
-# Create the microVM with its mounts, network rules, and forge secret proxy.
+# Create the microVM with its mounts, network rules, and secret proxies.
 provision_msb_vm() {
   local instance="$1" mode="$2" forge="$3" dir="$4" clone="$5" guest_root="$6"
   local sessions_host="$7" sessions="$8" mem_mb="$9" bot_name_arg="${10}" key_file="${11}"
-  local internet="${12}" forge_access="${13}"
-  shift 13
+  local internet="${12}" forge_access="${13}" secrets_csv="${14}"
+  shift 14
   local -a lan_allow=("$@")
   local sb="$dir/.devbox"
   local -a msb_mounts=() secret_args=() tls_args=() docker_args=() dns_args=(--dns-nameserver 127.0.0.53)
-  local -a deny_rules=() allow_rules=()
-  local cpus="$CPUS" no_rebind=0 need_tls_intercept=0 h
+  local -a deny_rules=() allow_rules=() intercept_ports=()
+  local cpus="$CPUS" no_rebind=0 need_tls_intercept=0 has_any_secret=0 has_private_secret=0 h
   local forge_for_msb="$forge"
 
   if [ "$internet" = "allow" ]; then
@@ -403,7 +600,8 @@ provision_msb_vm() {
         secret_hosts="$fhost${fapi_hosts:+,$fapi_hosts}"
         # --tls-intercept blocks QUIC/HTTP3 on intercepted ports by default so HTTPS falls back to TCP for token substitution.
         if [ -r "$TOKEN_DIR/$forge.token" ]; then
-          secret_args+=(--secret "FORGE_TOKEN:passthrough=$HOST_ALIAS@$secret_hosts" --secret-violation-action block-and-log)
+          secret_args+=(--secret "FORGE_TOKEN:passthrough=$HOST_ALIAS@$secret_hosts")
+          has_any_secret=1
         else
           say "warning: $TOKEN_DIR/$forge.token absent — booting without forge API token"
         fi
@@ -417,21 +615,60 @@ provision_msb_vm() {
     fi
   fi
 
-  if [ -n "${lan_allow[0]:-}" ]; then
-    local r suffix
+  if [ -n "$secrets_csv" ]; then
+    local -a pt_hosts=("$HOST_ALIAS")
+    if [ "$AGY_ENABLED" = "1" ]; then
+      for h in ${INFERENCE_AGY_HOSTS[@]+"${INFERENCE_AGY_HOSTS[@]}"}; do [ -n "$h" ] && pt_hosts+=("$h"); done
+    fi
+    if [ "$VIBE_ENABLED" = "1" ]; then
+      for h in ${INFERENCE_VIBE_HOSTS[@]+"${INFERENCE_VIBE_HOSTS[@]}"}; do [ -n "$h" ] && pt_hosts+=("$h"); done
+    fi
+    local pt_csv; pt_csv="$(IFS=','; printf '%s' "${pt_hosts[*]}")"
+    local sec_plan sec_rc=0
+    sec_plan="$(build_custom_secret_plan "$secrets_csv" "$pt_csv" "$LAN_ENABLED" 8>&-)" || sec_rc=$?
+    [ "$sec_rc" -eq 0 ] || exit "$sec_rc"
+    local item
+    while IFS= read -r item; do [ -n "$item" ] && allow_rules+=("$item"); done < <(printf '%s\n' "$sec_plan" | jq -r '.allow_rules[]')
+    while IFS= read -r item; do [ -n "$item" ] && secret_args+=(--secret "$item") && has_any_secret=1; done < <(printf '%s\n' "$sec_plan" | jq -r '.secret_specs[]')
+    while IFS= read -r item; do [ -n "$item" ] && intercept_ports+=("$item"); done < <(printf '%s\n' "$sec_plan" | jq -r '.intercept_ports[]')
+    need_tls_intercept=1
+    if [ "$(printf '%s\n' "$sec_plan" | jq -r '.has_private')" = "true" ]; then
+      no_rebind=1
+      has_private_secret=1
+    fi
+  fi
+
+  if [ "$has_any_secret" = 1 ]; then
+    secret_args+=(--secret-violation-action block-and-log)
+  fi
+
+  if [ -n "${lan_allow[0]:-}" ] || [ "$has_private_secret" = 1 ]; then
+    {% if ollama_enabled | default(true) %}
+    # Block direct host loopback Ollama (must go through LiteLLM) without blocking remote LAN Ollama servers.
+    deny_rules+=("deny@host:tcp:{{ ollama_port | default(11434) | int }}")
+    {% endif %}
+    if [ "$SPAN" -gt 0 ]; then
+      local ssh_range="$BASE-$((BASE + SPAN - 1))"
+      [ "$SPAN" -eq 1 ] && ssh_range="$BASE"
+      deny_rules+=("deny@host:tcp:$ssh_range")
+    fi
     if [ "$FORWARD_PORT_SPAN" -gt 0 ]; then
       local forward_range="$FORWARD_PORT_BASE-$((FORWARD_PORT_BASE + FORWARD_PORT_SPAN - 1))"
       [ "$FORWARD_PORT_SPAN" -eq 1 ] && forward_range="$FORWARD_PORT_BASE"
       deny_rules+=("deny@host:tcp:$forward_range" "deny@private:tcp:$forward_range")
     fi
     if [ "$mode" = "worker" ]; then
-      # Block Worker (LAN) from reaching Paseo, bots relay, or Pi tool bridge on gateway or host LAN IPs.
+      # Block Worker (LAN / private API) from reaching Paseo, bots relay, or Pi tool bridge on gateway or host LAN IPs.
       deny_rules+=("deny@host:tcp:$PASEO_PORT" "deny@private:tcp:$PASEO_PORT" "deny@host:tcp:$BOTS_RELAY_PORT" "deny@private:tcp:$BOTS_RELAY_PORT")
       [ "$PI_BRIDGE_PORT" -gt 0 ] && deny_rules+=("deny@host:tcp:$PI_BRIDGE_PORT" "deny@private:tcp:$PI_BRIDGE_PORT")
     elif [ -z "$bot_name_arg" ]; then
       # Only paseo-bots (--bot-name) may reach the bots relay; block it for Full Access and native Bots.
       deny_rules+=("deny@host:tcp:$BOTS_RELAY_PORT" "deny@private:tcp:$BOTS_RELAY_PORT")
     fi
+  fi
+
+  if [ -n "${lan_allow[0]:-}" ]; then
+    local r suffix
     for r in "${lan_allow[@]}"; do
       if [[ "$r" == "private" || "$r" == private:* ]]; then
         # Expand "private" strictly to RFC1918 CIDRs (never 169.254/16 or 100.64/10).
@@ -453,7 +690,21 @@ provision_msb_vm() {
   [ -n "${all_rules[0]:-}" ] || all_rules=("deny@public")
   local rules; rules="$(IFS=','; printf '%s' "${all_rules[*]}")"
   [ "$no_rebind" = 1 ] && dns_args+=(--no-dns-rebind-protection)
-  [ "$need_tls_intercept" = 1 ] && tls_args+=(--tls-intercept)
+  if [ "$need_tls_intercept" = 1 ]; then
+    tls_args+=(--tls-intercept)
+    local has_non_443=0 p
+    for p in ${intercept_ports[@]+"${intercept_ports[@]}"}; do
+      [ "$p" != "443" ] && has_non_443=1 && break
+    done
+    if [ "$has_non_443" = 1 ]; then
+      # Passing --tls-intercept-port overrides the default 443 in msb, so always include 443 alongside custom ports.
+      local -a uniq_ports=()
+      mapfile -t uniq_ports < <(printf '%s\n' 443 "${intercept_ports[@]}" | sort -nu)
+      for p in "${uniq_ports[@]}"; do
+        [ -n "$p" ] && tls_args+=(--tls-intercept-port "$p")
+      done
+    fi
+  fi
 
   if [ "$PI_ENABLED" = "1" ]; then
     [ -r "$PI_MODELS_FILE" ] || die "missing Pi models catalog $PI_MODELS_FILE" 3
@@ -478,7 +729,7 @@ provision_msb_vm() {
     --net-default-egress deny --net-rule "$rules" "${dns_args[@]}" "${tls_args[@]}" "${secret_args[@]}"
     --cpus "$cpus" --memory "${mem_mb}M" --thp madvise --nested-virt false
   )
-  run_msb_vm "$forge_for_msb" "$instance" "${msb_cmd[@]}" >&2 8>&- || die "msb create failed" 3
+  run_msb_vm "$forge_for_msb" "$secrets_csv" "$instance" "${msb_cmd[@]}" >&2 8>&- || die "msb create failed" 3
 }
 
 # Stream agy/vibe guest sessions into an opaque host tar (never unpacked on host, capped at 256 MiB).
@@ -629,21 +880,50 @@ sync_agy_auth() {
     || say "warning: failed to write Antigravity settings in $instance"
 }
 
-# Inject FORGE_TOKEN via shell builtin (not external env) to avoid /proc/<pid>/cmdline exposure.
-run_msb_with_forge() {
-  local forge="$1"; shift
-  if [ "$forge" != "public" ] && [ "$forge" != "none" ] && [ -r "$TOKEN_DIR/$forge.token" ]; then
-    local tok; tok="$(<"$TOKEN_DIR/$forge.token")"
-    FORGE_TOKEN="$tok" "$@"
-  else
-    "$@"
-  fi
+# Inject FORGE_TOKEN and attached custom API secrets via shell builtin export (never /proc/<pid>/cmdline).
+run_msb_with_secrets() {
+  local forge="$1" secrets_csv="$2"; shift 2
+  (
+    if [ "$forge" != "public" ] && [ "$forge" != "none" ] && [ -r "$TOKEN_DIR/$forge.token" ]; then
+      local tok; tok="$(<"$TOKEN_DIR/$forge.token")"
+      export FORGE_TOKEN="$tok"
+    fi
+    if [ -n "$secrets_csv" ]; then
+      local -a snames=()
+      IFS=',' read -r -a snames <<< "$secrets_csv"
+      local sname senv sval vpath
+      for sname in "${snames[@]}"; do
+        [ -n "$sname" ] || continue
+        secret_name_ok "$sname" || die "corrupt secret name '$sname'" 3
+        if [ -n "${FALLBACK_SECRET_META:-}" ] && [ -r "$FALLBACK_SECRET_META" ]; then
+          senv="$(jq -r --arg n "$sname" '.secretSpecs[$n].env // ""' "$FALLBACK_SECRET_META" 2>/dev/null || true)"
+          [ -n "$senv" ] || senv="$(jq -r --arg n "$sname" '.[$n].env // ""' "$SECRETS_INDEX" 2>/dev/null || true)"
+          if [ -n "$senv" ] && secret_env_ok "$senv"; then
+            export "${senv}=__devbox_backup_placeholder__"
+          fi
+          continue
+        fi
+        senv="$(jq -r --arg n "$sname" '.[$n].env // ""' "$SECRETS_INDEX" 2>/dev/null || true)"
+        vpath="$SECRETS_VALUES/$sname.secret"
+        if [ -z "$senv" ] || [ ! -r "$vpath" ] || [ ! -s "$vpath" ]; then
+          [ "${ALLOW_MISSING_SECRETS:-0}" = "1" ] && continue
+          die "secret '$sname' no longer exists; rebuild this workspace to update its secrets" 3
+        fi
+        secret_env_ok "$senv" || die "disallowed secret env '$senv'" 3
+        sval=""
+        IFS= read -r -d '' sval < "$vpath" || true
+        [ -n "$sval" ] || die "secret '$sname' value is empty" 3
+        export "${senv}=${sval}"
+      done
+    fi
+    exec "$@"
+  )
 }
 
 # Spawn msb VM daemons in devbox's user slice so paseo-server restarts never kill running microVMs.
 run_msb_vm() {
-  local forge="$1" instance="$2"; shift 2
-  run_msb_with_forge "$forge" systemd-run --user --scope --quiet \
+  local forge="$1" secrets_csv="$2" instance="$3"; shift 3
+  run_msb_with_secrets "$forge" "$secrets_csv" systemd-run --user --scope --quiet \
     --slice=app-devbox-vm.slice --description="Sandbox microVM $instance (microsandbox)" -- "$@"
 }
 
@@ -654,6 +934,7 @@ json_connection() {
      connection: {type: "ssh", host: $host, port: (.port | tonumber),
                   username: "root", identityFile: .keyFile, identitiesOnly: true}}
     + (if ((.lanAllow // []) | length) > 0 then {lanAllow: .lanAllow} else {} end)
+    + (if ((.secrets // []) | length) > 0 then {secrets: .secrets} else {} end)
     + (if (.internet // "allow") != "allow" then {internet: .internet} else {} end)
     + (if .forgeAccess == false then {forgeAccess: false} else {} end)
     + (if .memoryMb != null then {memoryMb: .memoryMb} else {} end)
@@ -683,7 +964,7 @@ checkout_branch() {
 cmd_create() {
   local mode="worker" forge="" repo="" url="" branch="" sha="" instance="" bot_name_arg="" bot_dir="" mem_gb_arg="" scratch=0
   local internet="allow" forge_access="allow"
-  local -a lan_allow=()
+  local -a lan_allow=() secret_names=()
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --mode) mode="${2:-}"; shift 2 ;;
@@ -691,6 +972,7 @@ cmd_create() {
       --internet) internet="${2:-}"; shift 2 ;;
       --forge-access) forge_access="${2:-}"; shift 2 ;;
       --lan-allow) lan_allow+=("${2:-}"); shift 2 ;;
+      --secret) secret_names+=("${2:-}"); shift 2 ;;
       --bot-name) bot_name_arg="${2:-}"; shift 2 ;;
       --scratch) scratch=1; shift ;;
       --forge) forge="${2:-}"; shift 2 ;;
@@ -719,6 +1001,15 @@ cmd_create() {
     [ "$LAN_ENABLED" = "1" ] || die "LAN access is disabled by host policy" 2
     lan_allow_json="$(normalize_and_validate_lan_rules "${lan_allow[@]}")" || exit 2
     mapfile -t lan_allow < <(printf '%s\n' "$lan_allow_json" | jq -r '.[]')
+  fi
+
+  local secrets_json="[]" secret_specs_json="{}" secrets_csv=""
+  if [ -n "${secret_names[0]:-}" ]; then
+    local resolved_sec
+    resolved_sec="$(resolve_workspace_secrets "${secret_names[@]}")" || exit $?
+    secrets_json="$(printf '%s\n' "$resolved_sec" | jq -c '.names')"
+    secret_specs_json="$(printf '%s\n' "$resolved_sec" | jq -c '.specs')"
+    secrets_csv="$(printf '%s\n' "$resolved_sec" | jq -r '.names | join(",")')"
   fi
 
   local owner="" name=""
@@ -823,13 +1114,14 @@ cmd_create() {
         --arg tree_dir "$tree_dir" --arg bot_name "$bot_name_arg" --arg image "$IMAGE" \
         --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg pid "$$" \
         --arg internet "$internet" --arg forge_access "$forge_access" \
-        --argjson lan "$lan_allow_json" \
+        --argjson lan "$lan_allow_json" --argjson secrets "$secrets_json" --argjson secret_specs "$secret_specs_json" \
         '{repo: $repo, mode: $mode, forge: $forge, url: $url, branch: $branch, sha: "", instance: $instance,
           port: ($port | tonumber), projectRoot: $root, sessionsDir: $sessions, keyFile: $key, dir: $dir,
           created: $created, image: $image, creating: true, creatorPid: ($pid | tonumber)}
          + (if ($tree_dir | length) > 0 then {treeDir: $tree_dir} else {} end)
          + (if ($bot_name | length) > 0 then {botName: $bot_name} else {} end)
          + (if ($lan | length) > 0 then {lanAllow: $lan} else {} end)
+         + (if ($secrets | length) > 0 then {secrets: $secrets, secretSpecs: $secret_specs} else {} end)
          + (if $internet != "allow" then {internet: $internet} else {} end)
          + (if $forge_access == "deny" then {forgeAccess: false} else {} end)' \
     > "$dir/meta.json.tmp" && mv -f "$dir/meta.json.tmp" "$dir/meta.json"
@@ -871,7 +1163,7 @@ cmd_create() {
   local img_key="${img_meta[0]:-}" img_digest="${img_meta[1]:-}" img_built="${img_meta[2]:-}"
   local spec_hash; spec_hash="$(current_spec_hash)"
 
-  provision_msb_vm "$instance" "$mode" "$forge" "$dir" "$clone" "$guest_root" "$sessions_host" "$sessions" "$mem_mb" "$bot_name_arg" "$key_file" "$internet" "$forge_access" "${lan_allow[@]}"
+  provision_msb_vm "$instance" "$mode" "$forge" "$dir" "$clone" "$guest_root" "$sessions_host" "$sessions" "$mem_mb" "$bot_name_arg" "$key_file" "$internet" "$forge_access" "$secrets_csv" "${lan_allow[@]}"
   MADE_SANDBOX="$instance"
 
   # Start SSH endpoint immediately so msb ssh serve initializes in parallel with guest setup.
@@ -892,8 +1184,8 @@ cmd_create() {
 cmd_rebuild() {
   local instance="${1:-}"; [ -n "$instance" ] || usage; shift
   instance_ok "$instance" || die "instance must match [a-z0-9][a-z0-9-]*" 2
-  local mem_gb_arg="" clear_lan=0 internet_arg="" forge_access_arg=""
-  local -a lan_allow_arg=()
+  local mem_gb_arg="" clear_lan=0 clear_secrets=0 internet_arg="" forge_access_arg=""
+  local -a lan_allow_arg=() secret_arg=()
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --memory-gb) mem_gb_arg="${2:-}"; shift 2 ;;
@@ -901,12 +1193,15 @@ cmd_rebuild() {
       --forge-access) forge_access_arg="${2:-}"; shift 2 ;;
       --lan-allow) lan_allow_arg+=("${2:-}"); shift 2 ;;
       --clear-lan) clear_lan=1; shift ;;
+      --secret) secret_arg+=("${2:-}"); shift 2 ;;
+      --clear-secrets) clear_secrets=1; shift ;;
       *) die "unknown or disallowed rebuild option: $1" 2 ;;
     esac
   done
   [ -z "$internet_arg" ] || [[ "$internet_arg" =~ ^(allow|inference|deny)$ ]] || die "--internet must be 'allow', 'inference', or 'deny' (got '$internet_arg')" 2
   [ -z "$forge_access_arg" ] || [[ "$forge_access_arg" =~ ^(allow|deny)$ ]] || die "--forge-access must be 'allow' or 'deny' (got '$forge_access_arg')" 2
   [ "$clear_lan" = 0 ] || [ -z "${lan_allow_arg[0]:-}" ] || die "--clear-lan and --lan-allow are mutually exclusive" 2
+  [ "$clear_secrets" = 0 ] || [ -z "${secret_arg[0]:-}" ] || die "--clear-secrets and --secret are mutually exclusive" 2
   [ -r "$MSB_NETWORK_CONFIG" ] || die "missing msb network config $MSB_NETWORK_CONFIG" 3
 
   mkdir -p "$ROOT"; exec 8>"$LOCK_FILE"; flock 8
@@ -925,6 +1220,7 @@ cmd_rebuild() {
   local prev_forge_access="${rmeta[12]:-allow}"
   local internet="${internet_arg:-${rmeta[11]:-allow}}" forge_access="${forge_access_arg:-$prev_forge_access}"
   local prev_forge_for_msb; prev_forge_for_msb="$(effective_forge "$dir")"
+  local prev_secrets_csv; prev_secrets_csv="$(jq -r '(.secrets // []) | join(",")' "$dir/meta.json" 2>/dev/null || true)"
   [ -n "$forge" ] && [[ "$port" =~ ^[0-9]+$ ]] && [ -n "$guest_root" ] || { exec 8>&-; die "corrupt meta.json for $instance" 3; }
   [[ "$internet" =~ ^(allow|inference|deny)$ ]] || { exec 8>&-; die "corrupt internet policy '$internet' in meta.json for $instance" 3; }
   [[ "$forge_access" =~ ^(allow|deny)$ ]] || { exec 8>&-; die "corrupt forgeAccess policy '$forge_access' in meta.json for $instance" 3; }
@@ -951,6 +1247,38 @@ cmd_rebuild() {
       [ "$LAN_ENABLED" = "1" ] || { exec 8>&-; die "LAN access is disabled by host policy (pass --clear-lan to remove existing LAN rules)" 2; }
       lan_allow_json="$(normalize_and_validate_lan_rules "${lan_allow[@]}" 8>&-)" || { exec 8>&-; exit 2; }
       mapfile -t lan_allow < <(printf '%s\n' "$lan_allow_json" | jq -r '.[]')
+    fi
+  fi
+
+  local secrets_json="[]" secret_specs_json="{}" secrets_csv=""
+  if [ "$clear_secrets" = 1 ]; then
+    secrets_json="[]"
+    secret_specs_json="{}"
+    secrets_csv=""
+  elif [ -n "${secret_arg[0]:-}" ]; then
+    local resolved_sec
+    resolved_sec="$(resolve_workspace_secrets "${secret_arg[@]}" 8>&-)" || { local _rc=$?; exec 8>&-; exit "$_rc"; }
+    secrets_json="$(printf '%s\n' "$resolved_sec" | jq -c '.names')"
+    secret_specs_json="$(printf '%s\n' "$resolved_sec" | jq -c '.specs')"
+    secrets_csv="$(printf '%s\n' "$resolved_sec" | jq -r '.names | join(",")')"
+  else
+    local -a cur_secrets=() kept_secrets=()
+    mapfile -t cur_secrets < <(jq -r '(.secrets // [])[]' "$dir/meta.json" 2>/dev/null || true)
+    local sname
+    for sname in ${cur_secrets[@]+"${cur_secrets[@]}"}; do
+      [ -n "$sname" ] || continue
+      if [ -r "$SECRETS_INDEX" ] && [ -s "$SECRETS_VALUES/$sname.secret" ] && jq -e --arg n "$sname" 'has($n)' "$SECRETS_INDEX" >/dev/null 2>&1; then
+        kept_secrets+=("$sname")
+      else
+        say "warning: dropping deleted secret '$sname' during rebuild of $instance"
+      fi
+    done
+    if [ -n "${kept_secrets[0]:-}" ]; then
+      local resolved_sec
+      resolved_sec="$(resolve_workspace_secrets "${kept_secrets[@]}" 8>&-)" || { local _rc=$?; exec 8>&-; exit "$_rc"; }
+      secrets_json="$(printf '%s\n' "$resolved_sec" | jq -c '.names')"
+      secret_specs_json="$(printf '%s\n' "$resolved_sec" | jq -c '.specs')"
+      secrets_csv="$(printf '%s\n' "$resolved_sec" | jq -r '.names | join(",")')"
     fi
   fi
 
@@ -1035,10 +1363,10 @@ cmd_rebuild() {
       rm -f "$backup_tar"
       if [ "$cur_state" != "running" ]; then
         if [ "$cur_state" = "paused" ]; then
-          run_msb_vm "$prev_forge_for_msb" "$instance" "$MSB" resume "$instance" >/dev/null 2>&1 8>&- \
-            || run_msb_vm "$prev_forge_for_msb" "$instance" "$MSB" start "$instance" >/dev/null 2>&1 8>&- || true
+          ALLOW_MISSING_SECRETS=1 FALLBACK_SECRET_META="$dir/meta.json" run_msb_vm "$prev_forge_for_msb" "$prev_secrets_csv" "$instance" "$MSB" resume "$instance" >/dev/null 2>&1 8>&- \
+            || ALLOW_MISSING_SECRETS=1 FALLBACK_SECRET_META="$dir/meta.json" run_msb_vm "$prev_forge_for_msb" "$prev_secrets_csv" "$instance" "$MSB" start "$instance" >/dev/null 2>&1 8>&- || true
         else
-          run_msb_vm "$prev_forge_for_msb" "$instance" "$MSB" start "$instance" >/dev/null 2>&1 8>&- || true
+          ALLOW_MISSING_SECRETS=1 FALLBACK_SECRET_META="$dir/meta.json" run_msb_vm "$prev_forge_for_msb" "$prev_secrets_csv" "$instance" "$MSB" start "$instance" >/dev/null 2>&1 8>&- || true
         fi
         cur_state="$("$MSB" list 2>/dev/null 8>&- | awk -v n="$instance" '$1 == n { print $3 }' || true)"
       fi
@@ -1071,7 +1399,7 @@ cmd_rebuild() {
   local img_key="${img_meta[0]:-}" img_digest="${img_meta[1]:-}" img_built="${img_meta[2]:-}"
   local spec_hash; spec_hash="$(current_spec_hash)"
 
-  provision_msb_vm "$instance" "$mode" "$forge" "$dir" "$clone" "$guest_root" "$sessions_host" "$sessions" "$mem_mb" "$bot_name_arg" "$key_file" "$internet" "$forge_access" "${lan_allow[@]}"
+  provision_msb_vm "$instance" "$mode" "$forge" "$dir" "$clone" "$guest_root" "$sessions_host" "$sessions" "$mem_mb" "$bot_name_arg" "$key_file" "$internet" "$forge_access" "$secrets_csv" "${lan_allow[@]}"
   MADE_SANDBOX="$instance"
 
   systemctl --user restart "devbox-workspace@$instance" >&2 8>&- || { journalctl --user -u "devbox-workspace@$instance" -n 20 >&2 8>&- || true; die "SSH endpoint failed to start for $instance" 3; }
@@ -1085,10 +1413,12 @@ cmd_rebuild() {
     --arg image "$IMAGE" --arg mem_mb "$mem_mb" --arg rebuilt "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     --arg img_key "$img_key" --arg img_digest "$img_digest" --arg img_built "$img_built" \
     --arg spec_hash "$spec_hash" --arg bot_name "$bot_name_arg" \
-    --arg internet "$internet" --arg forge_access "$forge_access" --argjson lan "$lan_allow_json" \
-    'del(.creating, .creatorPid, .archived, .archivedAt, .lanAllow, .internet, .forgeAccess)
+    --arg internet "$internet" --arg forge_access "$forge_access" \
+    --argjson lan "$lan_allow_json" --argjson secrets "$secrets_json" --argjson secret_specs "$secret_specs_json" \
+    'del(.creating, .creatorPid, .archived, .archivedAt, .lanAllow, .secrets, .secretSpecs, .internet, .forgeAccess)
      + {image: $image, memoryMb: ($mem_mb | tonumber), specHash: $spec_hash, rebuiltAt: $rebuilt}
      + (if ($lan | length) > 0 then {lanAllow: $lan} else {} end)
+     + (if ($secrets | length) > 0 then {secrets: $secrets, secretSpecs: $secret_specs} else {} end)
      + (if $internet != "allow" then {internet: $internet} else {} end)
      + (if $forge_access == "deny" then {forgeAccess: false} else {} end)
      + ({botName: $bot_name, imageKey: $img_key, imageDigest: $img_digest, imageBuilt: $img_built} | with_entries(select(.value != "")))'
@@ -1412,13 +1742,31 @@ cmd_resume() {
 
   local -a rmeta=()
   mapfile -t rmeta < <(
-    jq -r '.forge // "", (.archived // false | tostring), .archivedAt // "", .repo // "", .mode // "worker", .projectRoot // "", (.port // "" | tostring), (.internet // "allow")' "$dir/meta.json"
+    jq -r '.forge // "", (.archived // false | tostring), .archivedAt // "", .repo // "", .mode // "worker", .projectRoot // "", (.port // "" | tostring), (.internet // "allow"), ((.secrets // []) | join(","))' "$dir/meta.json"
   )
   local forge="${rmeta[0]:-}" was_archived="${rmeta[1]:-false}" prev_archived_at="${rmeta[2]:-}"
-  local repo="${rmeta[3]:-}" rmode="${rmeta[4]:-worker}" rroot="${rmeta[5]:-}" rport="${rmeta[6]:-}" rinternet="${rmeta[7]:-allow}" pub=""
+  local repo="${rmeta[3]:-}" rmode="${rmeta[4]:-worker}" rroot="${rmeta[5]:-}" rport="${rmeta[6]:-}" rinternet="${rmeta[7]:-allow}" rsecrets_csv="${rmeta[8]:-}" pub=""
   local resume_forge; resume_forge="$(effective_forge "$dir")"
   [ -n "$forge" ] && [[ "$rport" =~ ^[0-9]+$ ]] || { exec 8>&-; die "corrupt meta.json for $instance" 3; }
   [[ "$rinternet" =~ ^(allow|inference|deny)$ ]] || { exec 8>&-; die "corrupt internet policy '$rinternet' in meta.json for $instance" 3; }
+  if [ -n "$rsecrets_csv" ]; then
+    local -a check_secs=()
+    IFS=',' read -r -a check_secs <<< "$rsecrets_csv"
+    local cs live_spec meta_spec
+    for cs in "${check_secs[@]}"; do
+      [ -n "$cs" ] || continue
+      if [ ! -r "$SECRETS_INDEX" ] || [ ! -s "$SECRETS_VALUES/$cs.secret" ] || ! jq -e --arg n "$cs" 'has($n)' "$SECRETS_INDEX" >/dev/null 2>&1; then
+        exec 8>&-
+        die "secret '$cs' attached to $instance no longer exists; rebuild $instance to drop it" 3
+      fi
+      live_spec="$(jq -cS --arg n "$cs" '.[$n] | {env, hosts, port}' "$SECRETS_INDEX" 2>/dev/null || true)"
+      meta_spec="$(jq -cS --arg n "$cs" '.secretSpecs[$n] | if type == "object" then {env, hosts, port} else null end' "$dir/meta.json" 2>/dev/null || true)"
+      if [ -z "$live_spec" ] || [ "$live_spec" != "$meta_spec" ]; then
+        exec 8>&-
+        die "secret '$cs' attached to $instance changed (env/hosts/port); rebuild $instance to apply" 3
+      fi
+    done
+  fi
   if [ "$was_archived" = "true" ]; then
     if [ "$forge" != "public" ] && [ "$forge" != "none" ]; then
       pub="$dir/.devbox/id_ecdsa.pub"
@@ -1437,11 +1785,11 @@ cmd_resume() {
   local list_out ssh_action="start"
   if [ "$cur_state" = "paused" ]; then
     ssh_action="restart"
-    run_msb_vm "$resume_forge" "$instance" "$MSB" resume "$instance" >/dev/null 2>&1 8>&- \
-      || run_msb_vm "$resume_forge" "$instance" "$MSB" start "$instance" >&2 8>&- || true
+    run_msb_vm "$resume_forge" "$rsecrets_csv" "$instance" "$MSB" resume "$instance" >/dev/null 2>&1 8>&- \
+      || run_msb_vm "$resume_forge" "$rsecrets_csv" "$instance" "$MSB" start "$instance" >&2 8>&- || true
   elif [ "$cur_state" != "running" ]; then
     ssh_action="restart"
-    run_msb_vm "$resume_forge" "$instance" "$MSB" start "$instance" >&2 8>&- || true
+    run_msb_vm "$resume_forge" "$rsecrets_csv" "$instance" "$MSB" start "$instance" >&2 8>&- || true
   fi
   if [ "$cur_state" != "running" ]; then
     list_out="$("$MSB" list 2>/dev/null 8>&- || true)"
@@ -1450,7 +1798,7 @@ cmd_resume() {
   fi
   systemctl --user "$ssh_action" "devbox-workspace@$instance" >&2 8>&- || die "SSH endpoint failed to start for $instance" 3
   if [ "$rmode" = "worker" ] || [ "$rmode" = "full" ]; then
-    run_msb_with_forge "$resume_forge" "$MSB" exec "$instance" -- sh -c 'nohup sh -c "sleep 15 && exec /usr/local/bin/devbox-warmup" >/var/log/devbox-warmup.log 2>&1 </dev/null &' </dev/null >&2 8>&- || true
+    run_msb_with_secrets "$resume_forge" "$rsecrets_csv" "$MSB" exec "$instance" -- sh -c 'nohup sh -c "sleep 15 && exec /usr/local/bin/devbox-warmup" >/var/log/devbox-warmup.log 2>&1 </dev/null &' </dev/null >&2 8>&- || true
   fi
   [ "$rinternet" = "deny" ] || sync_agy_auth "$instance" "$rroot"
   wait_ssh_ready "$instance" "$rport" 8>&- || die "SSH endpoint did not become ready for $instance" 3
@@ -1479,14 +1827,28 @@ cmd_ls() {
     mapfile -t img_meta < <(read_image_manifest)
     local cur_key="${img_meta[0]:-}" cur_digest="${img_meta[1]:-}" cur_built="${img_meta[2]:-}"
     local cur_spec; cur_spec="$(current_spec_hash)"
+    local sec_idx="{}"
+    if [ -r "$SECRETS_INDEX" ]; then
+      sec_idx="$(python3 -c 'import json, os, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+    if not isinstance(d, dict): d = {}
+except Exception:
+    d = {}
+print(json.dumps({k: v for k, v in d.items() if isinstance(v, dict) and os.path.isfile(os.path.join(sys.argv[2], f"{k}.secret")) and os.path.getsize(os.path.join(sys.argv[2], f"{k}.secret")) > 0}))
+' "$SECRETS_INDEX" "$SECRETS_VALUES" 2>/dev/null || echo '{}')"
+    fi
     jq -cs --arg tbl "$msb_table" --arg cur_key "$cur_key" --arg cur_digest "$cur_digest" \
-           --arg cur_built "$cur_built" --arg cur_spec "$cur_spec" "$st_map"'
+           --arg cur_built "$cur_built" --arg cur_spec "$cur_spec" --argjson sec_idx "$sec_idx" "$st_map"'
       | map(
           select(.creating // false | not)
+          | (reduce (.secrets // [])[] as $sn ({}; . + {
+              ($sn): (if ($sec_idx | has($sn)) then ($sec_idx[$sn] | {env, hosts, port}) else null end)
+            })) as $live_sec_specs
           | . + {
               state: ($st[.instance] // "missing"),
               recipeOutdated: (($cur_key != "") and ((.imageKey // "") != $cur_key)),
-              configOutdated: ((.specHash // "") != $cur_spec),
+              configOutdated: (((.specHash // "") != $cur_spec) or (((.secrets // []) | length > 0) and ((.secretSpecs // {}) != $live_sec_specs))),
               nightlyOutdated: (($cur_digest != "") and ((.imageDigest // "") != $cur_digest)),
               latestImageDigest: $cur_digest,
               latestImageBuilt: $cur_built
@@ -1519,6 +1881,422 @@ cmd_prune() {
   fi
 }
 
+cmd_secret() {
+  local sub="${1:-}"; [ -n "$sub" ] || usage; shift
+  case "$sub" in
+    list)
+      local fmt="${1:-}"
+      [ -z "$fmt" ] || [ "$fmt" = "--json" ] || usage
+      local -a metas=()
+      collect_metas metas
+      python3 - "$SECRETS_INDEX" "$SECRETS_VALUES" "$fmt" "${metas[@]}" <<'PY'
+import json, os, sys
+
+idx_path, val_dir, fmt, *meta_paths = sys.argv[1:]
+try:
+    with open(idx_path, "r", encoding="utf-8") as fh:
+        index = json.load(fh)
+    if not isinstance(index, dict):
+        index = {}
+except FileNotFoundError:
+    index = {}
+
+usage_counts = {}
+for mp in meta_paths:
+    try:
+        with open(mp, "r", encoding="utf-8") as fh:
+            meta = json.load(fh)
+        if meta.get("creating") or meta.get("archived"):
+            continue
+        for s in meta.get("secrets") or []:
+            usage_counts[s] = usage_counts.get(s, 0) + 1
+    except Exception:
+        pass
+
+items = []
+for name in sorted(index.keys()):
+    e = index[name]
+    if not isinstance(e, dict):
+        continue
+    vpath = os.path.join(val_dir, f"{name}.secret")
+    if not os.path.isfile(vpath) or os.path.getsize(vpath) == 0:
+        continue
+    items.append({
+        "name": name,
+        "env": str(e.get("env", "")),
+        "hosts": list(e.get("hosts", [])),
+        "port": int(e.get("port", 443)),
+        "description": str(e.get("description", "")),
+        "updatedAt": str(e.get("updatedAt", "")),
+        "usedByCount": usage_counts.get(name, 0),
+    })
+
+if fmt == "--json":
+    print(json.dumps(items))
+else:
+    for it in items:
+        print(f"{it['name']}\t{it['env']}\t{','.join(it['hosts'])}\t{it['port']}\t{it['description']}")
+PY
+      ;;
+    set)
+      local name="${1:-}"; [ -n "$name" ] || usage; shift
+      secret_name_ok "$name" || die "secret name must match [a-z0-9][a-z0-9_-]* (max 32 chars)" 2
+      local env_arg="" port_arg="443" desc_arg=""
+      local -a host_args=()
+      while [ "$#" -gt 0 ]; do
+        case "$1" in
+          --env) env_arg="${2:-}"; shift 2 ;;
+          --host|--hosts) host_args+=("${2:-}"); shift 2 ;;
+          --port) port_arg="${2:-}"; shift 2 ;;
+          --description) desc_arg="${2:-}"; shift 2 ;;
+          *) die "unknown secret set option: $1" 2 ;;
+        esac
+      done
+      [ -n "$env_arg" ] || die "secret set requires --env" 2
+      secret_env_ok "$env_arg" || die "disallowed or invalid secret env variable '$env_arg'" 2
+      local hosts_joined; hosts_joined="$(IFS=','; printf '%s' "${host_args[*]}")"
+
+      mkdir -p "$SECRETS_DIR" "$SECRETS_VALUES"
+      chmod 0700 "$SECRETS_DIR" "$SECRETS_VALUES"
+      exec 8>"$SECRETS_LOCK"; flock 8
+      local -a metas=()
+      collect_metas metas
+      # Use -c so sys.stdin remains connected to the caller's secret value stream.
+      local py_script
+      read -r -d '' py_script <<'PY' || true
+import datetime, ipaddress, json, os, re, sys
+
+idx_path, val_dir, name, env, hosts_raw, port_raw, desc_raw, lan_flag, *meta_paths = sys.argv[1:]
+lan_enabled = lan_flag == "1"
+
+cgnat = ipaddress.ip_network("100.64.0.0/10")
+ipv4_zero = ipaddress.ip_network("0.0.0.0/8")
+cloud_meta_ips = {ipaddress.IPv4Address("100.100.100.200"), ipaddress.IPv4Address("192.0.0.192")}
+host_re = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+hosts, seen_h = [], set()
+for tok in re.split(r"[\s,;]+", hosts_raw.strip()):
+    h = tok.strip().lower()
+    if not h:
+        continue
+    try:
+        ip = ipaddress.IPv4Address(h)
+        if ip in ipv4_zero or ip in cloud_meta_ips or ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast or ip.is_reserved:
+            sys.stderr.write(f"disallowed secret host IP '{h}'\n")
+            sys.exit(2)
+        if not lan_enabled and (ip.is_private or ip in cgnat):
+            sys.stderr.write(f"private secret host IP '{h}' is disabled by host LAN policy\n")
+            sys.exit(2)
+        norm = str(ip)
+    except ValueError:
+        if len(h) > 253 or not host_re.fullmatch(h) or h in ("localhost", "microsandbox.internal") or h.endswith(".localhost") or h.endswith(".microsandbox.internal"):
+            sys.stderr.write(f"invalid or disallowed secret host '{tok}'\n")
+            sys.exit(2)
+        norm = h
+    if norm not in seen_h:
+        seen_h.add(norm)
+        hosts.append(norm)
+if not hosts:
+    sys.stderr.write("at least one valid --host is required\n")
+    sys.exit(2)
+if len(hosts) > 16:
+    sys.stderr.write("too many hosts (max 16)\n")
+    sys.exit(2)
+
+try:
+    port = int(port_raw)
+    if port < 1 or port > 65535:
+        raise ValueError()
+except ValueError:
+    sys.stderr.write(f"invalid --port '{port_raw}' (must be 1..65535)\n")
+    sys.exit(2)
+
+desc = re.sub(r"[\x00-\x1f\x7f]+", " ", desc_raw).strip()
+if len(desc) > 200:
+    sys.stderr.write("description is too long (max 200 characters)\n")
+    sys.exit(2)
+
+raw = sys.stdin.buffer.read(8195)
+if raw.endswith(b"\r\n"):
+    raw = raw[:-2]
+elif raw.endswith(b"\n"):
+    raw = raw[:-1]
+if len(raw) > 8192:
+    sys.stderr.write("secret value exceeds 8192 bytes\n")
+    sys.exit(2)
+if not raw:
+    sys.stderr.write("secret value on stdin must not be empty\n")
+    sys.exit(2)
+if b"\x00" in raw or b"\r" in raw or b"\n" in raw:
+    sys.stderr.write("secret value must be a single line without NUL or newline characters\n")
+    sys.exit(2)
+try:
+    raw.decode("utf-8")
+except UnicodeDecodeError:
+    sys.stderr.write("secret value must be valid UTF-8\n")
+    sys.exit(2)
+
+try:
+    with open(idx_path, "r", encoding="utf-8") as fh:
+        index = json.load(fh)
+    if not isinstance(index, dict):
+        index = {}
+except FileNotFoundError:
+    index = {}
+
+prev = index.get(name) if isinstance(index.get(name), dict) else None
+vpath = os.path.join(val_dir, f"{name}.secret")
+old_val = None
+if os.path.isfile(vpath):
+    with open(vpath, "rb") as fh:
+        old_val = fh.read()
+value_changed = raw != old_val
+new_val = raw if value_changed else None
+
+new_meta_core = {"env": env, "hosts": hosts, "port": port, "description": desc}
+prev_core = {k: prev.get(k) for k in new_meta_core} if prev else None
+changed = value_changed or (prev_core != new_meta_core)
+updated_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if changed or not prev else str(prev.get("updatedAt", ""))
+
+if new_val is not None:
+    tmp_v = f"{vpath}.tmp.{os.getpid()}"
+    try:
+        fd = os.open(tmp_v, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, new_val)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_v, vpath)
+    except Exception:
+        try: os.unlink(tmp_v)
+        except OSError: pass
+        raise
+
+if changed or not os.path.isfile(idx_path):
+    index[name] = {**new_meta_core, "updatedAt": updated_at}
+    tmp_i = f"{idx_path}.tmp.{os.getpid()}"
+    try:
+        fd = os.open(tmp_i, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, (json.dumps(index, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_i, idx_path)
+    except Exception:
+        try: os.unlink(tmp_i)
+        except OSError: pass
+        raise
+
+used_by = 0
+for mp in meta_paths:
+    try:
+        with open(mp, "r", encoding="utf-8") as fh:
+            meta = json.load(fh)
+        if not meta.get("creating") and not meta.get("archived") and name in (meta.get("secrets") or []):
+            used_by += 1
+    except Exception:
+        pass
+
+print(json.dumps({
+    "secret": {"name": name, **new_meta_core, "updatedAt": updated_at, "usedByCount": used_by},
+    "changed": changed,
+}))
+PY
+      local rc=0
+      python3 -c "$py_script" "$SECRETS_INDEX" "$SECRETS_VALUES" "$name" "$env_arg" "$hosts_joined" "$port_arg" "$desc_arg" "$LAN_ENABLED" "${metas[@]}" 8>&- || rc=$?
+      exec 8>&-
+      [ "$rc" -eq 0 ] || exit "$rc"
+      ;;
+    rm)
+      local name="${1:-}"; [ -n "$name" ] || usage
+      secret_name_ok "$name" || die "secret name must match [a-z0-9][a-z0-9_-]* (max 32 chars)" 2
+      mkdir -p "$SECRETS_DIR"
+      chmod 0700 "$SECRETS_DIR"
+      exec 8>"$SECRETS_LOCK"; flock 8
+      local -a metas=()
+      collect_metas metas
+      local rc=0
+      python3 - "$SECRETS_INDEX" "$SECRETS_VALUES" "$name" "${metas[@]}" 8>&- <<'PY' || rc=$?
+import json, os, sys
+
+idx_path, val_dir, name, *meta_paths = sys.argv[1:]
+try:
+    with open(idx_path, "r", encoding="utf-8") as fh:
+        index = json.load(fh)
+    if not isinstance(index, dict):
+        index = {}
+except FileNotFoundError:
+    index = {}
+
+if name not in index:
+    sys.stderr.write(f"unknown secret '{name}'\n")
+    sys.exit(2)
+
+del index[name]
+tmp_i = f"{idx_path}.tmp.{os.getpid()}"
+try:
+    fd = os.open(tmp_i, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, (json.dumps(index, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp_i, idx_path)
+except Exception:
+    try: os.unlink(tmp_i)
+    except OSError: pass
+    raise
+
+vpath = os.path.join(val_dir, f"{name}.secret")
+try:
+    os.unlink(vpath)
+except FileNotFoundError:
+    pass
+
+affected = []
+for mp in meta_paths:
+    try:
+        with open(mp, "r", encoding="utf-8") as fh:
+            meta = json.load(fh)
+        if not meta.get("creating") and not meta.get("archived") and name in (meta.get("secrets") or []):
+            inst = meta.get("instance")
+            if inst:
+                affected.append(inst)
+    except Exception:
+        pass
+
+print(json.dumps({"deleted": name, "affectedInstances": sorted(affected)}))
+PY
+      exec 8>&-
+      [ "$rc" -eq 0 ] || exit "$rc"
+      ;;
+    forges)
+      local fmt="${1:-}"
+      [ "$#" -le 1 ] && { [ -z "$fmt" ] || [ "$fmt" = "--json" ]; } || usage
+      local relay_json="[]"
+      if [ -x "$RELAY_KEY_HELPER" ]; then
+        relay_json="$(sudo -n "$RELAY_KEY_HELPER" forge-keys 2>/dev/null || printf '[]')"
+      fi
+      python3 - /etc/devbox/forges.detail "$TOKEN_DIR" "$relay_json" "$fmt" <<'PY'
+import datetime, json, os, sys
+
+detail_path, token_dir, relay_raw, fmt = sys.argv[1:5]
+try:
+    relay_list = json.loads(relay_raw)
+    if not isinstance(relay_list, list):
+        relay_list = []
+except Exception:
+    relay_list = []
+relay_by_name = {str(r.get("name", "")): r for r in relay_list if isinstance(r, dict)}
+
+items = []
+try:
+    with open(detail_path, encoding="utf-8") as fh:
+        for line in fh:
+            parts = line.strip().split()
+            if len(parts) < 4:
+                continue
+            name, host, port_s, ssh_user = parts[0], parts[1], parts[2], parts[3]
+            api_hosts = [h for h in (parts[4].split(",") if len(parts) >= 5 else []) if h]
+            tpath = os.path.join(token_dir, f"{name}.token")
+            has_token = os.path.isfile(tpath) and os.path.getsize(tpath) > 0
+            tok_updated = ""
+            if has_token:
+                tok_updated = datetime.datetime.fromtimestamp(os.stat(tpath).st_mtime, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            rk = relay_by_name.get(name) or {}
+            items.append({
+                "name": name,
+                "host": host,
+                "port": int(port_s) if port_s.isdigit() else 22,
+                "sshUser": ssh_user,
+                "apiHosts": api_hosts,
+                "hasToken": has_token,
+                "tokenUpdatedAt": tok_updated,
+                "hasSshKey": bool(rk.get("hasKey")),
+                "sshKeyType": str(rk.get("keyType", "")),
+                "sshFingerprint": str(rk.get("fingerprint", "")),
+                "sshPublicKey": str(rk.get("publicKey", "")),
+                "sshUpdatedAt": str(rk.get("updatedAt", "")),
+            })
+except FileNotFoundError:
+    pass
+
+if fmt == "--json":
+    print(json.dumps(items))
+else:
+    for it in items:
+        tok = "token" if it["hasToken"] else "no-token"
+        ssh = it["sshFingerprint"] or "no-ssh-key"
+        print(f"{it['name']}\t{it['host']}\t{tok}\t{ssh}")
+PY
+      ;;
+    forge-token)
+      [ "$#" -eq 1 ] || usage
+      local forge="$1"
+      forge_exists "$forge" || die "forge '$forge' is not declared" 2
+      mkdir -p "$SECRETS_DIR" "$TOKEN_DIR"
+      chmod 0700 "$SECRETS_DIR" "$TOKEN_DIR"
+      exec 8>"$SECRETS_LOCK"; flock 8
+      local py_script
+      read -r -d '' py_script <<'PY' || true
+import datetime, json, os, sys
+
+token_dir, forge = sys.argv[1:3]
+raw = sys.stdin.buffer.read(8195)
+if raw.endswith(b"\r\n"):
+    raw = raw[:-2]
+elif raw.endswith(b"\n"):
+    raw = raw[:-1]
+if len(raw) > 8192:
+    sys.stderr.write("forge API token exceeds 8192 bytes\n")
+    sys.exit(2)
+if not raw:
+    sys.stderr.write("forge API token on stdin must not be empty\n")
+    sys.exit(2)
+if b"\x00" in raw or b"\r" in raw or b"\n" in raw:
+    sys.stderr.write("forge API token must be a single line without NUL or newline characters\n")
+    sys.exit(2)
+try:
+    raw.decode("utf-8")
+except UnicodeDecodeError:
+    sys.stderr.write("forge API token must be valid UTF-8\n")
+    sys.exit(2)
+
+tpath = os.path.join(token_dir, f"{forge}.token")
+tmp = f"{tpath}.tmp.{os.getpid()}"
+try:
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, raw)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, tpath)
+except Exception:
+    try: os.unlink(tmp)
+    except OSError: pass
+    raise
+
+updated = datetime.datetime.fromtimestamp(os.stat(tpath).st_mtime, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+print(json.dumps({"name": forge, "hasToken": True, "tokenUpdatedAt": updated}))
+PY
+      local rc=0
+      python3 -c "$py_script" "$TOKEN_DIR" "$forge" 8>&- || rc=$?
+      exec 8>&-
+      [ "$rc" -eq 0 ] || exit "$rc"
+      ;;
+    forge-ssh-key)
+      [ "$#" -eq 1 ] || usage
+      local forge="$1"
+      forge_exists "$forge" || die "forge '$forge' is not declared" 2
+      [ -x "$RELAY_KEY_HELPER" ] || die "git-broker relay key helper is not installed" 3
+      sudo -n "$RELAY_KEY_HELPER" set-forge-key "$forge"
+      ;;
+    *) usage ;;
+  esac
+}
+
 cmd_doctor() {
   local rc=0
   say "runtime:"; "$MSB" doctor 2>&1 | sed 's/^/  /' >&2 || rc=3
@@ -1530,6 +2308,13 @@ cmd_doctor() {
   fi
   say "forges:"
   for f in "$TOKEN_DIR"/*.token; do [ -e "$f" ] && say "  $(basename "$f" .token): token present"; done
+  say "secrets:"
+  if [ -r "$SECRETS_INDEX" ]; then
+    local sec_count; sec_count="$(jq -r 'if type == "object" then length else 0 end' "$SECRETS_INDEX" 2>/dev/null || echo 0)"
+    say "  $sec_count custom API secret(s) configured"
+  else
+    say "  0 custom API secret(s) configured"
+  fi
   if [ "$AGY_ENABLED" = "1" ]; then
     say "antigravity:"
     local agy_found=0 af
@@ -1573,10 +2358,13 @@ cmd_exec() {
   instance_ok "$instance" || die "instance must match [a-z0-9][a-z0-9-]*" 2
   [ "${1:-}" = "--" ] && shift
   [ -n "$instance" ] && [ "$#" -gt 0 ] || usage
-  local dir forge="none"
+  local dir forge="none" secrets_csv=""
   dir="$(find_instance "$instance")"
-  [ -n "$dir" ] && forge="$(effective_forge "$dir")"
-  run_msb_with_forge "$forge" "$MSB" exec "$instance" -- "$@"
+  if [ -n "$dir" ]; then
+    forge="$(effective_forge "$dir")"
+    secrets_csv="$(jq -r '(.secrets // []) | join(",")' "$dir/meta.json" 2>/dev/null || true)"
+  fi
+  ALLOW_MISSING_SECRETS=1 run_msb_with_secrets "$forge" "$secrets_csv" "$MSB" exec "$instance" -- "$@"
 }
 
 case "${1:-}" in
@@ -1587,6 +2375,7 @@ case "${1:-}" in
   stop)           shift; cmd_stop "$@" ;;
   resume)         shift; cmd_resume "$@" ;;
   keep-alive)     shift; cmd_keep_alive "$@" ;;
+  secret)         shift; cmd_secret "$@" ;;
   import)         shift; cmd_import "$@" ;;
   cleanup-import) shift; cmd_cleanup_import "$@" ;;
   ls)             shift; cmd_ls "$@" ;;

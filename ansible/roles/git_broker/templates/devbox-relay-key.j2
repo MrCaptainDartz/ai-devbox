@@ -8,6 +8,7 @@ SESSIONS="{{ git_broker_sessions_dir }}"
 LOCK="{{ git_broker_config_dir }}/.authorized_keys.lock"
 RELAY="{{ git_broker_relay }}"
 BROKER_USER="{{ git_broker_user }}"
+BROKER_SSH_DIR="{{ git_broker_home }}/.ssh"
 MARKER="devbox:"
 {% raw %}
 CLEANUP_FILES=()
@@ -15,11 +16,11 @@ trap 'exit 143' TERM
 trap 'exit 130' INT
 trap '(( ${#CLEANUP_FILES[@]} )) && rm -f "${CLEANUP_FILES[@]}" || true' EXIT
 
-die() { echo "devbox-relay-key: $*" >&2; exit 1; }
+die() { echo "devbox-relay-key: $1" >&2; exit "${2:-1}"; }
 
 [ "$(id -u)" -eq 0 ] || die "this helper writes another account's keys: run it as root"
 
-usage() { echo "usage: devbox-relay-key (add [--readonly] <instance> <forge> <repo> < pubkey | rm <instance> | list)" >&2; exit 2; }
+usage() { echo "usage: devbox-relay-key (add [--readonly] <instance> <forge> <repo> < pubkey | rm <instance> | list | forge-keys | set-forge-key <forge> < privkey)" >&2; exit 2; }
 
 # Strict character sets prevent escaping out of sshd's command="..." option.
 instance_ok() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; }
@@ -144,6 +145,132 @@ for path in sys.argv[1:]:
     print("\t".join([s["instance"], s["forge"], s["repo"], s["added"]]))
 PY
     fi
+    ;;
+
+  forge-keys)
+    [ "$#" -eq 1 ] || usage
+    python3 - "$FORGES" "$BROKER_SSH_DIR" <<'PY'
+import datetime, json, os, re, subprocess, sys
+
+forges_path, ssh_dir = sys.argv[1:3]
+env = {**os.environ, "SSH_ASKPASS_REQUIRE": "never"}
+names = []
+try:
+    with open(forges_path, encoding="utf-8") as fh:
+        for line in fh:
+            name = line.strip()
+            if name and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", name) and name not in names:
+                names.append(name)
+except FileNotFoundError:
+    pass
+
+out = []
+for name in names:
+    kpath = os.path.join(ssh_dir, f"forge-{name}")
+    info = {
+        "name": name,
+        "hasKey": False,
+        "keyType": "",
+        "fingerprint": "",
+        "publicKey": "",
+        "updatedAt": "",
+    }
+    if os.path.isfile(kpath) and os.path.getsize(kpath) > 0:
+        info["hasKey"] = True
+        mtime = os.stat(kpath).st_mtime
+        info["updatedAt"] = datetime.datetime.fromtimestamp(mtime, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        fp = subprocess.run(["ssh-keygen", "-l", "-f", kpath], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, env=env)
+        if fp.returncode == 0 and fp.stdout.strip():
+            parts = fp.stdout.strip().split()
+            if len(parts) >= 2:
+                info["fingerprint"] = parts[1]
+            if parts and parts[-1].startswith("(") and parts[-1].endswith(")"):
+                info["keyType"] = parts[-1].strip("()")
+        pub = subprocess.run(["ssh-keygen", "-y", "-P", "", "-f", kpath], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, env=env)
+        if pub.returncode == 0:
+            info["publicKey"] = pub.stdout.strip()
+    out.append(info)
+
+print(json.dumps(out))
+PY
+    ;;
+
+  set-forge-key)
+    [ "$#" -eq 2 ] || usage
+    forge="$2"
+    forge_ok "$forge" || die "forge '$forge' is not declared in $FORGES" 2
+    mkdir -p "$BROKER_SSH_DIR"
+    chown "$BROKER_USER:$BROKER_USER" "$BROKER_SSH_DIR"
+    chmod 0700 "$BROKER_SSH_DIR"
+    exec 9>"$LOCK"; flock 9
+    py_script=""
+    read -r -d '' py_script <<'PY' || true
+import datetime, json, os, pwd, subprocess, sys
+
+ssh_dir, broker_user, forge = sys.argv[1:4]
+env = {**os.environ, "SSH_ASKPASS_REQUIRE": "never"}
+raw = sys.stdin.buffer.read(16385)
+if len(raw) > 16384:
+    sys.stderr.write("devbox-relay-key: SSH private key exceeds 16384 bytes\n")
+    sys.exit(2)
+if not raw or b"\x00" in raw:
+    sys.stderr.write("devbox-relay-key: invalid or empty SSH private key\n")
+    sys.exit(2)
+try:
+    text = raw.decode("utf-8")
+except UnicodeDecodeError:
+    sys.stderr.write("devbox-relay-key: SSH private key must be valid UTF-8\n")
+    sys.exit(2)
+text = text.replace("\r\n", "\n").replace("\r", "\n").strip() + "\n"
+if "-----BEGIN " not in text or "PRIVATE KEY-----" not in text:
+    sys.stderr.write("devbox-relay-key: expected an OpenSSH or PEM private key\n")
+    sys.exit(2)
+
+pw = pwd.getpwnam(broker_user)
+target = os.path.join(ssh_dir, f"forge-{forge}")
+tmp = os.path.join(ssh_dir, f".forge-{forge}.tmp.{os.getpid()}")
+try:
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, text.encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    pub = subprocess.run(["ssh-keygen", "-y", "-P", "", "-f", tmp], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, env=env)
+    if pub.returncode != 0 or not pub.stdout.strip():
+        sys.stderr.write("devbox-relay-key: invalid or passphrase-protected SSH private key (unencrypted key required)\n")
+        sys.exit(2)
+    fp = subprocess.run(["ssh-keygen", "-l", "-f", tmp], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, env=env)
+    if fp.returncode != 0 or not fp.stdout.strip():
+        sys.stderr.write("devbox-relay-key: could not read SSH key fingerprint\n")
+        sys.exit(2)
+    parts = fp.stdout.strip().split()
+    fingerprint = parts[1] if len(parts) >= 2 else ""
+    key_type = parts[-1].strip("()") if parts and parts[-1].startswith("(") and parts[-1].endswith(")") else ""
+    os.chown(tmp, pw.pw_uid, pw.pw_gid)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, target)
+    mtime = os.stat(target).st_mtime
+    updated_at = datetime.datetime.fromtimestamp(mtime, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    print(json.dumps({
+        "name": forge,
+        "hasKey": True,
+        "keyType": key_type,
+        "fingerprint": fingerprint,
+        "publicKey": pub.stdout.strip(),
+        "updatedAt": updated_at,
+    }))
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY
+    rc=0
+    python3 -c "$py_script" "$BROKER_SSH_DIR" "$BROKER_USER" "$forge" 9>&- || rc=$?
+    exec 9>&-
+    [ "$rc" -eq 0 ] || exit "$rc"
     ;;
 
   *) usage ;;

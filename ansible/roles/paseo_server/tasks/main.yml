@@ -675,6 +675,7 @@
     mode: '0755'
   loop:
     - "{{ paseo_server_plugin_dir }}"
+    - "{{ paseo_server_plugin_dir }}/client"
     - "{{ paseo_server_plugin_dir }}/server"
     - "{{ paseo_server_plugin_dir }}/shared"
 
@@ -688,6 +689,11 @@
   loop:
     - paseo-plugin.json
     - ollama-icon.svg
+    - client/ui.tsx
+    - client/devbox-projects.tsx
+    - client/devbox-forges.tsx
+    - client/devbox-secrets.tsx
+    - client/devbox-screen.tsx
     - server/ollama-usage.ts
     - shared/projects.ts
     - shared/git.ts

@@ -24,17 +24,6 @@
     group: "{{ devbox_msb_dev_name }}"
     mode: '0750'
 
-- name: Generate guest Pi models catalog mounted read-only into every microVM
-  ansible.builtin.template:
-    src: pi-models.json.j2
-    dest: /etc/devbox/pi-models.json
-    owner: root
-    group: "{{ devbox_msb_dev_name }}"
-    mode: '0640'
-  vars:
-    pi_models_base_url: "http://host.microsandbox.internal:{{ inference_gateway_port | default(4000) }}/v1"
-  when: "'pi' in (devbox_agents | default(['pi']))"
-
 - name: Generate guest Pi web-search config mounted read-only into every microVM
   ansible.builtin.template:
     src: pi-web-search.json.j2
@@ -46,14 +35,14 @@
     pi_web_search_ollama_base_url: "http://host.microsandbox.internal:{{ inference_gateway_port | default(4000) }}"
   when: "'pi' in (devbox_agents | default(['pi']))"
 
-- name: Create Antigravity credential mirror directory for microVMs
+- name: Create secrets store directories owned exclusively by the sandbox account
   ansible.builtin.file:
-    path: "{{ devbox_agy_auth_dir }}"
+    path: "{{ item }}"
     state: directory
-    owner: root
+    owner: "{{ devbox_msb_dev_name }}"
     group: "{{ devbox_msb_dev_name }}"
-    mode: '0750'
-  when: "'antigravity' in (devbox_agents | default(['pi']))"
+    mode: '0700'
+  loop: "{{ [devbox_secrets_dir, devbox_secrets_dir ~ '/values', devbox_secrets_dir ~ '/forges'] + ([devbox_agy_auth_dir] if ('antigravity' in (devbox_agents | default(['pi']))) else []) }}"
 
 - name: Deploy one-time Antigravity login and credential sync helper
   ansible.builtin.template:
@@ -97,7 +86,7 @@
 
     - name: Report Antigravity login command file when authentication is pending
       ansible.builtin.debug:
-        msg: "Antigravity sign-in pending — run the command saved in {{ devbox_agy_login_cmd_file }}"
+        msg: "Antigravity sign-in pending — sign in from Paseo (Devbox -> Agents) or run {{ devbox_agy_login_cmd_file }}"
 
 # Return network failures on policy denial instead of synthetic HTTP 403s (which look like origin auth errors).
 - name: Configure msb HTTP denial behavior
@@ -110,18 +99,6 @@
     owner: root
     group: "{{ devbox_msb_dev_name }}"
     mode: '0640'
-
-- name: Create secrets store directories owned exclusively by the sandbox account
-  ansible.builtin.file:
-    path: "{{ item }}"
-    state: directory
-    owner: "{{ devbox_msb_dev_name }}"
-    group: "{{ devbox_msb_dev_name }}"
-    mode: '0700'
-  loop:
-    - "{{ devbox_secrets_dir }}"
-    - "{{ devbox_secrets_dir }}/values"
-    - "{{ devbox_secrets_dir }}/forges"
 
 - name: Look for each forge's API token
   ansible.builtin.stat:

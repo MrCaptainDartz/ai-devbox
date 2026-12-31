@@ -44,6 +44,10 @@ ReadWritePaths=/home/{{ sandbox_user_name }} {{ paseo_workspace_mount_dir }} {{ 
 {% if git_broker_enabled | default(false) %}
 ReadWritePaths={{ git_broker_config_dir | default('/etc/git-broker') }} {{ git_broker_home | default('/var/lib/git-broker') }}/.ssh
 {% endif %}
+{% if inference_gateway_enabled | default(true) %}
+# Needed by sudo devbox-gateway inheriting ProtectSystem=strict's mount namespace; DAC 0750 blocks direct paseo access.
+ReadWritePaths={{ inference_gateway_config_dir | default('/etc/inference-gateway') }} /etc/devbox
+{% endif %}
 PrivateTmp=true
 ProtectKernelTunables=true
 ProtectKernelModules=true

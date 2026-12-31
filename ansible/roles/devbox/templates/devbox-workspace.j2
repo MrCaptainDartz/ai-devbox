@@ -57,6 +57,7 @@ VIBE_KEYRING_PORT={{ paseo_vibe_keyring_port | default(6770) | int if ('mistral-
 INFERENCE_AGY_HOSTS=({% for h in (devbox_workspace_inference_agy_hosts | default([], true)) %}{{ (h | lower) | quote }} {% endfor %})
 INFERENCE_VIBE_HOSTS=({% for h in (devbox_workspace_inference_vibe_hosts | default([], true)) %}{{ (h | lower) | quote }} {% endfor %})
 PI_MODELS_FILE=/etc/devbox/pi-models.json
+PI_SETTINGS_FILE=/etc/devbox/pi-settings.json
 PI_WEB_SEARCH_FILE=/etc/devbox/pi-web-search.json
 AGY_AUTH_DIR={{ devbox_agy_auth_dir | quote }}
 MSB_NETWORK_CONFIG={{ devbox_msb_network_config | quote }}
@@ -133,6 +134,7 @@ usage: devbox-workspace create [--mode <worker|full|bot>] [--memory-gb <GB>] [--
        devbox-workspace keep-alive <instance> on|off
        devbox-workspace secret list [--json] | secret set <name> --env <VAR> --hosts <h1,h2> [--port <p>] [--description <text>] < value | secret rm <name>
        devbox-workspace forge list [--json] | forge add [--gen-key] <name> < json | forge rm <name> | forge token <name> < token | forge rm-token <name> | forge ssh-key <name> < key | forge gen-ssh-key <name> | forge scan-host-key <host> [port]
+       devbox-workspace agy-auth status | agy-auth sync < json | agy-auth rm
        devbox-workspace import --forge <name> --repo <owner/name> | cleanup-import <slug>
        devbox-workspace ls [--json] | prune [--apply] | doctor | exec <instance> -- <cmd...>
 USAGE
@@ -737,6 +739,9 @@ provision_msb_vm() {
   if [ "$PI_ENABLED" = "1" ]; then
     [ -r "$PI_MODELS_FILE" ] || die "missing Pi models catalog $PI_MODELS_FILE" 3
     msb_mounts+=(--mount-file "$PI_MODELS_FILE:/root/.pi/agent/models.json:ro")
+    if [ -r "$PI_SETTINGS_FILE" ]; then
+      msb_mounts+=(--mount-file "$PI_SETTINGS_FILE:/root/.pi/agent/settings.json:ro")
+    fi
     if [ "$internet" != "deny" ]; then
       if [ -r "$PI_WEB_SEARCH_FILE" ]; then
         msb_mounts+=(--mount-file "$PI_WEB_SEARCH_FILE:/root/.pi/agent/web-search.json:ro")
@@ -2555,6 +2560,139 @@ cmd_doctor() {
   exit "$rc"
 }
 
+cmd_agy_auth() {
+  local sub="${1:-}"; shift || usage
+  [ "$AGY_ENABLED" = "1" ] || die "antigravity agent is not enabled" 2
+  mkdir -p "$SECRETS_DIR" "$AGY_AUTH_DIR"
+  chmod 0700 "$SECRETS_DIR" "$AGY_AUTH_DIR"
+  case "$sub" in
+    status)
+      [ "$#" -eq 0 ] || usage
+      exec 8>"$SECRETS_LOCK"; flock 8
+      local py_script
+      read -r -d '' py_script <<'PY' || true
+import datetime, glob, json, os, sys
+
+d = sys.argv[1]
+files = []
+latest = 0.0
+for p in sorted(glob.glob(os.path.join(d, "antigravity-oauth-token*"))):
+    if os.path.islink(p) or not os.path.isfile(p):
+        continue
+    st = os.stat(p)
+    if st.st_size <= 0:
+        continue
+    files.append(os.path.basename(p))
+    if st.st_mtime > latest:
+        latest = st.st_mtime
+updated = (
+    datetime.datetime.fromtimestamp(latest, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if latest > 0 else ""
+)
+print(json.dumps({"mirrored": bool(files), "files": files, "updatedAt": updated}))
+PY
+      local rc=0
+      python3 -c "$py_script" "$AGY_AUTH_DIR" 8>&- || rc=$?
+      exec 8>&-
+      [ "$rc" -eq 0 ] || exit "$rc"
+      ;;
+    sync)
+      [ "$#" -eq 0 ] || usage
+      exec 8>"$SECRETS_LOCK"; flock 8
+      local py_script
+      read -r -d '' py_script <<'PY' || true
+import base64, datetime, glob, json, os, re, sys, tempfile
+
+d = sys.argv[1]
+TOKEN_NAME_RE = re.compile(r"^antigravity-oauth-token[A-Za-z0-9._-]{0,40}$")
+MAX_BYTES = 128 * 1024
+
+raw = sys.stdin.buffer.read(MAX_BYTES + 1)
+if len(raw) > MAX_BYTES:
+    sys.stderr.write("devbox-workspace: agy-auth payload exceeds 128 KiB\n")
+    sys.exit(2)
+try:
+    payload = json.loads(raw.decode("utf-8", errors="strict"))
+except Exception as exc:
+    sys.stderr.write(f"devbox-workspace: invalid agy-auth JSON payload: {exc}\n")
+    sys.exit(2)
+if not isinstance(payload, dict) or not isinstance(payload.get("tokens"), dict) or not payload["tokens"]:
+    sys.stderr.write("devbox-workspace: agy-auth payload must contain a non-empty 'tokens' map\n")
+    sys.exit(2)
+
+decoded = {}
+for name, b64 in payload["tokens"].items():
+    if not isinstance(name, str) or not TOKEN_NAME_RE.match(name) or ".." in name:
+        sys.stderr.write(f"devbox-workspace: invalid Antigravity token filename '{name}'\n")
+        sys.exit(2)
+    if not isinstance(b64, str) or not b64:
+        sys.stderr.write(f"devbox-workspace: empty Antigravity token '{name}'\n")
+        sys.exit(2)
+    try:
+        data = base64.b64decode(b64.encode("ascii"), validate=True)
+    except Exception:
+        sys.stderr.write(f"devbox-workspace: invalid base64 for '{name}'\n")
+        sys.exit(2)
+    if not data or len(data) > 64 * 1024:
+        sys.stderr.write(f"devbox-workspace: invalid size for '{name}'\n")
+        sys.exit(2)
+    decoded[name] = data
+
+settings_bytes = None
+if payload.get("settings") is not None:
+    if not isinstance(payload["settings"], dict):
+        sys.stderr.write("devbox-workspace: agy-auth settings must be an object\n")
+        sys.exit(2)
+    clean_settings = dict(payload["settings"])
+    clean_settings.pop("trustedWorkspaces", None)
+    settings_bytes = (json.dumps(clean_settings, indent=2) + "\n").encode("utf-8")
+
+def atomic_write(path: str, content: bytes) -> None:
+    fd, tmp = tempfile.mkstemp(prefix=".tmp.", dir=d)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try: os.unlink(tmp)
+        except OSError: pass
+        raise
+
+for name, data in decoded.items():
+    atomic_write(os.path.join(d, name), data)
+for existing in glob.glob(os.path.join(d, "antigravity-oauth-token*")):
+    base = os.path.basename(existing)
+    if base not in decoded:
+        try: os.unlink(existing)
+        except OSError: pass
+if settings_bytes is not None:
+    atomic_write(os.path.join(d, "settings.json"), settings_bytes)
+else:
+    try: os.unlink(os.path.join(d, "settings.json"))
+    except FileNotFoundError: pass
+
+now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+print(json.dumps({"mirrored": True, "files": sorted(decoded.keys()), "updatedAt": now}))
+PY
+      local rc=0
+      python3 -c "$py_script" "$AGY_AUTH_DIR" 8>&- || rc=$?
+      exec 8>&-
+      [ "$rc" -eq 0 ] || exit "$rc"
+      ;;
+    rm)
+      [ "$#" -eq 0 ] || usage
+      exec 8>"$SECRETS_LOCK"; flock 8
+      rm -f "$AGY_AUTH_DIR"/antigravity-oauth-token* "$AGY_AUTH_DIR/settings.json"
+      exec 8>&-
+      printf '{"mirrored":false,"files":[],"updatedAt":""}\n'
+      ;;
+    *) usage ;;
+  esac
+}
+
 cmd_exec() {
   local instance="${1:-}"; shift || usage
   instance_ok "$instance" || die "instance must match [a-z0-9][a-z0-9-]*" 2
@@ -2579,6 +2717,7 @@ case "${1:-}" in
   keep-alive)     shift; cmd_keep_alive "$@" ;;
   secret)         shift; cmd_secret "$@" ;;
   forge)          shift; cmd_forge "$@" ;;
+  agy-auth)       shift; cmd_agy_auth "$@" ;;
   import)         shift; cmd_import "$@" ;;
   cleanup-import) shift; cmd_cleanup_import "$@" ;;
   ls)             shift; cmd_ls "$@" ;;

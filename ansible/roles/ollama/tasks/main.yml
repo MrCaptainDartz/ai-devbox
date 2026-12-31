@@ -71,82 +71,67 @@
     state: started
     enabled: true
 
-- name: Flush handlers to ensure Ollama runs with localhost binding before model pull
+- name: Flush handlers to ensure Ollama runs with localhost binding
   ansible.builtin.meta: flush_handlers
 
-- name: Check Ollama sign-in status and fetch OAuth link when cloud models are configured
+- name: Deploy narrow Ollama Cloud helper for Paseo
+  ansible.builtin.copy:
+    src: devbox-ollama.py
+    dest: "{{ ollama_helper }}"
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Allow Paseo to invoke the narrow Ollama Cloud helper as the ollama user
+  ansible.builtin.copy:
+    content: |
+      Defaults:{{ dev_name | default('paseo') }} env_reset, !setenv
+      {{ dev_name | default('paseo') }} ALL=({{ ollama_user }}) NOPASSWD: \
+        {{ ollama_helper }} status, \
+        {{ ollama_helper }} signin, \
+        {{ ollama_helper }} signout
+    dest: /etc/sudoers.d/devbox-ollama
+    owner: root
+    group: root
+    mode: '0440'
+    validate: visudo -cf %s
+
+- name: Check Ollama sign-in status and export OAuth link when pending
   ansible.builtin.command: ollama signin
+  become: true
+  become_user: "{{ ollama_user }}"
   register: ollama_signin_result
   changed_when: false
   failed_when: false
-  when: >-
-    (ollama_signin_required | default(false))
-    or ((ollama_models | default([]) | select('search', '[:-]cloud$') | list | length) > 0)
 
 - name: Extract Ollama sign-in URL
   ansible.builtin.set_fact:
     ollama_signin_url: >-
       {{ ((ollama_signin_result.stdout | default('')) ~ ' ' ~ (ollama_signin_result.stderr | default('')))
          | regex_search('https://\S+') | default('', true) }}
-  when: ollama_signin_result is not skipped
 
-- name: Ensure local output directory exists for Ollama sign-in URL
-  ansible.builtin.file:
-    path: "{{ ollama_signin_url_file | dirname }}"
-    state: directory
-    mode: '0700'
-  delegate_to: localhost
-  become: false
-  when:
-    - ollama_signin_url | default('') | length > 0
+- name: Export Ollama sign-in URL to control node when authentication is pending
+  when: ollama_signin_url | default('') | length > 0
+  block:
+    - name: Ensure local output directory exists for Ollama sign-in URL
+      ansible.builtin.file:
+        path: "{{ ollama_signin_url_file | dirname }}"
+        state: directory
+        mode: '0700'
+      delegate_to: localhost
+      become: false
 
-- name: Write Ollama sign-in URL to control node output file
-  ansible.builtin.copy:
-    content: "{{ ollama_signin_url }}\n"
-    dest: "{{ ollama_signin_url_file }}"
-    mode: '0600'
-  delegate_to: localhost
-  become: false
-  when:
-    - ollama_signin_url | default('') | length > 0
+    - name: Write Ollama sign-in URL to control node output file
+      ansible.builtin.copy:
+        content: "{{ ollama_signin_url }}\n"
+        dest: "{{ ollama_signin_url_file }}"
+        mode: '0600'
+      delegate_to: localhost
+      become: false
 
-- name: Report Ollama sign-in URL file when authentication is pending
-  ansible.builtin.debug:
-    msg: "Ollama cloud sign-in pending — open the URL saved in {{ ollama_signin_url_file }}"
-  when:
-    - ollama_signin_url | default('') | length > 0
-
-- name: Pause to allow user to complete Ollama OAuth sign-in
-  ansible.builtin.pause:
-    prompt: |
-      Open {{ ollama_signin_url }} in your browser to sign in to Ollama, then press ENTER...
-  when:
-    - ollama_signin_required | default(false)
-    - ollama_signin_url | default('') | length > 0
-
-- name: Verify Ollama sign-in status
-  ansible.builtin.command: ollama signin
-  register: ollama_verify_signin
-  changed_when: false
-  failed_when: false
-  when:
-    - ollama_signin_required | default(false)
-    - ollama_signin_url | default('') | length > 0
-
-- name: Fail if Ollama authentication was not completed
-  ansible.builtin.fail:
-    msg: "Ollama authentication failed; complete sign-in via {{ ollama_signin_url_file }} and re-run."
-  when:
-    - ollama_signin_required | default(false)
-    - ollama_signin_url | default('') | length > 0
-    - "'already signed in' not in ollama_verify_signin.stdout and 'already signed in' not in ollama_verify_signin.stderr"
-
-- name: Pull requested Ollama models
-  ansible.builtin.command: "ollama pull {{ item }}"
-  loop: "{{ ollama_models | default([]) }}"
-  register: ollama_pull_status
-  changed_when: false
-  # Ollama verifies existing layers without mutating state when already pulled.
+    - name: Report Ollama sign-in URL file when authentication is pending
+      ansible.builtin.debug:
+        msg: "Ollama cloud sign-in pending — open {{ ollama_signin_url_file }} or sign in from Paseo (Devbox -> Agents)."
 
 - name: Ollama successfully installed!
   ansible.builtin.debug:

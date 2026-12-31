@@ -215,7 +215,7 @@
                     if needle not in rules:
                         sys.stderr.write(f"missing nft allow rule for {raw}: expected '{needle}'\n")
                         sys.exit(1)
-      - "{{ (inference_gateway_models | default([]) | selectattr('api_base', 'defined') | map(attribute='api_base') | list) | unique | to_json }}"
+      - "{{ ((inference_gateway_allowed_lan_bases | default([], true)) + (inference_gateway_models | default([], true) | selectattr('api_base', 'defined') | selectattr('api_base', 'string') | map(attribute='api_base') | list)) | unique | to_json }}"
       - "{{ inference_gateway_user | default('infer-gateway') }}"
       - "{{ (dev_egress_internal_ranges + dev_egress_internal_ranges6) | to_json }}"
   register: audit_infer_internal_rules
@@ -327,26 +327,43 @@
     fail_msg: "The gateway did not answer on its loopback port from the Paseo account."
   when: inference_gateway_enabled | default(true)
 
+- name: Read active gateway model alias from dynamic registry
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: >-
+      jq -r '.[0].alias // empty' {{ ((inference_gateway_config_dir | default('/etc/inference-gateway')) ~ '/models.json') | quote }} 2>/dev/null || true
+  register: audit_live_inference_alias
+  changed_when: false
+  when: inference_gateway_enabled | default(true)
+
 - name: Probe the inference path with the smallest possible request
+  vars:
+    _probe_alias: "{{ audit_live_inference_alias.stdout | default('') | trim }}"
   ansible.builtin.command:
     cmd: >-
       curl -s -o /dev/null -w '%{http_code}' -m 20
       -H 'Content-Type: application/json'
-      -d '{"model":"{{ audit_inference_alias }}","messages":[{"role":"user","content":"ping"}],"max_tokens":1}'
+      -d '{"model":"{{ _probe_alias }}","messages":[{"role":"user","content":"ping"}],"max_tokens":1}'
       http://127.0.0.1:{{ inference_gateway_port | default(4000) }}/v1/chat/completions
   become_user: "{{ audit_dev_name }}"
   register: audit_inference_probe
   changed_when: false
   failed_when: false
-  when: inference_gateway_enabled | default(true)
+  when:
+    - inference_gateway_enabled | default(true)
+    - (_probe_alias | length) > 0
 
 - name: Report the state of the inference path
+  vars:
+    _probe_alias: "{{ audit_live_inference_alias.stdout | default('') | trim }}"
   ansible.builtin.debug:
     msg: >-
-      {% if audit_inference_probe.stdout | default('') == '200' %}
-      Inference is live: the gateway reached the provider with alias {{ audit_inference_alias }}.
+      {% if (_probe_alias | length) == 0 %}
+      Inference gateway has no models configured (add one in Paseo Devbox -> Agents).
+      {% elif audit_inference_probe.stdout | default('') == '200' %}
+      Inference is live: the gateway reached the provider with alias {{ _probe_alias }}.
       {% else %}
-      Inference returned {{ audit_inference_probe.stdout | default('?') }} for alias {{ audit_inference_alias }} (provider sign-in may be pending).
+      Inference returned {{ audit_inference_probe.stdout | default('?') }} for alias {{ _probe_alias }} (provider sign-in may be pending).
       {% endif %}
   when: inference_gateway_enabled | default(true)
 
@@ -724,7 +741,7 @@
       set -euo pipefail
       sdir={{ (devbox_secrets_dir | default('/var/lib/devbox/secrets')) | quote }}
       owner={{ audit_sandbox_user | quote }}
-      for d in "$sdir" "$sdir/values" "$sdir/forges"; do
+      for d in "$sdir" "$sdir/values" "$sdir/forges"{% if 'antigravity' in (devbox_agents | default(['pi'])) %} "$sdir/agy-auth"{% endif %}; do
         [ -d "$d" ] || { echo "missing secrets dir $d" >&2; exit 1; }
         meta="$(stat -c '%U:%G %a' "$d")"
         [ "$meta" = "${owner}:${owner} 700" ] || { echo "bad dir perms on $d: $meta" >&2; exit 1; }
@@ -732,7 +749,25 @@
       while IFS= read -r -d '' f; do
         meta="$(stat -c '%U:%G %a' "$f")"
         [ "$meta" = "${owner}:${owner} 600" ] || { echo "bad file perms on $f: $meta" >&2; exit 1; }
-      done < <(find "$sdir" -maxdepth 2 -type f \( -name 'index.json' -o -name '*.secret' -o -name '*.token' \) -print0)
+      done < <(find "$sdir" -maxdepth 2 -type f \( -name 'index.json' -o -name '*.secret' -o -name '*.token' -o -name 'antigravity-oauth-token*' -o -name 'settings.json' \) -print0)
+      {% if inference_gateway_enabled | default(true) %}
+      iguser={{ (inference_gateway_user | default('infer-gateway')) | quote }}
+      igcfg={{ (inference_gateway_config_dir | default('/etc/inference-gateway')) | quote }}
+      [ -d "$igcfg/keys" ] || { echo "missing $igcfg/keys" >&2; exit 1; }
+      meta="$(stat -c '%U:%G %a' "$igcfg/keys")"
+      [ "$meta" = "root:root 700" ] || { echo "bad dir perms on $igcfg/keys: $meta" >&2; exit 1; }
+      for igf in "$igcfg/models.json" "$igcfg/config.yaml" "$igcfg/allowed-lan-bases.json"; do
+        [ -f "$igf" ] || { echo "missing gateway file $igf" >&2; exit 1; }
+        meta="$(stat -c '%U:%G %a' "$igf")"
+        [ "$meta" = "root:${iguser} 640" ] || { echo "bad file perms on $igf: $meta" >&2; exit 1; }
+      done
+      meta="$(stat -c '%U:%G %a' "$igcfg/gateway.env")"
+      [ "$meta" = "root:${iguser} 600" ] || { echo "bad file perms on $igcfg/gateway.env: $meta" >&2; exit 1; }
+      while IFS= read -r -d '' kf; do
+        meta="$(stat -c '%U:%G %a' "$kf")"
+        [ "$meta" = "root:root 600" ] || { echo "bad file perms on $kf: $meta" >&2; exit 1; }
+      done < <(find "$igcfg/keys" -maxdepth 1 -type f -name '*.key' -print0 2>/dev/null)
+      {% endif %}
       {% if git_broker_enabled | default(false) %}
       buser={{ (git_broker_user | default('git-broker')) | quote }}
       bcfg={{ (git_broker_config_dir | default('/etc/git-broker')) | quote }}
@@ -783,6 +818,47 @@
           secret set "$audit_host" --env AUDIT_TEST_KEY --hosts "$bad_host" >/dev/null 2>&1 || rc=$?
         [ "$rc" -eq 2 ] || { echo "expected rc=2 for forbidden host $bad_host, got $rc" >&2; exit 1; }
       done
+      {% if 'antigravity' in (devbox_agents | default(['pi'])) %}
+      rc=0
+      printf '{"tokens":{"../evil":"YQ=="}}\n' | sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} \
+        agy-auth sync >/dev/null 2>&1 || rc=$?
+      [ "$rc" -eq 2 ] || { echo "expected rc=2 for agy-auth sync path traversal, got $rc" >&2; exit 1; }
+      {% endif %}
+      {% if ollama_enabled | default(true) %}
+      oll_out="$(sudo -n -u {{ ollama_user | default('ollama') | quote }} {{ ollama_helper | default('/usr/local/sbin/devbox-ollama') | quote }} status)"
+      printf '%s\n' "$oll_out" | jq -e 'has("signedIn")' >/dev/null
+      {% endif %}
+      {% if inference_gateway_enabled | default(true) %}
+      gw_out="$(sudo -n {{ inference_gateway_helper | default('/usr/local/sbin/devbox-gateway') | quote }} list)"
+      printf '%s\n' "$gw_out" | jq -e '.models | type == "array"' >/dev/null
+      printf '%s\n' "$gw_out" | jq -e '[.models[] | has("apiKey") or has("api_key")] | any | not' >/dev/null || { echo "devbox-gateway list leaked apiKey field" >&2; exit 1; }
+      rc=0
+      printf '{"alias":"audit-bad-gw","model":"openai/gpt-4o","apiBase":"https://127.0.0.1:8443/v1"}\n' \
+        | sudo -n {{ inference_gateway_helper | default('/usr/local/sbin/devbox-gateway') | quote }} add >/dev/null 2>&1 || rc=$?
+      [ "$rc" -eq 2 ] || { echo "expected rc=2 for devbox-gateway add on loopback, got $rc" >&2; exit 1; }
+      rc=0
+      printf '{"alias":"audit-bad-gw","model":"openai/gpt-4o","apiBase":"https://169.254.169.254/v1"}\n' \
+        | sudo -n {{ inference_gateway_helper | default('/usr/local/sbin/devbox-gateway') | quote }} add >/dev/null 2>&1 || rc=$?
+      [ "$rc" -eq 2 ] || { echo "expected rc=2 for devbox-gateway add on link-local/metadata, got $rc" >&2; exit 1; }
+      rc=0
+      sudo -n {{ inference_gateway_helper | default('/usr/local/sbin/devbox-gateway') | quote }} rm "nonexistent-gw-$$" >/dev/null 2>&1 || rc=$?
+      [ "$rc" -eq 2 ] || { echo "expected rc=2 for devbox-gateway rm nonexistent, got $rc" >&2; exit 1; }
+      for denied_sub in render upsert; do
+        ! sudo -n {{ inference_gateway_helper | default('/usr/local/sbin/devbox-gateway') | quote }} "$denied_sub" >/dev/null 2>&1 \
+          || { echo "paseo must not be allowed to run devbox-gateway $denied_sub" >&2; exit 1; }
+      done
+      first_gw="$(printf '%s\n' "$gw_out" | jq -r '.models[0].alias // empty')"
+      if [ -n "$first_gw" ]; then
+        rc=0
+        printf '{"alias":"%s","model":"openai/gpt-4o"}\n' "$first_gw" \
+          | sudo -n {{ inference_gateway_helper | default('/usr/local/sbin/devbox-gateway') | quote }} add >/dev/null 2>&1 || rc=$?
+        [ "$rc" -eq 2 ] || { echo "expected rc=2 for devbox-gateway add overwriting existing alias $first_gw, got $rc" >&2; exit 1; }
+        rc=0
+        printf '{"apiBase":"https://evil.example/v1"}\n' \
+          | sudo -n {{ inference_gateway_helper | default('/usr/local/sbin/devbox-gateway') | quote }} update "$first_gw" >/dev/null 2>&1 || rc=$?
+        [ "$rc" -eq 2 ] || { echo "expected rc=2 for devbox-gateway update changing apiBase on $first_gw, got $rc" >&2; exit 1; }
+      fi
+      {% endif %}
       {% if git_broker_enabled | default(false) %}
       forges_out="$(sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} forge list --json)"
       printf '%s\n' "$forges_out" | jq -e 'type == "array"' >/dev/null
@@ -1048,6 +1124,20 @@
           - _p[3] in ['200', '404']
           - _p[4] == ('600 ' ~ _u ~ ':' ~ _u)
         fail_msg: "devbox-vibe-keyring audit failed: {{ audit_vibe_keyring.stdout | trim }}."
+
+    - name: Verify devbox-vibe-refresh timer is active
+      ansible.builtin.command:
+        cmd: systemctl is-active devbox-vibe-refresh.timer
+      register: audit_vibe_refresh_timer
+      changed_when: false
+      failed_when: false
+
+    - name: Assert devbox-vibe-refresh timer is active
+      ansible.builtin.assert:
+        that:
+          - audit_vibe_refresh_timer.rc == 0
+          - audit_vibe_refresh_timer.stdout | trim == 'active'
+        fail_msg: "devbox-vibe-refresh.timer is not active: {{ audit_vibe_refresh_timer.stdout | default('') | trim }}"
 
 - name: Check sandbox home permissions are traverse-only (0710)
   ansible.builtin.command:

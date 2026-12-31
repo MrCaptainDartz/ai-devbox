@@ -1,17 +1,19 @@
 import type { PluginScreenProps, PluginSidebarItemProps } from "@getpaseo/plugin/client";
-import { Icon, SidebarRow } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView, SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
+import { DevboxAgentsTab } from "./devbox-agents";
 import { DevboxForgesTab } from "./devbox-forges";
 import { DevboxProjectsTab } from "./devbox-projects";
 import { DevboxSecretsTab } from "./devbox-secrets";
 
-type DevboxTab = "projects" | "forges" | "secrets";
+type DevboxTab = "projects" | "forges" | "secrets" | "agents";
 
 const DEVBOX_TABS: readonly { id: DevboxTab; label: string; icon: string }[] = [
   { id: "projects", label: "Projects", icon: "FolderGit2" },
   { id: "forges", label: "Forges", icon: "GitBranch" },
   { id: "secrets", label: "Secrets", icon: "KeyRound" },
+  { id: "agents", label: "Agents", icon: "Bot" },
 ];
 
 export function DevboxSidebarItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
@@ -31,13 +33,14 @@ export function DevboxScreen({ theme, host, layout }: PluginScreenProps) {
 
   return (
     <View style={{ flex: 1, backgroundColor: c.surface0 }}>
-      <View
-        style={{
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        style={{ flexGrow: 0, borderBottomColor: c.border, borderBottomWidth: 1 }}
+        contentContainerStyle={{
           flexDirection: "row",
-          borderBottomColor: c.border,
-          borderBottomWidth: 1,
           paddingHorizontal: pad,
-          gap: layout.compact ? 16 : 24,
+          gap: layout.compact ? 14 : 24,
         }}
       >
         {DEVBOX_TABS.map((t) => {
@@ -73,14 +76,16 @@ export function DevboxScreen({ theme, host, layout }: PluginScreenProps) {
             </Pressable>
           );
         })}
-      </View>
+      </ScrollView>
 
       {activeTab === "projects" ? (
         <DevboxProjectsTab theme={theme} host={host} layout={layout} />
       ) : activeTab === "forges" ? (
         <DevboxForgesTab theme={theme} host={host} layout={layout} />
-      ) : (
+      ) : activeTab === "secrets" ? (
         <DevboxSecretsTab theme={theme} host={host} layout={layout} />
+      ) : (
+        <DevboxAgentsTab theme={theme} host={host} layout={layout} />
       )}
     </View>
   );

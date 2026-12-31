@@ -83,26 +83,27 @@ system_timezone_value: "Europe/Paris"
 essential_packages_extra: []
 system_reboot_on_kernel_update: true
 
+# Local Ollama daemon for Ollama Cloud models (no local pull required; sign in from Paseo Devbox -> Agents).
 ollama_enabled: true
-ollama_signin_required: false
-ollama_models:
-  - deepseek-v4.1-flash:1214-cloud
-  - ergo:cloud
 
 inference_gateway_enabled: true
 inference_gateway_version: "1.115.1"
 inference_gateway_port: 4000
 inference_gateway_upstream_url: "http://127.0.0.1:11434"
+# Optional kickstart gateway models (upsert-only on Ansible run; can be [] and managed directly
+# from Paseo's Devbox -> Agents UI without touching UI-added models).
+# Optional per-model fields: name, api_base, api_key, context_window, max_tokens, reasoning, input,
+# thinking_map, compaction_reserve_tokens, compaction_keep_recent_tokens, rpm, tpm.
+# Pi compaction defaults: 62144/25000 (<= 256k), 131072/25000 (257k..399k), 262144/40000 (400k..799k), 598576/50000 (>= 800k);
+# override globally via pi_compaction_[large_]{reserve,keep_recent}_tokens.
 inference_gateway_models:
-  # Optional per-model fields: name, context_window, max_tokens, reasoning, input, thinking_map,
-  # compaction_reserve_tokens, compaction_keep_recent_tokens, rpm, tpm.
-  # Pi compaction defaults: 62144/25000 (clamped for small contexts) and 648576/40000 for context_window >= 800000;
-  # override globally via pi_compaction_[large_]{reserve,keep_recent}_tokens.
   - alias: fast-cloud
     model: "ollama_chat/deepseek-v4.1-flash:1214-cloud"
   - alias: deep-cloud
     model: "ollama_chat/ergo:cloud"
     input: ["text"]
+# Optional extra internal LAN api_base URLs whitelisted in nftables and selectable from Paseo UI.
+inference_gateway_allowed_lan_bases: []
 inference_gateway_debug_logging: false
 inference_gateway_log_prompts: false
 

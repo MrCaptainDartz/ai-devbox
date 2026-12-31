@@ -85,7 +85,7 @@
                 "internal_v4": [{"ip": ip, "port": p} for ip, p in sorted(v4)],
                 "internal_v6": [{"ip": ip, "port": p} for ip, p in sorted(v6)],
             }))
-          - "{{ ([inference_gateway_upstream_url | default('http://127.0.0.1:11434')] + (inference_gateway_models | default([]) | selectattr('api_base', 'defined') | map(attribute='api_base') | list)) | unique | to_json }}"
+          - "{{ ([inference_gateway_upstream_url | default('http://127.0.0.1:11434')] + (inference_gateway_allowed_lan_bases | default([], true)) + (inference_gateway_models | default([], true) | selectattr('api_base', 'defined') | selectattr('api_base', 'string') | map(attribute='api_base') | list)) | unique | to_json }}"
           - "{{ (dev_egress_internal_ranges + dev_egress_internal_ranges6) | to_json }}"
       register: firewall_infer_targets_cmd
       changed_when: false

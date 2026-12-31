@@ -146,6 +146,7 @@ export function PillButton({
       onPress={onPress}
       style={({ pressed }) => ({
         ...(flex ? { flex: 1, justifyContent: "center" as const } : {}),
+        maxWidth: "100%",
         flexDirection: "row",
         alignItems: "center",
         gap: 6,
@@ -159,7 +160,7 @@ export function PillButton({
     >
       {icon ? <Icon name={icon} size={iconSize} color={iconColor} /> : null}
       {label ? (
-        <Text style={{ color: fg, fontSize, fontWeight: variant === "primary" || variant === "danger" ? "600" : "500" }} numberOfLines={1}>
+        <Text style={{ color: fg, fontSize, fontWeight: variant === "primary" || variant === "danger" ? "600" : "500", flexShrink: 1 }} numberOfLines={1}>
           {label}
         </Text>
       ) : null}

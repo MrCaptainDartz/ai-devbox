@@ -561,30 +561,49 @@
     mode: '0600'
   when: "'mistral-vibe' in (devbox_agents | default(['pi']))"
 
-- name: Deploy host-side Pi models catalog from inference_gateway_models
-  ansible.builtin.template:
-    src: pi-models.json.j2
-    dest: "{{ paseo_server_user_home }}/.pi/agent/models.json"
-    owner: "{{ paseo_server_user }}"
-    group: "{{ paseo_server_user }}"
-    mode: '0600'
-  vars:
-    pi_models_base_url: "http://127.0.0.1:{{ inference_gateway_port | default(4000) }}/v1"
-  when: "'pi' in (devbox_agents | default(['pi']))"
-  notify: Restart Paseo server
-
-- name: Deploy host-side Pi gateway settings for catalog discovery
-  ansible.builtin.template:
-    src: "{{ playbook_dir }}/templates/pi-settings.json.j2"
-    dest: "{{ paseo_server_user_home }}/.pi/agent/settings.json"
-    owner: "{{ paseo_server_user }}"
-    group: "{{ paseo_server_user }}"
-    mode: '0600'
-  vars:
-    pi_settings_packages: []
-    pi_settings_include_default_model: true
-  when: "'pi' in (devbox_agents | default(['pi']))"
-  notify: Restart Paseo server
+- name: Sync host-side Pi models and settings catalogs from dynamic gateway registry
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      {{ inference_gateway_helper | default('/usr/local/sbin/devbox-gateway') | quote }} list | /usr/bin/python3 -c '
+      import json, os, pwd, sys, tempfile
+      dst_dir, user = sys.argv[1], sys.argv[2]
+      pw = pwd.getpwnam(user)
+      bundle = json.load(sys.stdin).get("hostPi") or {}
+      changed = False
+      for fname, key in (("models.json", "models"), ("settings.json", "settings")):
+          doc = bundle.get(key)
+          if not isinstance(doc, dict) or not doc:
+              raise SystemExit(f"devbox-gateway list returned empty hostPi.{key}")
+          path = os.path.join(dst_dir, fname)
+          raw = (json.dumps(doc, indent=2) + "\n").encode("utf-8")
+          try:
+              with open(path, "rb") as fh:
+                  cur = fh.read()
+              st = os.stat(path)
+              if cur == raw and st.st_uid == pw.pw_uid and st.st_gid == pw.pw_gid and (st.st_mode & 0o7777) == 0o600:
+                  continue
+          except OSError:
+              pass
+          fd, tmp = tempfile.mkstemp(prefix=".tmp.", dir=dst_dir)
+          try:
+              os.fchown(fd, pw.pw_uid, pw.pw_gid); os.fchmod(fd, 0o600)
+              with os.fdopen(fd, "wb") as fh: fh.write(raw); fh.flush(); os.fsync(fh.fileno())
+              os.replace(tmp, path)
+          except Exception:
+              try: os.unlink(tmp)
+              except OSError: pass
+              raise
+          changed = True
+      if changed: print("CHANGED")
+      ' {{ (paseo_server_user_home ~ '/.pi/agent') | quote }} {{ paseo_server_user | quote }}
+  register: paseo_pi_catalog_sync
+  changed_when: "'CHANGED' in (paseo_pi_catalog_sync.stdout | default(''))"
+  when:
+    - "'pi' in (devbox_agents | default(['pi']))"
+    - inference_gateway_enabled | default(true)
+  notify: Reload Paseo config
 
 # Deep-merge Ansible-managed keys into config.json (Ansible wins; UI settings preserved).
 - name: Merge managed Paseo daemon configuration without clobbering UI settings
@@ -680,14 +699,17 @@
     - client/devbox-projects.tsx
     - client/devbox-forges.tsx
     - client/devbox-secrets.tsx
+    - client/devbox-agents.tsx
     - client/devbox-screen.tsx
     - server/ollama-usage.ts
+    - server/agents.ts
     - shared/projects.ts
     - shared/git.ts
     - shared/lan.ts
     - shared/ports.ts
     - shared/sandbox.ts
     - shared/secrets.ts
+    - shared/agents.ts
     - index.client.tsx
     - index.server.ts
   notify: Reload paseo-msb plugin
@@ -880,6 +902,26 @@
         group: root
         mode: '0755'
 
+    - name: Deploy Mistral Vibe OIDC auth helper and auto-refresh timer
+      ansible.builtin.template:
+        src: "{{ item.src }}"
+        dest: "{{ item.dest }}"
+        owner: root
+        group: root
+        mode: "{{ item.mode }}"
+      loop:
+        - { src: devbox-vibe-auth.py.j2, dest: /usr/local/bin/devbox-vibe-auth, mode: '0755' }
+        - { src: devbox-vibe-refresh.service.j2, dest: /etc/systemd/system/devbox-vibe-refresh.service, mode: '0644' }
+        - { src: devbox-vibe-refresh.timer.j2, dest: /etc/systemd/system/devbox-vibe-refresh.timer, mode: '0644' }
+      register: paseo_vibe_refresh_deploy
+
+    - name: Enable and start Mistral Vibe OIDC auto-refresh timer
+      ansible.builtin.systemd_service:
+        name: devbox-vibe-refresh.timer
+        enabled: true
+        state: "{{ 'restarted' if (paseo_vibe_refresh_deploy.changed | default(false)) else 'started' }}"
+        daemon_reload: true
+
     - name: Check whether Mistral Vibe OIDC session exists on host
       ansible.builtin.stat:
         path: "{{ paseo_server_user_home }}/.vibe/oidc_tokens.json"
@@ -907,7 +949,7 @@
 
         - name: Report Mistral Vibe login command file when authentication is pending
           ansible.builtin.debug:
-            msg: "Mistral Vibe sign-in pending — run the command saved in {{ devbox_vibe_login_cmd_file }}"
+            msg: "Mistral Vibe sign-in pending — sign in from Paseo (Devbox → Agents) or run the command saved in {{ devbox_vibe_login_cmd_file }}"
 
 - name: Configure Mistral Vibe loopback keyring service for microVMs
   when: "'mistral-vibe' in (devbox_agents | default(['pi']))"

@@ -1,0 +1,204 @@
+#!/opt/vibe-tools/mistral-vibe/bin/python
+"""Mistral Vibe OIDC auth helper (runs directly as paseo, zero sudo)."""
+import asyncio
+import base64
+from contextlib import contextmanager
+import fcntl
+import json
+import os
+import signal
+import sys
+import time
+
+os.environ["VIBE_TOKEN_STORE"] = "file"
+os.environ.setdefault("HOME", {{ paseo_server_user_home | to_json }})
+
+VIBE_DIR = os.path.join(os.environ["HOME"], ".vibe")
+TOKENS_FILE = os.path.join(VIBE_DIR, "oidc_tokens.json")
+LOCK_FILE = os.path.join(VIBE_DIR, ".oidc_tokens.json.lock")
+ENTRY_KEY = "cli-oidc:v1:tokens"
+REFRESH_MARGIN_SEC = 480
+
+
+@contextmanager
+def store_lock():
+    os.makedirs(VIBE_DIR, mode=0o700, exist_ok=True)
+    with open(LOCK_FILE, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def emit(obj: dict) -> None:
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+def die(msg: str, code: int = 2) -> None:
+    sys.stderr.write(f"devbox-vibe-auth: {msg}\n")
+    raise SystemExit(code)
+
+
+def jwt_exp(token: str) -> float | None:
+    parts = token.split(".")
+    if len(parts) != 3 or not parts[1]:
+        return None
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+        exp = claims.get("exp") if isinstance(claims, dict) else None
+        return float(exp) if isinstance(exp, (int, float)) and not isinstance(exp, bool) else None
+    except Exception:
+        return None
+
+
+def read_token_status() -> dict:
+    empty = {"signedIn": False, "expired": False, "expiresInSec": None, "idExpiresInSec": None, "hasRefresh": False}
+    if not os.path.isfile(TOKENS_FILE):
+        return empty
+    try:
+        with open(TOKENS_FILE, "r", encoding="utf-8") as fh:
+            raw_entry = (json.load(fh).get("entries") or {}).get(ENTRY_KEY)
+        if not isinstance(raw_entry, str) or not raw_entry:
+            return empty
+        tok = json.loads(raw_entry)
+        now = time.time()
+        exp = float(tok.get("expires_at") or 0)
+        rem = int(exp - now) if exp > 0 else None
+        id_exp = jwt_exp(tok["id_token"]) if isinstance(tok.get("id_token"), str) else None
+        id_rem = int(id_exp - now) if id_exp else None
+        has_refresh = isinstance(tok.get("refresh_token"), str) and bool(tok.get("refresh_token"))
+        return {
+            "signedIn": True,
+            "expired": (rem is not None and rem <= 0) or (id_rem is not None and id_rem <= 0),
+            "expiresInSec": rem,
+            "idExpiresInSec": id_rem,
+            "hasRefresh": has_refresh,
+        }
+    except Exception:
+        return empty
+
+
+async def cmd_refresh(if_expiring: bool) -> None:
+    with store_lock():
+        st = read_token_status()
+        if not st["signedIn"]:
+            if if_expiring:
+                emit({"refreshed": False, "reason": "not_signed_in"})
+                return
+            die("Mistral Vibe is not signed in", 3)
+        rem, id_rem = st["expiresInSec"], st["idExpiresInSec"]
+        if if_expiring and (rem is None or rem > REFRESH_MARGIN_SEC) and (id_rem is None or id_rem > REFRESH_MARGIN_SEC):
+            emit({"refreshed": False, "reason": "still_fresh", "expiresInSec": rem, "idExpiresInSec": id_rem})
+            return
+        from vibe.setup.auth._oidc_service import OidcService
+
+        try:
+            tokens = await asyncio.wait_for(
+                OidcService.from_env().access_tokens(force_refresh=True, require_fresh_id_token=True),
+                timeout=30.0,
+            )
+        except TimeoutError:
+            die("timed out refreshing Mistral Vibe OIDC tokens", 3)
+        except Exception as exc:
+            die(str(exc), 3)
+        emit({"refreshed": True, "expiresInSec": int(float(tokens.expires_at) - time.time())})
+
+
+async def cmd_signout() -> None:
+    from vibe.setup.auth._oidc_service import OidcService
+
+    with store_lock():
+        try:
+            await OidcService.from_env().clear_session()
+        except Exception:
+            pass
+        try:
+            if os.path.isfile(TOKENS_FILE):
+                os.unlink(TOKENS_FILE)
+        except OSError:
+            pass
+    emit({"signedIn": False})
+
+
+async def cmd_device_login() -> None:
+    from vibe.setup.auth._oidc_service import OidcService
+
+    svc = OidcService.from_env()
+    loop = asyncio.get_running_loop()
+    cancelled = False
+    cancel_tasks: list[asyncio.Task] = []
+
+    def _on_sig() -> None:
+        nonlocal cancelled
+        cancelled = True
+        cancel_tasks.append(asyncio.create_task(svc.cancel()))
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, _on_sig)
+        except NotImplementedError:
+            pass
+
+    attempt = await svc.start(flow="device")
+    deadline = time.monotonic() + 25.0
+    emitted_code = False
+    while not cancelled and time.monotonic() < deadline:
+        cur = svc.poll(attempt.attempt_id)
+        if cur.verification_uri and cur.user_code:
+            emit({
+                "event": "code",
+                "verificationUri": cur.verification_uri,
+                "verificationUriComplete": cur.verification_uri_complete or "",
+                "userCode": cur.user_code,
+                "expiresIn": int(cur.expires_in or 600),
+            })
+            emitted_code = True
+            break
+        if cur.status == "failed":
+            emit({"event": "error", "error": cur.detail or "Mistral Vibe device sign-in failed"})
+            raise SystemExit(3)
+        if cur.status == "completed":
+            emit({"event": "done", "status": "succeeded"})
+            return
+        await asyncio.sleep(0.15)
+
+    if not emitted_code:
+        await svc.cancel()
+        emit({"event": "error", "error": "Sign-in cancelled" if cancelled else "Timed out requesting Mistral Vibe device code"})
+        raise SystemExit(1 if cancelled else 3)
+
+    if attempt.task is not None:
+        try:
+            await attempt.task
+        except asyncio.CancelledError:
+            pass
+
+    cur = svc.poll(attempt.attempt_id)
+    if cancelled:
+        emit({"event": "error", "error": "Sign-in cancelled"})
+        raise SystemExit(1)
+    if cur.status == "completed":
+        emit({"event": "done", "status": "succeeded"})
+        return
+    emit({"event": "error", "error": cur.detail or "Mistral Vibe device sign-in did not complete"})
+    raise SystemExit(3)
+
+
+def main() -> None:
+    args = sys.argv[1:]
+    if len(args) == 1 and args[0] == "status":
+        emit(read_token_status())
+    elif args in (["refresh"], ["refresh", "--if-expiring"]):
+        asyncio.run(cmd_refresh(len(args) == 2))
+    elif len(args) == 1 and args[0] == "signout":
+        asyncio.run(cmd_signout())
+    elif len(args) == 1 and args[0] == "device-login":
+        asyncio.run(cmd_device_login())
+    else:
+        die("usage: devbox-vibe-auth <status|refresh [--if-expiring]|signout|device-login>", 2)
+
+
+if __name__ == "__main__":
+    main()

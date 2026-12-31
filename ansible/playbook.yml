@@ -27,12 +27,19 @@
           (got {{ devbox_agents | default([]) }}).
       tags: [always]
 
-    - name: Pre-flight check that the inference gateway has an alias table
+    - name: Pre-flight check that Pi has the local inference gateway enabled
       ansible.builtin.assert:
         that:
-          - inference_gateway_models is defined
-          - inference_gateway_models | length > 0
-        fail_msg: "inference_gateway_enabled with no alias table: declare inference_gateway_models, or set the flag to false (README)."
+          - "'pi' not in (devbox_agents | default(['pi'])) or (inference_gateway_enabled | default(true))"
+        fail_msg: "Pi routes all inference through the local gateway; set inference_gateway_enabled: true or remove 'pi' from devbox_agents."
+      tags: [always]
+
+    - name: Pre-flight check that inference_gateway_models is a valid list when provided
+      ansible.builtin.assert:
+        that:
+          - (inference_gateway_models | default([], true)) is sequence
+          - (inference_gateway_models | default([], true)) is not string
+        fail_msg: "inference_gateway_models must be a list of {alias, model, ...} entries (may be [] when managed from Paseo)."
       when: inference_gateway_enabled | default(true)
 
     - name: Pre-flight check Pi compaction and model context settings
@@ -40,8 +47,8 @@
         global_vals:
           - "{{ pi_compaction_reserve_tokens | default(62144) }}"
           - "{{ pi_compaction_keep_recent_tokens | default(25000) }}"
-          - "{{ pi_compaction_large_reserve_tokens | default(648576) }}"
-          - "{{ pi_compaction_large_keep_recent_tokens | default(40000) }}"
+          - "{{ pi_compaction_large_reserve_tokens | default(598576) }}"
+          - "{{ pi_compaction_large_keep_recent_tokens | default(50000) }}"
       ansible.builtin.assert:
         that:
           - item is not boolean
@@ -54,20 +61,23 @@
       vars:
         base_reserve: "{{ pi_compaction_reserve_tokens | default(62144) | int }}"
         base_keep: "{{ pi_compaction_keep_recent_tokens | default(25000) | int }}"
-        large_reserve: "{{ pi_compaction_large_reserve_tokens | default(648576) | int }}"
-        large_keep: "{{ pi_compaction_large_keep_recent_tokens | default(40000) | int }}"
+        large_reserve: "{{ pi_compaction_large_reserve_tokens | default(598576) | int }}"
+        large_keep: "{{ pi_compaction_large_keep_recent_tokens | default(50000) | int }}"
         ctx_val: "{{ (item.context_window | default(1048576 if ('cloud' in (item.alias | default(''))) else 262144)) | int }}"
-        raw_reserve: "{{ (large_reserve | int) if (ctx_val | int) >= 800000 else (base_reserve | int) }}"
-        raw_keep: "{{ (large_keep | int) if (ctx_val | int) >= 800000 else (base_keep | int) }}"
+        raw_reserve: >-
+          {{ (large_reserve | int) if (ctx_val | int) >= 800000
+             else (262144 if (ctx_val | int) >= 400000
+                   else (131072 if (ctx_val | int) > 262144 else (base_reserve | int))) }}
+        raw_keep: "{{ (large_keep | int) if (ctx_val | int) >= 800000 else (40000 if (ctx_val | int) >= 400000 else (base_keep | int)) }}"
         auto_reserve: "{{ ((ctx_val | int) // 2) if ((raw_reserve | int) + (raw_keep | int)) >= (ctx_val | int) else (raw_reserve | int) }}"
         eff_reserve: "{{ (item.compaction_reserve_tokens | default(auto_reserve)) | int }}"
       ansible.builtin.assert:
         that:
-          - (item.context_window is not defined) or (item.context_window is integer and item.context_window is not boolean and item.context_window > 0)
+          - (item.context_window is not defined) or (item.context_window is integer and item.context_window is not boolean and item.context_window >= 1024 and item.context_window <= 10000000)
           - (item.compaction_reserve_tokens is not defined) or (item.compaction_reserve_tokens is integer and item.compaction_reserve_tokens is not boolean and item.compaction_reserve_tokens >= 0 and item.compaction_reserve_tokens < (ctx_val | int))
           - (item.compaction_keep_recent_tokens is not defined) or (item.compaction_keep_recent_tokens is integer and item.compaction_keep_recent_tokens is not boolean and item.compaction_keep_recent_tokens >= 0 and item.compaction_keep_recent_tokens < ((ctx_val | int) - (eff_reserve | int)))
         fail_msg: "Invalid context_window or compaction_* on model '{{ item.alias | default('?') }}' (must be non-negative integers with reserve + keep < context_window)."
-      loop: "{{ inference_gateway_models | default([]) }}"
+      loop: "{{ inference_gateway_models | default([], true) }}"
       loop_control:
         label: "{{ item.alias | default('?') }}"
       no_log: true
@@ -264,15 +274,41 @@
     - role: paseo_server
       tags: [paseo]
   post_tasks:
-    - name: Remove Ollama Cloud usage helper and sudoers when Ollama is disabled
+    - name: Remove Ollama Cloud helpers and sudoers when Ollama is disabled
       ansible.builtin.file:
         path: "{{ item }}"
         state: absent
       loop:
         - /etc/sudoers.d/ollama-cloud-usage
         - "{{ ollama_usage_helper | default('/usr/local/bin/ollama-cloud-usage') }}"
+        - /etc/sudoers.d/devbox-ollama
+        - "{{ ollama_helper | default('/usr/local/sbin/devbox-ollama') }}"
       when: not (ollama_enabled | default(true))
       tags: [ollama, inference, paseo]
+
+    - name: Stop and clean up inference gateway helper and sudoers when gateway is disabled
+      when: not (inference_gateway_enabled | default(true))
+      tags: [gateway, inference, paseo]
+      block:
+        - name: Check if inference gateway service unit is installed
+          ansible.builtin.stat:
+            path: "/etc/systemd/system/{{ inference_gateway_service_name | default('inference-gateway') }}.service"
+          register: gateway_unit_stat
+
+        - name: Stop and disable inference gateway service
+          ansible.builtin.systemd_service:
+            name: "{{ inference_gateway_service_name | default('inference-gateway') }}.service"
+            state: stopped
+            enabled: false
+          when: gateway_unit_stat.stat.exists | default(false)
+
+        - name: Remove inference gateway helper and sudoers
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - /etc/sudoers.d/devbox-gateway
+            - "{{ inference_gateway_helper | default('/usr/local/sbin/devbox-gateway') }}"
 
     - name: Stop and remove Mistral Vibe keyring service when disabled
       when: "'mistral-vibe' not in (devbox_agents | default(['pi']))"
@@ -305,12 +341,37 @@
             daemon_reload: true
           when: vibe_keyring_files_removed is changed
 
-    - name: Remove Mistral Vibe host login helper when Mistral Vibe is disabled
-      ansible.builtin.file:
-        path: /usr/local/bin/devbox-vibe-login
-        state: absent
+    - name: Stop and remove Mistral Vibe host login and auto-refresh timer when disabled
       when: "'mistral-vibe' not in (devbox_agents | default(['pi']))"
       tags: [paseo]
+      block:
+        - name: Check if Mistral Vibe auto-refresh timer unit is installed
+          ansible.builtin.stat:
+            path: /etc/systemd/system/devbox-vibe-refresh.timer
+          register: vibe_refresh_unit_stat
+
+        - name: Stop and disable Mistral Vibe auto-refresh timer
+          ansible.builtin.systemd_service:
+            name: devbox-vibe-refresh.timer
+            state: stopped
+            enabled: false
+          when: vibe_refresh_unit_stat.stat.exists | default(false)
+
+        - name: Remove Mistral Vibe login, auth helper, and auto-refresh unit files
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - /usr/local/bin/devbox-vibe-login
+            - /usr/local/bin/devbox-vibe-auth
+            - /etc/systemd/system/devbox-vibe-refresh.timer
+            - /etc/systemd/system/devbox-vibe-refresh.service
+          register: vibe_refresh_files_removed
+
+        - name: Reload systemd after removing Mistral Vibe auto-refresh units
+          ansible.builtin.systemd_service:
+            daemon_reload: true
+          when: vibe_refresh_files_removed is changed
 
     - name: Check if a reboot is required
       ansible.builtin.stat:

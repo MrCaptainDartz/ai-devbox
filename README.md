@@ -2,7 +2,7 @@
 
 OpenTofu + Ansible to provision a **Proxmox VE** VM as a 24/7 **AI development hub** built around **Paseo** and **microsandbox (`msb`)**.
 
-- **No forge or gateway credentials inside agents.** Forge SSH keys, forge API tokens, and LiteLLM/Ollama provider keys stay in separate host accounts and are relayed or substituted outside the microVM. *(Optional subscription-bound CLIs — `antigravity` OAuth and `mistral-vibe` OIDC — share their user session into microVMs via `/etc/devbox/agy-auth` or `/run/devbox-vibe-keyring.json` + `devbox-vibe-keyring`; those subscription sessions are therefore readable inside microVMs and by `devbox`.)*
+- **No forge or gateway credentials inside agents.** Forge SSH keys, forge API tokens, and LiteLLM/Ollama provider keys stay in separate host accounts and are relayed or substituted outside the microVM. *(Optional subscription-bound CLIs — `antigravity` OAuth and `mistral-vibe` OIDC — share their user session into microVMs via `/var/lib/devbox/secrets/agy-auth` or `/run/devbox-vibe-keyring.json` + `devbox-vibe-keyring`; those subscription sessions are therefore readable inside microVMs and by `devbox`.)*
 - **One KVM microVM per workspace.** Every workspace gets its own Linux kernel, standalone Git clone, and Docker daemon.
 - **Always-on VM, thin client laptop & mobile.** Everything runs 24/7 on the VM; Paseo Desktop connects over SSH (`127.0.0.1:6767`), with optional CIDR-restricted direct access (`paseo_server_direct_cidrs`) for Paseo Mobile over VPN.
 
@@ -16,7 +16,7 @@ The primary hard security boundary is **microVM → host** (KVM + `msb` per-work
 |---|---|---|---|
 | **Laptop (Paseo Desktop)** | Thin client (UI / CLI) | Operator SSH key + Paseo password | Working clones, forge keys, KVM |
 | **`paseo`** *(host)* | Paseo daemon + `paseo-msb` plugin + `devbox-vibe-keyring` (`127.0.0.1:6770`) | `PASEO_PASSWORD`, loopback microVM SSH key, optional Mistral Vibe OIDC + keyring bearer token (`0600`), narrow `sudo` for `devbox-workspace` (no `exec`) | Raw forge keys/tokens, raw LLM API keys, `/dev/kvm`, direct host LAN (`nftables` drop) |
-| **`devbox`** *(host)* | Owns KVM microVMs (`msb`) & workspaces | `/dev/kvm`, `/var/lib/devbox/secrets/` (`0700`, custom API secrets + `forges/<forge>.token` `0600`), optional `/etc/devbox/agy-auth` (`0640`), workspace clones | Forge SSH keys, LLM API keys (LiteLLM/Ollama), Paseo DB/password |
+| **`devbox`** *(host)* | Owns KVM microVMs (`msb`) & workspaces | `/dev/kvm`, `/var/lib/devbox/secrets/` (`0700`, custom API secrets, `forges/<forge>.token` `0600`, optional `agy-auth/`), workspace clones | Forge SSH keys, LLM API keys (LiteLLM/Ollama), Paseo DB/password |
 | **`git-broker`** *(host)* | Loopback SSH Git relay (`127.0.0.1:2222`) | Forge machine-account SSH keys (`0700`) | Forge API tokens, microVMs, LLM keys |
 | **`infer-gateway`** *(host)* | Loopback LiteLLM proxy (`127.0.0.1:4000`) | External LLM provider keys (`0700`); `nftables` limits egress to loopback upstream + declared `api_base` targets + public Internet | Forge keys, microVMs, Paseo, undeclared LAN |
 | **`ollama`** *(host, optional)* | Loopback Ollama daemon (`127.0.0.1:11434`) | Ollama `:cloud` credentials (`0700`); `nftables` blocks all LAN | Forge keys, microVMs, Paseo, LAN |
@@ -57,8 +57,7 @@ Proxmox VE VM (Ubuntu, cpu_type = host → /dev/kvm)
     ├── audit.yml                   Read-only security & health audit
     ├── group_vars/all.yml.example  All configurable variables (models, forges, quotas, ports)
     ├── inventory/inventory.yml.example
-    ├── templates/pi-models.json.j2 Shared Pi model catalog (host + read-only mount in guests)
-    ├── templates/pi-settings.json.j2 Shared Pi settings & compaction thresholds (host + workspace image)
+    ├── templates/pi-settings.json.j2 Base Pi settings & extensions for the workspace image build
     ├── templates/pi-web-search.json.j2 Shared Pi web search config (mounted read-only in guests)
     └── roles/
         ├── base/hardening          system_timezone, essential_packages, security_hardening
@@ -100,18 +99,7 @@ ansible-playbook -i inventory/inventory.yml playbook.yml
 ansible-playbook -i inventory/inventory.yml audit.yml
 ```
 
-If using Ollama `:cloud` models, open the sign-in URL exported by the play:
-
-```bash
-cat ansible/output/ollama-signin-url.txt
-```
-
-If `antigravity` or `mistral-vibe` is enabled in `devbox_agents`, sign in once using the command exported in `ansible/output/devbox-agy-login.txt` / `ansible/output/devbox-vibe-login.txt`:
-
-```bash
-ssh -t ubuntu@<vm> sudo devbox-agy-login
-ssh -t ubuntu@<vm> sudo devbox-vibe-login
-```
+If using Ollama Cloud, `antigravity`, or `mistral-vibe`, you can sign in directly from Paseo (**Devbox → Agents**), or from SSH using the exported files in `ansible/output/` (`ollama-signin-url.txt`, `devbox-agy-login.txt`, `devbox-vibe-login.txt`).
 
 ### Targeted Updates
 
@@ -154,7 +142,9 @@ ansible-playbook -i inventory/inventory.yml playbook.yml --tags image -e workspa
    - **Branches & port forwarding**: name a branch with the pencil icon, and use **Ports** (globe icon) in the workspace header on `Worker`, `Full Access`, and `Scratch` workspaces to forward a guest HTTP port to `127.0.0.1:2400-2499`.
      - **Direct desktop HTTPS** *(optional)*: set `devbox_workspace_forward_direct_cidrs` in `all.yml` (prefer `/32` on a shared LAN — forwarded ports have no extra auth beyond the CIDR filter; apply with `--tags firewall,paseo,devbox` and recreate any LAN microVMs to inherit the forward-port deny rule) to also expose `https://<vm-ip>:<port>` over TLS 1.3 (ECDSA P-384 + PQ hybrid key exchange; override bind IP with `devbox_workspace_forward_tls_ip`). Trust the IP-constrained CA exported to `ansible/output/devbox-forward-ca.crt` once (`sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ansible/output/devbox-forward-ca.crt` on macOS, or import into Firefox; re-import if the VM IP changes).
    - **Sandbox rebuild & settings**: use **Sandbox** in the workspace header (beside **Ports**, available on `Worker`, `Full Access`, `Scratch`, and `Bot`) to put the microVM to **Sleep** / **Wake** it, toggle **Keep alive** (`devbox-workspace keep-alive <instance> on|off`, skips `devbox-idle-stop` on `Worker`/`Full Access`), rebuild the microVM in place onto the latest image/rules, or change its RAM (`Worker`/`Full Access`) and Network policy (`Internet`, `LAN`, `Forge`). The header icon turns amber when the image recipe or sandbox config/rules changed (nightly image rebuilds appear as a neutral note in the popover). Rebuilding preserves `/workspace`, Pi/Antigravity/Vibe sessions, and Paseo history, while resetting OS packages outside `/workspace`, Docker state, open terminals, and active port forwards.
-   - **Agents & plugins**: configure `devbox_agents` (`pi`, `antigravity`, `mistral-vibe`) and optional host-side UI plugins in `paseo_extra_plugins`. `rpiv-ask-user-question` is on by default for human sessions and off for agent-spawned subagents.
+   - **Agents, accounts & inference gateway**: configure installed `devbox_agents` (`pi`, `antigravity`, `mistral-vibe`) and optional host-side UI plugins in `paseo_extra_plugins` via Ansible; enable/disable providers and filter visible models in Paseo's **Settings → Providers**. Use **Devbox → Agents** to:
+     - **Sign in / Sign out** of **Antigravity** (Google OAuth PKCE link + code paste, mirrored to `/var/lib/devbox/secrets/agy-auth` via `sudo -u devbox`), **Mistral Vibe** (native OIDC Device Code flow + background `devbox-vibe-refresh.timer` every 5 min keeping both `id_token` and `access_token` fresh for usage & microVMs via `devbox-vibe-keyring`), and **Ollama Cloud** (`ollama.com/connect` link via `sudo -u ollama`, zero local `ollama pull` needed).
+     - **Manage Gateway / Pi models** (add Ollama Cloud models from the live `ollama.com` catalog with auto-detected context window & capabilities, or external OpenAI / Anthropic / OpenRouter / chained LiteLLM endpoints; edit compaction reserve/keep-recent tokens, external capabilities/context, and write-only API keys stored `0600` under `/etc/inference-gateway/keys/` via `/usr/local/sbin/devbox-gateway`, or delete aliases). `inference_gateway_models` in `all.yml` acts as an optional upsert-only kickstart; UI-added `api_base` URLs are restricted to local Ollama, public HTTPS, or LAN bases explicitly whitelisted by Ansible (`nftables` is never modified from Paseo), and `/etc/devbox/pi-settings.json` is mounted read-only into microVMs so compaction settings update on **Sleep → Wake** without rebuilding the OCI image. `rpiv-ask-user-question` is on by default for human sessions and off for agent-spawned subagents.
    - **RAM & quotas**: `Worker` / `Full Access` microVMs default to `4 GiB` (`devbox_workspace_memory_mb: 4096`; Bots use `2 GiB`), with selectable presets (`4/8/12/16/32 GiB`, filtered to `≤ host RAM - 2 GiB`) in **New workspace**, `devbox_create_workspace({ memory })`, and `devbox-workspace create --memory-gb`. MicroVM RAM is demand-paged (intentional overcommit), while creation/resume enforces free disk (`>= 15 GiB`) and free host RAM (`>= 3 GiB`). Archiving stops the microVM, revokes its relay key, and keeps up to `devbox_workspace_max_archived` (`40`) restorable archives (auto-evicted down to `4` if disk runs low).
 4. **Maintenance**:
    ```bash

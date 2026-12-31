@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodically refresh Mistral Vibe OIDC session
+
+[Timer]
+OnCalendar=*:0/5
+RandomizedDelaySec=15s
+Unit=devbox-vibe-refresh.service
+
+[Install]
+WantedBy=timers.target

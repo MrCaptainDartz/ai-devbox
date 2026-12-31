@@ -1,0 +1,29 @@
+[Unit]
+Description=Auto-refresh Mistral Vibe OIDC session before expiry
+{% if dev_egress_filter_enabled | default(true) %}
+After=network-online.target nftables.service
+{% else %}
+After=network-online.target
+{% endif %}
+Wants=network-online.target
+ConditionPathExists={{ paseo_server_user_home }}/.vibe/oidc_tokens.json
+
+[Service]
+Type=oneshot
+TimeoutStartSec=45s
+User={{ paseo_server_user }}
+Group={{ paseo_server_user }}
+Environment=HOME={{ paseo_server_user_home }}
+Environment=VIBE_TOKEN_STORE=file
+ExecStart=/usr/local/bin/devbox-vibe-auth refresh --if-expiring
+ProtectSystem=strict
+ReadWritePaths={{ paseo_server_user_home }}/.vibe
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UMask=0077
+MemoryMax=256M
+TasksMax=32

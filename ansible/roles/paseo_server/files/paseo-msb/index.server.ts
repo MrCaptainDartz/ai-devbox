@@ -8,6 +8,7 @@ import { createServer as createTlsServer, type TLSSocket } from "node:tls";
 import { promisify } from "node:util";
 import { defineAgentTool, type PluginLaunchWrap, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
+import { readLivePiModelAliases, registerAgentsAndGateway } from "./server/agents";
 import { RUNTIME_CONFIG } from "./server/config";
 import { registerOllamaUsageSource } from "./server/ollama-usage";
 import { WORKER_MEMORY_DEFAULT_GB, WORKER_MEMORY_PRESETS_GB } from "./shared/config";
@@ -88,13 +89,22 @@ const {
 const PI_ENABLED = (ENABLED_AGENTS as readonly string[]).includes("pi");
 const AGY_ENABLED = (ENABLED_AGENTS as readonly string[]).includes("antigravity");
 const VIBE_ENABLED = (ENABLED_AGENTS as readonly string[]).includes("mistral-vibe");
-const DEFAULT_MODEL = MODEL_ALIASES[0] ?? "fast-cloud";
-const OTHER_MODELS = MODEL_ALIASES.slice(1);
-const DEFAULT_WORKER_PROVIDER = PI_ENABLED
-  ? `pi/devbox/${DEFAULT_MODEL}`
-  : AGY_ENABLED ? "antigravity"
-    : VIBE_ENABLED ? "mistral-vibe"
-      : `pi/devbox/${DEFAULT_MODEL}`;
+function getWorkerModelHints(): { defaultProvider: string; altProviders: string[] } {
+  const aliases = readLivePiModelAliases(RUNTIME_CONFIG.paseoUserHome, MODEL_ALIASES);
+  const firstPiModel = aliases[0];
+  const otherModels = aliases.slice(1);
+  const defaultProvider = (PI_ENABLED && firstPiModel)
+    ? `pi/devbox/${firstPiModel}`
+    : AGY_ENABLED ? "antigravity"
+      : VIBE_ENABLED ? "mistral-vibe"
+        : `pi/devbox/${firstPiModel ?? "fast-cloud"}`;
+  const altProviders: string[] = [
+    ...(PI_ENABLED ? otherModels.map((m) => `pi/devbox/${m}`) : []),
+    ...(AGY_ENABLED && defaultProvider !== "antigravity" ? ["antigravity"] : []),
+    ...(VIBE_ENABLED && defaultProvider !== "mistral-vibe" ? ["mistral-vibe"] : []),
+  ];
+  return { defaultProvider, altProviders };
+}
 const IMPORT_BIN = "/usr/local/bin/devbox-import";
 const PROJECTS_ROOT = resolve(RUNTIME_CONFIG.projectsRoot);
 const NATIVE_BOT_ENABLED = Boolean(RUNTIME_CONFIG.nativeBotEnabled);
@@ -1694,7 +1704,7 @@ function makeCreateWorkspaceTool(parentInternet: InternetPolicy, parentForgeAcce
       const netPart = result.internet ? `, internet=${result.internet}` : "";
       const forgePart = result.forgeAccess === false ? ", forgeAccess=deny" : "";
       return {
-        text: `${prefix} microVM workspace ${result.workspaceId} (branch=${result.branch ?? "auto"}, ram=${formatMemGb(result.memoryMb)}${netPart}${forgePart}${lanPart}${secPart}, directory=${result.directory ?? "?"}). Launch an agent inside it with create_agent({ workspaceId: "${result.workspaceId}", title: "...", provider: "${DEFAULT_WORKER_PROVIDER}", initialPrompt: "..." }).`,
+        text: `${prefix} microVM workspace ${result.workspaceId} (branch=${result.branch ?? "auto"}, ram=${formatMemGb(result.memoryMb)}${netPart}${forgePart}${lanPart}${secPart}, directory=${result.directory ?? "?"}). Launch an agent inside it with create_agent({ workspaceId: "${result.workspaceId}", title: "...", provider: "${getWorkerModelHints().defaultProvider}", initialPrompt: "..." }).`,
         structuredContent: {
           ...result,
           ...(effectiveLan ? { lanAllow: effectiveLan } : {}),
@@ -2056,15 +2066,11 @@ export default function contribute(server: PluginServerContext) {
           ? { ...request, wrap, appendSystemPrompt: [...(request.appendSystemPrompt ?? []), secretPromptNote] }
           : { ...request, wrap };
       }
-      const altProviders: string[] = [
-        ...(PI_ENABLED ? OTHER_MODELS.map((m) => `pi/devbox/${m}`) : []),
-        ...(AGY_ENABLED && DEFAULT_WORKER_PROVIDER !== "antigravity" ? ["antigravity"] : []),
-        ...(VIBE_ENABLED && DEFAULT_WORKER_PROVIDER !== "mistral-vibe" ? ["mistral-vibe"] : []),
-      ];
+      const { defaultProvider, altProviders } = getWorkerModelHints();
       const otherModelsHint = altProviders.length ? ` (other providers/models: ${altProviders.join(", ")})` : "";
       const delegateHint = LAN_ENABLED
-        ? `create isolated Worker microVMs with devbox_create_workspace (omit lanAllow and secrets for standard workspaces; call devbox_list_secrets to discover available custom API secrets and pass narrowest RFC1918 lanAllow and/or secrets + reason directly without asking in text first when needed), then launch an agent in that new Worker workspace with create_agent({ workspaceId, title, provider: '${DEFAULT_WORKER_PROVIDER}', initialPrompt })${otherModelsHint}.`
-        : `create isolated Worker microVMs with devbox_create_workspace (call devbox_list_secrets to discover available custom API secrets and pass secrets + reason directly when needed), then launch an agent in that new Worker workspace with create_agent({ workspaceId, title, provider: '${DEFAULT_WORKER_PROVIDER}', initialPrompt })${otherModelsHint}.`;
+        ? `create isolated Worker microVMs with devbox_create_workspace (omit lanAllow and secrets for standard workspaces; call devbox_list_secrets to discover available custom API secrets and pass narrowest RFC1918 lanAllow and/or secrets + reason directly without asking in text first when needed), then launch an agent in that new Worker workspace with create_agent({ workspaceId, title, provider: '${defaultProvider}', initialPrompt })${otherModelsHint}.`
+        : `create isolated Worker microVMs with devbox_create_workspace (call devbox_list_secrets to discover available custom API secrets and pass secrets + reason directly when needed), then launch an agent in that new Worker workspace with create_agent({ workspaceId, title, provider: '${defaultProvider}', initialPrompt })${otherModelsHint}.`;
       const prompt = live.mode === "bot"
         ? [
             "Isolated bot microVM: imported repositories are mounted read-only at /projects/<forge>/<owner>/<name>; keep persistent notes/AGENTS.md in /workspace.",
@@ -2073,7 +2079,7 @@ export default function contribute(server: PluginServerContext) {
           ].join(" ")
         : [
             "Full Access microVM for this workspace: you have full read/write + Git + Docker access here (other repos are not mounted under /projects).",
-            `Work directly in /workspace, spawn subagents in this same workspace by omitting workspaceId in create_agent({ title, provider: '${DEFAULT_WORKER_PROVIDER}', initialPrompt })${otherModelsHint} (great for parallel non-Git tasks on shared /workspace files), or for Git repos ${delegateHint}`,
+            `Work directly in /workspace, spawn subagents in this same workspace by omitting workspaceId in create_agent({ title, provider: '${defaultProvider}', initialPrompt })${otherModelsHint} (great for parallel non-Git tasks on shared /workspace files), or for Git repos ${delegateHint}`,
           ].join(" ");
       const parentInternet = live.internet ?? "allow";
       const parentForgeAccess = hasDeclaredForge(live) ? live.forgeAccess !== false : true;
@@ -2109,6 +2115,22 @@ export default function contribute(server: PluginServerContext) {
       await refreshSandboxState(true);
     }),
   ];
+
+  disposers.push(
+    registerAgentsAndGateway(server, {
+      paseoUserHome: RUNTIME_CONFIG.paseoUserHome,
+      enabledAgents: ENABLED_AGENTS,
+      agyBin: RUNTIME_CONFIG.agyBin,
+      vibeAuthBin: RUNTIME_CONFIG.vibeAuthBin,
+      ollamaEnabled: RUNTIME_CONFIG.ollamaUsageEnabled,
+      ollamaHelperBin: RUNTIME_CONFIG.ollamaHelperBin,
+      ollamaUser: RUNTIME_CONFIG.ollamaUser,
+      gatewayEnabled: RUNTIME_CONFIG.gatewayEnabled,
+      gatewayHelperBin: RUNTIME_CONFIG.gatewayHelperBin,
+      runHelper,
+      runHelperWithStdin,
+    }),
+  );
 
   if (RUNTIME_CONFIG.ollamaUsageEnabled) {
     registerOllamaUsageSource(server, {

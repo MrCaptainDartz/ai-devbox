@@ -118,8 +118,8 @@ table inet devbox {
     meta skuid {{ firewall_paseo_uid }} oifname "lo" meta l4proto != { tcp, udp } counter drop
 
 {% if inference_gateway_enabled | default(true) %}
-    # --- infer-gateway: upstream loopback and declared internal api_base targets only ---
-{% set infer_lo_tcp = firewall_infer_targets.loopback_ports | default([]) | map('string') | unique | list %}
+    # --- infer-gateway: upstream loopback, own listen port (LiteLLM startup check), and declared internal api_base targets ---
+{% set infer_lo_tcp = ((firewall_infer_targets.loopback_ports | default([])) + [inference_gateway_port | default(4000) | int]) | map('string') | unique | list %}
 {% if infer_lo_tcp | length > 0 %}
     meta skuid {{ firewall_infer_uid }} oifname "lo" tcp dport != { {{ infer_lo_tcp | join(', ') }} } limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets log prefix "{{ dev_egress_log_prefix }}" flags skuid
     meta skuid {{ firewall_infer_uid }} oifname "lo" tcp dport != { {{ infer_lo_tcp | join(', ') }} } counter drop

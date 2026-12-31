@@ -35,31 +35,27 @@
     state: directory
   when: inference_gateway_enabled | default(true)
 
-- name: Validate the declared alias table
+- name: Validate declared kickstart gateway models
   ansible.builtin.assert:
     that:
       - inference_gateway_models | selectattr('alias', 'undefined') | list | length == 0
       - inference_gateway_models | selectattr('model', 'undefined') | list | length == 0
     fail_msg: "Every inference_gateway_models entry needs both 'alias' and 'model'."
-  when: inference_gateway_enabled | default(true)
+  when:
+    - inference_gateway_enabled | default(true)
+    - (inference_gateway_models | default([], true)) | length > 0
+  no_log: true
 
-- name: Assert the alias table is declared
-  ansible.builtin.assert:
-    that:
-      - inference_gateway_models | length > 0
-    fail_msg: >-
-      inference_gateway_enabled is true but inference_gateway_models is empty. The alias table is
-      the gateway's contract: declare {alias, model} entries, e.g. reasoning -> ollama_chat/<model>
-      for chat (tool calling) and embedding -> ollama/<model> for the embeddings endpoint.
-  when: inference_gateway_enabled | default(true)
-
-- name: Create the gateway configuration directory
+- name: Create the gateway configuration and write-only key directories
   ansible.builtin.file:
-    path: "{{ inference_gateway_config_dir }}"
+    path: "{{ item.path }}"
     state: directory
     owner: root
-    group: "{{ inference_gateway_user }}"
-    mode: '0750'
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ inference_gateway_config_dir }}", group: "{{ inference_gateway_user }}", mode: '0750' }
+    - { path: "{{ inference_gateway_config_dir }}/keys", group: root, mode: '0700' }
   when: inference_gateway_enabled | default(true)
 
 # Root-owned so the service cannot rewrite the code it runs (ProtectSystem=strict reinforces it).
@@ -116,15 +112,63 @@
     - inference_gateway_enabled | default(true)
     - (inference_gateway_venv.changed | default(false)) or (inference_gateway_pip.changed | default(false))
 
-- name: Deploy the gateway configuration
+- name: Deploy the dynamic inference gateway helper
   ansible.builtin.template:
-    src: config.yaml.j2
-    dest: "{{ inference_gateway_config_file }}"
+    src: devbox-gateway.py.j2
+    dest: "{{ inference_gateway_helper }}"
+    owner: root
+    group: root
+    mode: '0755'
+  when: inference_gateway_enabled | default(true)
+
+# Narrow sudoers: Paseo can list/add/rm/update; upsert/render remain root-only for Ansible.
+- name: Allow Paseo to manage dynamic inference gateway models via devbox-gateway
+  ansible.builtin.copy:
+    content: |
+      Defaults:{{ dev_name | default('paseo') }} env_reset, !setenv
+      {{ dev_name | default('paseo') }} ALL=(root) NOPASSWD: \
+        {{ inference_gateway_helper }} list, \
+        {{ inference_gateway_helper }} add, \
+        {{ inference_gateway_helper }} rm *, \
+        {{ inference_gateway_helper }} update *
+    dest: /etc/sudoers.d/devbox-gateway
+    owner: root
+    group: root
+    mode: '0440'
+    validate: visudo -cf %s
+  when: inference_gateway_enabled | default(true)
+
+- name: Record Ansible-whitelisted LAN api_base URLs for devbox-gateway
+  vars:
+    _lan_bases: >-
+      {{ ((inference_gateway_allowed_lan_bases | default([], true))
+          + (inference_gateway_models | default([], true) | selectattr('api_base', 'defined') | selectattr('api_base', 'string') | map(attribute='api_base') | list))
+         | map('string') | map('trim') | reject('equalto', '') | unique | list }}
+  ansible.builtin.copy:
+    content: "{{ _lan_bases | to_nice_json }}\n"
+    dest: "{{ inference_gateway_config_dir }}/allowed-lan-bases.json"
     owner: root
     group: "{{ inference_gateway_user }}"
     mode: '0640'
   when: inference_gateway_enabled | default(true)
-  notify: Restart inference gateway
+
+- name: Initialize dynamic gateway models registry when absent
+  ansible.builtin.copy:
+    content: "[]\n"
+    dest: "{{ inference_gateway_config_dir }}/models.json"
+    owner: root
+    group: "{{ inference_gateway_user }}"
+    mode: '0640'
+    force: false
+  when: inference_gateway_enabled | default(true)
+
+- name: Enforce permissions on gateway models registry
+  ansible.builtin.file:
+    path: "{{ inference_gateway_config_dir }}/models.json"
+    owner: root
+    group: "{{ inference_gateway_user }}"
+    mode: '0640'
+  when: inference_gateway_enabled | default(true)
 
 - name: Deploy the opt-in prompt logging callback
   ansible.builtin.copy:
@@ -147,17 +191,32 @@
     - not (inference_gateway_log_prompts | default(false))
   notify: Restart inference gateway
 
-# Secrets are only in this file: the config references them as os.environ/...
-- name: Deploy the gateway environment file
-  ansible.builtin.template:
-    src: gateway.env.j2
-    dest: "{{ inference_gateway_env_file }}"
-    owner: root
-    group: "{{ inference_gateway_user }}"
-    mode: '0600'
+- name: Seed or update kickstart gateway models via devbox-gateway
+  ansible.builtin.command:
+    argv:
+      - "{{ inference_gateway_helper }}"
+      - upsert
+      - --no-restart
+    stdin: "{{ item | to_json }}"
+  loop: "{{ inference_gateway_models | default([], true) }}"
+  loop_control:
+    label: "{{ item.alias | default('?') }}"
+  register: inference_gateway_upsert
+  changed_when: (inference_gateway_upsert.stdout | default('{}') | from_json).changed | default(false)
+  when: inference_gateway_enabled | default(true)
+  no_log: "{{ (item.api_key | default('', true) | length) > 0 }}"
+  notify: Restart inference gateway
+
+- name: Render gateway config, env, and guest Pi catalogs from registry
+  ansible.builtin.command:
+    argv:
+      - "{{ inference_gateway_helper }}"
+      - render
+      - --no-restart
+  register: inference_gateway_render
+  changed_when: (inference_gateway_render.stdout | default('{}') | from_json).changed | default(false)
   when: inference_gateway_enabled | default(true)
   notify: Restart inference gateway
-  no_log: "{{ inference_gateway_models | selectattr('api_key', 'defined') | list | length > 0 }}"
 
 - name: Deploy the gateway systemd unit
   ansible.builtin.template:

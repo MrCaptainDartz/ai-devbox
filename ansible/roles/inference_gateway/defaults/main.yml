@@ -7,7 +7,10 @@ inference_gateway_home: "/var/lib/{{ inference_gateway_user }}"
 inference_gateway_port: 4000
 # Default api_base for every alias; dev_egress controls access to its port.
 inference_gateway_upstream_url: "http://127.0.0.1:11434"
+# Optional kickstart models (upsert-only on Ansible run; UI-added models are preserved).
 inference_gateway_models: []
+# Optional extra internal LAN api_base URLs whitelisted in nftables + allowed from the Paseo UI.
+inference_gateway_allowed_lan_bases: []
 inference_gateway_default_rpm: 120
 inference_gateway_default_tpm: 2000000
 inference_gateway_debug_logging: false
@@ -21,3 +24,4 @@ inference_gateway_venv_dir: "{{ inference_gateway_root }}/venv"
 inference_gateway_python_dir: "{{ inference_gateway_root }}/python"
 inference_gateway_config_file: "{{ inference_gateway_config_dir }}/config.yaml"
 inference_gateway_env_file: "{{ inference_gateway_config_dir }}/gateway.env"
+inference_gateway_helper: /usr/local/sbin/devbox-gateway

@@ -1,0 +1,782 @@
+#!/usr/bin/env python3
+"""Dynamic inference gateway registry and renderer (invoked via narrow sudo by Paseo or by Ansible)."""
+import datetime
+import fcntl
+import grp
+import ipaddress
+import json
+import os
+import pwd
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+from urllib.parse import urlsplit
+
+CONFIG_DIR = {{ inference_gateway_config_dir | to_json }}
+MODELS_FILE = os.path.join(CONFIG_DIR, "models.json")
+KEYS_DIR = os.path.join(CONFIG_DIR, "keys")
+ALLOWED_LAN_FILE = os.path.join(CONFIG_DIR, "allowed-lan-bases.json")
+CONFIG_YAML = {{ inference_gateway_config_file | to_json }}
+GATEWAY_ENV = {{ inference_gateway_env_file | to_json }}
+LOCK_FILE = os.path.join(CONFIG_DIR, ".lock")
+GATEWAY_USER = {{ inference_gateway_user | to_json }}
+GATEWAY_SERVICE = {{ inference_gateway_service_name | to_json }}
+GATEWAY_PORT = {{ inference_gateway_port | default(4000) | int }}
+UPSTREAM_URL = {{ inference_gateway_upstream_url | default('http://127.0.0.1:11434') | to_json }}
+OLLAMA_ENABLED = {{ (ollama_enabled | default(true)) | bool | ternary('True', 'False') }}
+DEFAULT_RPM = {{ inference_gateway_default_rpm | default(120) | int }}
+DEFAULT_TPM = {{ inference_gateway_default_tpm | default(2000000) | int }}
+DEBUG_LOGGING = {{ (inference_gateway_debug_logging | default(false)) | bool | ternary('True', 'False') }}
+LOG_PROMPTS = {{ (inference_gateway_log_prompts | default(false)) | bool | ternary('True', 'False') }}
+SANDBOX_USER = {{ sandbox_user_name | default('devbox') | to_json }}
+PI_ENABLED = {{ ('pi' in (devbox_agents | default(['pi']))) | bool | ternary('True', 'False') }}
+PI_MODELS_FILE = "/etc/devbox/pi-models.json"
+PI_SETTINGS_FILE = "/etc/devbox/pi-settings.json"
+PI_SETTINGS_PACKAGES = {{ workspace_image_pi_packages | default(['npm:@juicesharp/rpiv-todo', 'npm:pi-web-access', 'npm:@aliou/pi-processes']) | to_json }}
+BASE_RESERVE = {{ pi_compaction_reserve_tokens | default(62144) | int }}
+BASE_KEEP = {{ pi_compaction_keep_recent_tokens | default(25000) | int }}
+LARGE_RESERVE = {{ pi_compaction_large_reserve_tokens | default(598576) | int }}
+LARGE_KEEP = {{ pi_compaction_large_keep_recent_tokens | default(50000) | int }}
+
+ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,191}$")
+PROVIDER_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+API_BASE_RE = re.compile(r"^https?://[A-Za-z0-9._:/-]+$")
+DEFAULT_THINKING_MAP = {"off": "none", "minimal": None, "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"}
+CLOUD_META_IPS = {ipaddress.ip_address("100.100.100.200"), ipaddress.ip_address("192.0.0.192"), ipaddress.ip_address("fd00:ec2::254")}
+CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+MAX_MODELS, MAX_KEY_BYTES, MAX_STDIN_BYTES = 64, 8192, 65536
+
+
+def die(msg: str, code: int = 2) -> None:
+    sys.stderr.write(f"devbox-gateway: {msg}\n")
+    raise SystemExit(code)
+
+
+def utc_now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def gid_of(name: str) -> int:
+    try:
+        return grp.getgrnam(name).gr_gid
+    except KeyError:
+        return pwd.getpwnam(name).pw_gid
+
+
+def atomic_write(path: str, content: str | bytes, uid: int, gid: int, mode: int) -> bool:
+    raw = content if isinstance(content, bytes) else content.encode("utf-8")
+    try:
+        with open(path, "rb") as fh:
+            if fh.read() == raw:
+                st = os.stat(path)
+                if st.st_uid == uid and st.st_gid == gid and (st.st_mode & 0o7777) == mode:
+                    return False
+    except OSError:
+        pass
+    fd, tmp = tempfile.mkstemp(prefix=".tmp.", dir=os.path.dirname(path))
+    try:
+        os.fchown(fd, uid, gid)
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return True
+
+
+def origin_of(url: str) -> str:
+    p = urlsplit(url)
+    port = p.port or (443 if p.scheme == "https" else 80)
+    return f"{p.scheme.lower()}://{(p.hostname or '').lower()}:{port}"
+
+
+def is_loopback_or_unspecified_host(host: str) -> bool:
+    h = host.strip().lower()
+    if not h or h == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        return ip.is_loopback or ip.is_unspecified
+    except ValueError:
+        return False
+
+
+def load_allowed_lan_bases() -> list[str]:
+    if not os.path.isfile(ALLOWED_LAN_FILE):
+        return []
+    try:
+        with open(ALLOWED_LAN_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, list):
+            return []
+        return [
+            s.strip().rstrip("/") for s in data
+            if isinstance(s, str) and s.strip() and not is_loopback_or_unspecified_host(urlsplit(s.strip()).hostname or "")
+        ]
+    except Exception:
+        return []
+
+
+def allowed_lan_origins() -> set[str]:
+    return {origin_of(b) for b in load_allowed_lan_bases()}
+
+
+def host_local_ips() -> set:
+    try:
+        res = subprocess.run(["ip", "-j", "addr"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5)
+        if res.returncode != 0:
+            die("failed to inspect host local addresses", 3)
+        out = set()
+        for iface in json.loads(res.stdout or "[]"):
+            for info in iface.get("addr_info") or []:
+                if info.get("local"):
+                    try:
+                        ip = ipaddress.ip_address(info["local"])
+                        out.add(ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped else ip)
+                    except ValueError:
+                        pass
+        return out
+    except SystemExit:
+        raise
+    except Exception as exc:
+        die(f"failed to inspect host local addresses: {exc}", 3)
+        raise
+
+
+def is_forbidden_public_ip(ip, local_ips: set) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return (
+        ip in CLOUD_META_IPS or ip in local_ips or ip.is_loopback or ip.is_private
+        or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified
+        or (isinstance(ip, ipaddress.IPv4Address) and (ip.packed[0] == 0 or ip in CGNAT_NET))
+    )
+
+
+def validate_api_base(raw: str, allow_lan_bypass: bool = False) -> str:
+    s = raw.strip().rstrip("/")
+    if not s:
+        return ""
+    if len(s) > 256 or not API_BASE_RE.match(s) or ".." in s:
+        die(f"invalid apiBase '{raw}' (expected https://host[:port][/path])", 2)
+    p = urlsplit(s)
+    scheme, host = p.scheme.lower(), (p.hostname or "").lower()
+    try:
+        raw_port = p.port
+    except ValueError:
+        die(f"invalid port in apiBase '{raw}'", 2)
+    port = raw_port or (443 if scheme == "https" else 80)
+    if not host or p.username or p.password or p.query or p.fragment or not (1 <= port <= 65535):
+        die(f"invalid apiBase '{raw}'", 2)
+    if host == "microsandbox.internal" or host.endswith(".microsandbox.internal"):
+        die(f"forbidden apiBase host '{host}'", 2)
+    norm = f"{scheme}://{host}" + (f":{raw_port}" if raw_port else "") + (p.path or "")
+    up = UPSTREAM_URL.strip().rstrip("/")
+    up_root = up[:-3].rstrip("/") if up.endswith("/v1") else up
+    if norm in (up_root, f"{up_root}/v1"):
+        return norm
+    if allow_lan_bypass or origin_of(norm) in allowed_lan_origins():
+        return norm
+    if scheme != "https":
+        die(f"apiBase must use https:// unless whitelisted in Ansible (got '{raw}')", 2)
+    local_ips = host_local_ips()
+    try:
+        lit = ipaddress.ip_address(host)
+    except ValueError:
+        lit = None
+    if lit is not None:
+        if is_forbidden_public_ip(lit, local_ips):
+            die(f"apiBase '{host}' targets a private, loopback, or undeclared LAN IP (declare LAN bases in Ansible)", 2)
+        return norm
+    if "." not in host:
+        die(f"apiBase host '{host}' must be a public domain or an Ansible-whitelisted LAN base", 2)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        die(f"failed to resolve apiBase host '{host}': {exc}", 2)
+    if not infos:
+        die(f"apiBase host '{host}' did not resolve to any IP", 2)
+    for *_, sockaddr in infos:
+        try:
+            ip = ipaddress.ip_address(sockaddr[0])
+        except ValueError:
+            continue
+        if is_forbidden_public_ip(ip, local_ips):
+            die(f"apiBase host '{host}' resolved to disallowed address {ip} (declare LAN bases in Ansible)", 2)
+    return norm
+
+
+def validate_alias(raw: str) -> str:
+    s = raw.strip().lower()
+    if not s or not ALIAS_RE.match(s) or ".." in s:
+        die(f"invalid model alias '{raw}' (must match [a-z0-9][a-z0-9._-]*, max 64 chars)", 2)
+    return s
+
+
+def validate_model(raw: str) -> str:
+    s = raw.strip()
+    if not s or not MODEL_RE.match(s) or ".." in s or "/" not in s:
+        die(f"invalid upstream model '{raw}' (expected '<provider>/<model>')", 2)
+    provider, rest = s.split("/", 1)
+    if not PROVIDER_RE.match(provider) or not rest or rest.startswith("/"):
+        die(f"invalid upstream model provider '{provider}'", 2)
+    return s
+
+
+def validate_key(raw: str) -> str:
+    if not raw.strip() or len(raw.encode("utf-8")) > MAX_KEY_BYTES or any(ord(c) < 0x20 or ord(c) == 0x7f for c in raw):
+        die(f"API key must be a single non-empty printable line (max {MAX_KEY_BYTES} bytes)", 2)
+    return raw
+
+
+def extract_optional_key(payload: dict) -> str | None:
+    raw_key = payload.get("apiKey", payload.get("api_key"))
+    if raw_key in (None, ""):
+        return None
+    if not isinstance(raw_key, str):
+        die("'apiKey' must be a string", 2)
+    return validate_key(raw_key)
+
+
+def validate_input_list(raw_input, default: list[str] | None = None) -> list[str]:
+    if raw_input is None and default is not None:
+        return default
+    if isinstance(raw_input, list) and raw_input and all(x in ("text", "image") for x in raw_input):
+        return list(dict.fromkeys(["text", *raw_input]))
+    die("'input' must be a non-empty list of 'text'/'image'", 2)
+    raise AssertionError
+
+
+def parse_json_stdin() -> dict:
+    try:
+        payload = json.loads(read_stdin_limited())
+    except ValueError as exc:
+        die(f"invalid JSON payload: {exc}", 2)
+    if not isinstance(payload, dict):
+        die("expected JSON object", 2)
+    return payload
+
+
+def clean_int(val, field: str, lo: int, hi: int, default: int | None) -> int | None:
+    if val is None or val == "":
+        return default
+    if isinstance(val, bool) or not isinstance(val, int) or not (lo <= val <= hi):
+        die(f"'{field}' must be an integer between {lo} and {hi}", 2)
+    return val
+
+
+def normalize_entry(payload: dict, allow_lan_bypass: bool = False) -> dict:
+    if not isinstance(payload, dict):
+        die("expected JSON object", 2)
+    alias = validate_alias(str(payload.get("alias") or ""))
+    model = validate_model(str(payload.get("model") or ""))
+    is_cloud = "cloud" in alias
+    raw_name = re.sub(r"[\x00-\x1f\x7f]+", " ", str(payload.get("name") or "")).strip()
+    if len(raw_name) > 80:
+        die("display name exceeds 80 characters", 2)
+    name = raw_name or alias.replace("-cloud", " (cloud)").replace("-local", " (local)")
+    api_base = validate_api_base(str(payload.get("apiBase") or payload.get("api_base") or ""), allow_lan_bypass)
+    ctx = clean_int(payload.get("contextWindow", payload.get("context_window")), "contextWindow", 1024, 10_000_000, 1_048_576 if is_cloud else 262_144)
+    assert ctx is not None
+    max_tok = clean_int(payload.get("maxTokens", payload.get("max_tokens")), "maxTokens", 256, ctx - 1, min(65_536 if is_cloud else 32_768, max(256, ctx // 2)))
+    assert max_tok is not None
+    reasoning = payload.get("reasoning", True)
+    if not isinstance(reasoning, bool):
+        die("'reasoning' must be a boolean", 2)
+    inp = validate_input_list(payload.get("input"), ["text", "image"] if is_cloud else ["text"])
+    tmap = payload.get("thinkingMap", payload.get("thinking_map"))
+    if tmap is None:
+        thinking_map = dict(DEFAULT_THINKING_MAP)
+    elif isinstance(tmap, dict) and set(tmap).issubset(DEFAULT_THINKING_MAP) and all(v is None or isinstance(v, str) for v in tmap.values()):
+        thinking_map = dict(tmap)
+    else:
+        die("'thinkingMap' must map valid thinking levels to string or null", 2)
+    comp_r = clean_int(payload.get("compactionReserveTokens", payload.get("compaction_reserve_tokens")), "compactionReserveTokens", 0, ctx - 1, None)
+    comp_k = clean_int(payload.get("compactionKeepRecentTokens", payload.get("compaction_keep_recent_tokens")), "compactionKeepRecentTokens", 0, ctx - 1, None)
+    if comp_r is not None and comp_k is not None and (comp_r + comp_k) >= ctx:
+        die("compactionReserveTokens + compactionKeepRecentTokens must be less than contextWindow", 2)
+    return {
+        "alias": alias,
+        "model": model,
+        "name": name,
+        "apiBase": api_base,
+        "contextWindow": ctx,
+        "maxTokens": max_tok,
+        "reasoning": reasoning,
+        "input": inp,
+        "thinkingMap": thinking_map,
+        "compactionReserveTokens": comp_r,
+        "compactionKeepRecentTokens": comp_k,
+        "rpm": clean_int(payload.get("rpm"), "rpm", 0, 100_000, DEFAULT_RPM),
+        "tpm": clean_int(payload.get("tpm"), "tpm", 0, 1_000_000_000, DEFAULT_TPM),
+        "updatedAt": utc_now(),
+    }
+
+
+def load_models() -> list[dict]:
+    if not os.path.isfile(MODELS_FILE):
+        return []
+    try:
+        with open(MODELS_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return [m for m in data if isinstance(m, dict) and isinstance(m.get("alias"), str)] if isinstance(data, list) else []
+    except Exception as exc:
+        die(f"failed to read {MODELS_FILE}: {exc}", 3)
+        raise
+
+
+def key_path(alias: str) -> str:
+    return os.path.join(KEYS_DIR, f"{alias}.key")
+
+
+def read_key(alias: str) -> str | None:
+    p = key_path(alias)
+    if not os.path.isfile(p):
+        return None
+    with open(p, "r", encoding="utf-8") as fh:
+        return fh.read().rstrip("\r\n") or None
+
+
+def effective_compaction(m: dict) -> tuple[int, int]:
+    ctx = int(m.get("contextWindow") or 262_144)
+    if ctx >= 800_000:
+        auto_r, auto_k = LARGE_RESERVE, LARGE_KEEP
+    elif ctx >= 400_000:
+        auto_r, auto_k = 262_144, 40_000
+    elif ctx > 262_144:
+        auto_r, auto_k = 131_072, BASE_KEEP
+    else:
+        auto_r, auto_k = BASE_RESERVE, BASE_KEEP
+    if m.get("compactionReserveTokens") is None and (auto_r + auto_k) >= ctx:
+        auto_r = ctx // 2
+    reserve = int(m["compactionReserveTokens"]) if m.get("compactionReserveTokens") is not None else auto_r
+    if m.get("compactionKeepRecentTokens") is None and (reserve + auto_k) >= ctx:
+        auto_k = ((ctx - reserve) // 2) if ctx > reserve else 0
+    keep = int(m["compactionKeepRecentTokens"]) if m.get("compactionKeepRecentTokens") is not None else auto_k
+    return reserve, keep
+
+
+def public_view(m: dict) -> dict:
+    reserve, keep = effective_compaction(m)
+    return {
+        "alias": m["alias"],
+        "model": m["model"],
+        "name": m.get("name") or m["alias"],
+        "apiBase": m.get("apiBase") or "",
+        "contextWindow": int(m.get("contextWindow") or 262_144),
+        "reasoning": bool(m.get("reasoning", True)),
+        "input": list(m.get("input") or ["text"]),
+        "compactionReserveTokens": reserve,
+        "compactionKeepRecentTokens": keep,
+        "hasApiKey": read_key(m["alias"]) is not None,
+    }
+
+
+def build_pi_models_doc(models: list[dict], base_url: str) -> dict:
+    return {
+        "$schema": "https://pi.dev/schemas/models.schema.json",
+        "providers": {
+            "devbox": {
+                "name": "Devbox gateway",
+                "baseUrl": base_url,
+                "api": "openai-completions",
+                "apiKey": "devbox-gateway",
+                "models": [
+                    {
+                        "id": m["alias"],
+                        "name": m.get("name") or m["alias"],
+                        "contextWindow": int(m.get("contextWindow") or 262_144),
+                        "maxTokens": int(m.get("maxTokens") or 32_768),
+                        "reasoning": bool(m.get("reasoning", True)),
+                        "input": list(m.get("input") or ["text"]),
+                        "thinkingLevelMap": m.get("thinkingMap") or dict(DEFAULT_THINKING_MAP),
+                    }
+                    for m in models
+                ],
+            }
+        },
+    }
+
+
+def build_pi_settings_doc(models: list[dict], packages: list[str], include_default: bool) -> dict:
+    overrides = {}
+    for m in models:
+        reserve, keep = effective_compaction(m)
+        if reserve != BASE_RESERVE or keep != BASE_KEEP:
+            overrides[f"devbox/{m['alias']}"] = {"reserveTokens": reserve, "keepRecentTokens": keep}
+    compaction: dict = {"reserveTokens": BASE_RESERVE, "keepRecentTokens": BASE_KEEP}
+    if overrides:
+        compaction["modelOverrides"] = overrides
+    cfg: dict = {
+        "defaultProvider": "devbox",
+        "defaultThinkingLevel": "max",
+        "enabledModels": ["devbox/*"],
+        "enableInstallTelemetry": False,
+        "quietStartup": "header",
+        "compaction": compaction,
+        "packages": packages,
+    }
+    if include_default and models:
+        cfg["defaultModel"] = models[0]["alias"]
+    return cfg
+
+
+def host_pi_bundle(models: list[dict]) -> dict:
+    return {
+        "models": build_pi_models_doc(models, f"http://127.0.0.1:{GATEWAY_PORT}/v1"),
+        "settings": build_pi_settings_doc(models, [], include_default=True),
+    }
+
+
+def render_config_yaml(models: list[dict]) -> str:
+    lines = ["# LiteLLM inference gateway config (generated by devbox-gateway).", "", "model_list:" if models else "model_list: []"]
+    for idx, m in enumerate(models, start=1):
+        alias, model, api_base = m["alias"], m["model"], m.get("apiBase") or ""
+        provider, rest = model.split("/", 1)
+        is_ollama_chat = provider == "ollama_chat"
+        has_key = read_key(alias) is not None
+        lines.extend([f"  - model_name: {json.dumps(alias)}", "    litellm_params:"])
+        if is_ollama_chat:
+            base = (api_base or UPSTREAM_URL).rstrip("/")
+            base = base[:-3].rstrip("/") if base.endswith("/v1") else base
+            lines.append(f"      model: {json.dumps('openai/' + rest)}")
+            lines.append(f"      api_base: {json.dumps(base + '/v1')}")
+            lines.append(f"      api_key: {json.dumps(f'os.environ/INFERENCE_GATEWAY_KEY_{idx}' if has_key else 'ollama')}")
+        else:
+            lines.append(f"      model: {json.dumps(model)}")
+            if api_base:
+                lines.append(f"      api_base: {json.dumps(api_base)}")
+            elif provider == "ollama":
+                lines.append(f"      api_base: {json.dumps(UPSTREAM_URL)}")
+            if has_key:
+                lines.append(f"      api_key: {json.dumps(f'os.environ/INFERENCE_GATEWAY_KEY_{idx}')}")
+        if is_ollama_chat or (provider in ("openai", "litellm_proxy") and bool(m.get("reasoning", True))):
+            lines.extend(["      allowed_openai_params:", "        - reasoning_effort"])
+        rpm = int(m.get("rpm") if m.get("rpm") is not None else DEFAULT_RPM)
+        tpm = int(m.get("tpm") if m.get("tpm") is not None else DEFAULT_TPM)
+        if rpm > 0:
+            lines.append(f"      rpm: {rpm}")
+        if tpm > 0:
+            lines.append(f"      tpm: {tpm}")
+    lines.extend(["", "litellm_settings:", "  drop_params: true"])
+    if LOG_PROMPTS:
+        lines.extend(['  callbacks: ["prompt_logger.prompt_logger"]', "  turn_off_message_logging: false"])
+    else:
+        lines.append("  turn_off_message_logging: true")
+    lines.extend([
+        "", "general_settings:", "  dangerously_permit_weak_or_unset_master_key: true", "  allowed_routes:",
+        '    - "/v1/chat/completions"', '    - "/chat/completions"', '    - "/v1/responses"', '    - "/responses"',
+        '    - "/v1/models"', '    - "/models"', '    - "/health/liveliness"',
+    ])
+    if OLLAMA_ENABLED:
+        up = UPSTREAM_URL.rstrip("/")
+        up = up[:-3].rstrip("/") if up.endswith("/v1") else up
+        lines.extend([
+            '    - "/api/web_search"', "  pass_through_endpoints:", '    - path: "/api/web_search"',
+            f"      target: {json.dumps(up + '/api/experimental/web_search')}", '      methods: ["POST"]', "      auth: false",
+        ])
+    return "\n".join(lines) + "\n"
+
+
+def render_gateway_env(models: list[dict]) -> str:
+    lines = [
+        "# Inference gateway environment and provider secrets (generated by devbox-gateway).",
+        "DISABLE_ADMIN_UI=True",
+        "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
+        "REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt",
+    ]
+    if DEBUG_LOGGING:
+        lines.append("DETAILED_DEBUG=True")
+    for idx, m in enumerate(models, start=1):
+        val = read_key(m["alias"])
+        if val:
+            quoted = val.replace("\\", "\\\\").replace('"', '\\"')
+            lines.append(f'INFERENCE_GATEWAY_KEY_{idx}="{quoted}"')
+    return "\n".join(lines) + "\n"
+
+
+def ensure_dirs() -> tuple[int, int]:
+    gw_gid, devbox_gid = gid_of(GATEWAY_USER), gid_of(SANDBOX_USER)
+    for d, gid, mode in [(CONFIG_DIR, gw_gid, 0o750), (KEYS_DIR, 0, 0o700), *([("/etc/devbox", devbox_gid, 0o750)] if PI_ENABLED else [])]:
+        os.makedirs(d, mode=mode, exist_ok=True)
+        os.chown(d, 0, gid)
+        os.chmod(d, mode)
+    return gw_gid, devbox_gid
+
+
+def rollback_paths(extra: str | None = None) -> list[str]:
+    paths = [MODELS_FILE, CONFIG_YAML, GATEWAY_ENV] + ([PI_MODELS_FILE, PI_SETTINGS_FILE] if PI_ENABLED else [])
+    if extra:
+        paths.append(extra)
+    return paths
+
+
+def snapshot_paths(paths: list[str]) -> dict[str, tuple[bytes, int, int, int] | None]:
+    snap: dict[str, tuple[bytes, int, int, int] | None] = {}
+    for p in paths:
+        try:
+            with open(p, "rb") as fh:
+                data = fh.read()
+            st = os.stat(p)
+            snap[p] = (data, st.st_uid, st.st_gid, st.st_mode & 0o7777)
+        except FileNotFoundError:
+            snap[p] = None
+    return snap
+
+
+def restore_snapshot(snap: dict[str, tuple[bytes, int, int, int] | None]) -> None:
+    for p, entry in snap.items():
+        try:
+            if entry is None:
+                os.unlink(p)
+            else:
+                data, uid, gid, mode = entry
+                atomic_write(p, data, uid, gid, mode)
+        except OSError:
+            pass
+
+
+def sync_derived(models: list[dict], restart: bool, pre_snap: dict | None = None) -> bool:
+    gw_gid, devbox_gid = ensure_dirs()
+    snap = pre_snap if pre_snap is not None else (snapshot_paths(rollback_paths()) if restart else {})
+    gw_changed = False
+    try:
+        changed = atomic_write(MODELS_FILE, json.dumps(models, indent=2) + "\n", 0, gw_gid, 0o640)
+        gw_changed = atomic_write(CONFIG_YAML, render_config_yaml(models), 0, gw_gid, 0o640)
+        gw_changed |= atomic_write(GATEWAY_ENV, render_gateway_env(models), 0, gw_gid, 0o600)
+        changed |= gw_changed
+        if PI_ENABLED:
+            changed |= atomic_write(PI_MODELS_FILE, json.dumps(build_pi_models_doc(models, f"http://host.microsandbox.internal:{GATEWAY_PORT}/v1"), indent=2) + "\n", 0, devbox_gid, 0o640)
+            changed |= atomic_write(PI_SETTINGS_FILE, json.dumps(build_pi_settings_doc(models, list(PI_SETTINGS_PACKAGES), include_default=False), indent=2) + "\n", 0, devbox_gid, 0o640)
+        if restart and gw_changed:
+            res = subprocess.run(["/usr/bin/systemctl", "restart", f"{GATEWAY_SERVICE}.service"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=45)
+            if res.returncode != 0:
+                die(f"failed to restart {GATEWAY_SERVICE}: {(res.stderr or res.stdout or '').strip()}", 3)
+        return changed
+    except BaseException:
+        if snap:
+            restore_snapshot(snap)
+            if restart and gw_changed:
+                subprocess.run(["/usr/bin/systemctl", "restart", f"{GATEWAY_SERVICE}.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45)
+        raise
+
+
+def read_stdin_limited() -> str:
+    data = sys.stdin.buffer.read(MAX_STDIN_BYTES + 1)
+    if len(data) > MAX_STDIN_BYTES:
+        die(f"input exceeds {MAX_STDIN_BYTES} bytes", 2)
+    try:
+        return data.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        die("input must be valid UTF-8", 2)
+        raise
+
+
+def with_lock(fn):
+    ensure_dirs()
+    with open(LOCK_FILE, "a+", encoding="utf-8") as lf:
+        os.fchown(lf.fileno(), 0, 0)
+        os.fchmod(lf.fileno(), 0o600)
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            return fn()
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def cmd_list() -> None:
+    def _read():
+        models = load_models()
+        print(json.dumps({
+            "models": [public_view(m) for m in models],
+            "allowedLanBases": load_allowed_lan_bases(),
+            "compactionDefaults": {
+                "baseReserve": BASE_RESERVE,
+                "baseKeep": BASE_KEEP,
+                "largeReserve": LARGE_RESERVE,
+                "largeKeep": LARGE_KEEP,
+            },
+            "hostPi": host_pi_bundle(models),
+        }))
+
+    if os.path.isfile(LOCK_FILE):
+        with open(LOCK_FILE, "r", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_SH)
+            try:
+                _read()
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    else:
+        _read()
+
+
+def cmd_add() -> None:
+    payload = parse_json_stdin()
+    entry = normalize_entry(payload, allow_lan_bypass=False)
+    key_val = extract_optional_key(payload)
+
+    def _run():
+        models = load_models()
+        if len(models) >= MAX_MODELS:
+            die(f"maximum of {MAX_MODELS} gateway models reached", 2)
+        if any(m["alias"] == entry["alias"] for m in models):
+            die(f"model alias '{entry['alias']}' already exists (delete and re-add to change endpoint)", 2)
+        kp = key_path(entry["alias"])
+        snap = snapshot_paths(rollback_paths(kp))
+        try:
+            os.unlink(kp)
+        except FileNotFoundError:
+            pass
+        if key_val is not None:
+            atomic_write(kp, key_val + "\n", 0, 0, 0o600)
+        models.append(entry)
+        sync_derived(models, restart=True, pre_snap=snap)
+        print(json.dumps({"model": public_view(entry), "models": [public_view(m) for m in models], "hostPi": host_pi_bundle(models)}))
+    with_lock(_run)
+
+
+def cmd_rm(raw_alias: str) -> None:
+    alias = validate_alias(raw_alias)
+
+    def _run():
+        models = load_models()
+        kept = [m for m in models if m["alias"] != alias]
+        if len(kept) == len(models):
+            die(f"model alias '{alias}' does not exist", 2)
+        kp = key_path(alias)
+        snap = snapshot_paths(rollback_paths(kp))
+        try:
+            os.unlink(kp)
+        except FileNotFoundError:
+            pass
+        sync_derived(kept, restart=True, pre_snap=snap)
+        print(json.dumps({"deleted": alias, "models": [public_view(m) for m in kept], "hostPi": host_pi_bundle(kept)}))
+    with_lock(_run)
+
+
+def cmd_update(raw_alias: str) -> None:
+    alias = validate_alias(raw_alias)
+    payload = parse_json_stdin()
+    if any(k in payload for k in ("alias", "model", "apiBase", "api_base")):
+        die("model endpoint and alias cannot be changed in place (delete and re-add)", 2)
+    key_val = extract_optional_key(payload)
+
+    def _run():
+        models = load_models()
+        target = next((m for m in models if m["alias"] == alias), None)
+        if target is None:
+            die(f"model alias '{alias}' does not exist", 2)
+        is_managed_ollama = target["model"].startswith(("ollama_chat/", "ollama/")) and not (target.get("apiBase") or "")
+        if is_managed_ollama and any(k in payload for k in ("contextWindow", "context_window", "reasoning", "input")) or (is_managed_ollama and key_val is not None):
+            die("Ollama Cloud context, capabilities, and credentials are managed automatically", 2)
+
+        new_ctx = int(target.get("contextWindow") or 262_144)
+        if not is_managed_ollama:
+            if "contextWindow" in payload or "context_window" in payload:
+                val = clean_int(payload.get("contextWindow", payload.get("context_window")), "contextWindow", 1024, 10_000_000, None)
+                if val is None:
+                    die("'contextWindow' is required", 2)
+                new_ctx = val
+                target["contextWindow"] = new_ctx
+                is_cloud = "cloud" in alias
+                target["maxTokens"] = min(65_536 if is_cloud else 32_768, max(256, new_ctx // 2))
+            if "reasoning" in payload:
+                if not isinstance(payload["reasoning"], bool):
+                    die("'reasoning' must be a boolean", 2)
+                target["reasoning"] = payload["reasoning"]
+            if "input" in payload:
+                target["input"] = validate_input_list(payload["input"])
+
+        cur_r, cur_k = effective_compaction(target)
+        comp_r = clean_int(payload.get("compactionReserveTokens", payload.get("compaction_reserve_tokens")), "compactionReserveTokens", 0, new_ctx - 1, None) if ("compactionReserveTokens" in payload or "compaction_reserve_tokens" in payload) else target.get("compactionReserveTokens")
+        comp_k = clean_int(payload.get("compactionKeepRecentTokens", payload.get("compaction_keep_recent_tokens")), "compactionKeepRecentTokens", 0, new_ctx - 1, None) if ("compactionKeepRecentTokens" in payload or "compaction_keep_recent_tokens" in payload) else target.get("compactionKeepRecentTokens")
+        eff_r = comp_r if comp_r is not None else min(cur_r, new_ctx - 1)
+        eff_k = comp_k if comp_k is not None else min(cur_k, max(0, new_ctx - 1 - eff_r))
+        if (eff_r + eff_k) >= new_ctx:
+            die("compactionReserveTokens + compactionKeepRecentTokens must be less than contextWindow", 2)
+        target["compactionReserveTokens"] = comp_r
+        target["compactionKeepRecentTokens"] = comp_k
+
+        kp = key_path(alias)
+        snap = snapshot_paths(rollback_paths(kp))
+        if key_val is not None:
+            atomic_write(kp, key_val + "\n", 0, 0, 0o600)
+        target["updatedAt"] = utc_now()
+        sync_derived(models, restart=True, pre_snap=snap)
+        print(json.dumps({"model": public_view(target), "models": [public_view(m) for m in models], "hostPi": host_pi_bundle(models)}))
+    with_lock(_run)
+
+
+def cmd_upsert(no_restart: bool) -> None:
+    payload = parse_json_stdin()
+    entry = normalize_entry(payload, allow_lan_bypass=True)
+    has_key_field = "apiKey" in payload or "api_key" in payload
+    key_val = extract_optional_key(payload)
+
+    def _run():
+        models = load_models()
+        changed = False
+        idx = next((i for i, m in enumerate(models) if m["alias"] == entry["alias"]), None)
+        if idx is not None:
+            old = {k: v for k, v in models[idx].items() if k != "updatedAt"}
+            new = {k: v for k, v in entry.items() if k != "updatedAt"}
+            if old == new:
+                entry["updatedAt"] = models[idx].get("updatedAt") or entry["updatedAt"]
+            else:
+                models[idx] = entry
+                changed = True
+        else:
+            if len(models) >= MAX_MODELS:
+                die(f"maximum of {MAX_MODELS} gateway models reached", 2)
+            models.append(entry)
+            changed = True
+        kp = key_path(entry["alias"])
+        snap = snapshot_paths(rollback_paths(kp)) if not no_restart else None
+        if key_val is not None:
+            changed |= atomic_write(kp, key_val + "\n", 0, 0, 0o600)
+        elif has_key_field and os.path.isfile(kp):
+            os.unlink(kp)
+            changed = True
+        changed |= sync_derived(models, restart=not no_restart, pre_snap=snap)
+        print(json.dumps({"changed": changed, "alias": entry["alias"]}))
+    with_lock(_run)
+
+
+def cmd_render(no_restart: bool) -> None:
+    with_lock(lambda: print(json.dumps({"changed": sync_derived(load_models(), restart=not no_restart)})))
+
+
+def main() -> None:
+    if os.geteuid() != 0:
+        die("must run as root", 3)
+    args = sys.argv[1:]
+    if args == ["list"]:
+        cmd_list()
+    elif args == ["add"]:
+        cmd_add()
+    elif len(args) == 2 and args[0] == "rm":
+        cmd_rm(args[1])
+    elif len(args) == 2 and args[0] == "update":
+        cmd_update(args[1])
+    elif args in (["upsert"], ["upsert", "--no-restart"]):
+        cmd_upsert(len(args) == 2)
+    elif args in (["render"], ["render", "--no-restart"]):
+        cmd_render(len(args) == 2)
+    else:
+        die("usage: devbox-gateway <list|add|rm <alias>|update <alias>|upsert [--no-restart]|render [--no-restart]>", 2)
+
+
+if __name__ == "__main__":
+    main()

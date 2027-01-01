@@ -40,19 +40,16 @@ paseo_server_hostnames:
   - "devbox.local"
 paseo_native_bot_enabled: true
 paseo_bots_plugin_enabled: false
-paseo_bots_version: "0.16.0"
 # Optional extra Paseo plugins (unsandboxed on host, installed once when absent; UI self-updates preserved).
 paseo_extra_plugins: []
 #  - id: mermaid
-#    source: "npm:paseo-plugin-mermaid@0.6.0"
+#    source: "dutchakdev/mermaid"
 #  - id: genui
-#    source: "npm:paseo-plugin-genui@0.4.1"
+#    source: "anh-chu/genui"
 #  - id: paseo-doc-viewer
-#    source: "git:nkwib/paseo-doc-viewer"
-#    ref: "v0.8.1"
+#    source: "nkwib/doc-viewer"
 #  - id: filedrop
-#    source: "git:longphamdev/filedrop-plugin"
-#    ref: "c78bd63859159e5166248877f0294a86072a3185"  # v1.0.3 (audited commit)
+#    source: "longphamdev/filedrop"
 
 # Runtime & gateway pins (Pi, Antigravity, and Mistral Vibe are all installed by default).
 devbox_msb_version: "0.8.7"

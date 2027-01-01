@@ -3103,8 +3103,8 @@ print(json.dumps({
     "outdatedInstances": outdated_instances,
     "outdatedBotInstances": outdated_bot_instances,
     "instanceLabels": instance_labels,
-    "topRam": top_ram[:3],
-    "topDisk": top_disk[:3],
+    "topRam": top_ram,
+    "topDisk": top_disk,
     "secretViolations24h": violations,
     "sockets": {
         "gitBroker": (relay_port in listen_ports) if (git_broker_enabled and listen_ports is not None) else None,

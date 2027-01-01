@@ -3,6 +3,7 @@
   "name": "Devbox Microsandbox (msb)",
   "description": "Transparently isolates every project workspace in its own msb microVM via Paseo Launch wraps.",
   "requirements": {
-    "paseo": ">=0.23.3"
+    "paseo": ">=0.23.3",
+    "app": ">=0.23.2"
   }
 }

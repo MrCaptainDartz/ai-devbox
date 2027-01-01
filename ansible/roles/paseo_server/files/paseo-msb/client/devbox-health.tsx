@@ -284,6 +284,8 @@ export function DevboxHealthTab({ theme, host, layout }: TabProps) {
   const rebootHost = useRpc(rebootHostRpc);
 
   const [sleepingInst, setSleepingInst] = useState<string | null>(null);
+  const [showAllRam, setShowAllRam] = useState(false);
+  const [showAllDisk, setShowAllDisk] = useState(false);
   const [confirmPurge, setConfirmPurge] = useState(false);
   const [confirmAction, setConfirmAction] = useState<{ scope: RebuildScope; mode: RebuildMode } | null>(null);
   const [confirmReboot, setConfirmReboot] = useState(false);
@@ -719,11 +721,30 @@ export function DevboxHealthTab({ theme, host, layout }: TabProps) {
 
               <View style={{ flexDirection: compact ? "column" : "row", gap: 10 }}>
                 <View style={[cardStyle(c), { flex: 1, minWidth: 0, gap: 10 }]}>
-                  <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}>Top RAM (running)</Text>
+                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}>
+                      {showAllRam && data.topRam.length > 3 ? `Running RAM (${data.topRam.length})` : "Top RAM (running)"}
+                    </Text>
+                    {data.topRam.length > 3 ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() => {
+                          const next = !showAllRam;
+                          setShowAllRam(next);
+                          if (!compact) setShowAllDisk(next);
+                        }}
+                        style={({ pressed }) => ({ opacity: pressed ? 0.7 : 1 })}
+                      >
+                        <Text style={{ color: c.accent, fontSize: 12, fontWeight: "500" }}>
+                          {showAllRam ? "Show top 3" : `Show all (${data.topRam.length})`}
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                  </View>
                   {data.topRam.length === 0 ? (
                     <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>No running microVMs.</Text>
                   ) : (
-                    data.topRam.map((w) => {
+                    (showAllRam ? data.topRam : data.topRam.slice(0, 3)).map((w) => {
                       const isStopping = sleepingInst === w.instance;
                       return (
                         <View key={w.instance} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
@@ -755,11 +776,30 @@ export function DevboxHealthTab({ theme, host, layout }: TabProps) {
                 </View>
 
                 <View style={[cardStyle(c), { flex: 1, minWidth: 0, gap: 10 }]}>
-                  <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}>Top Disk (active)</Text>
+                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}>
+                      {showAllDisk && data.topDisk.length > 3 ? `Active Disk (${data.topDisk.length})` : "Top Disk (active)"}
+                    </Text>
+                    {data.topDisk.length > 3 ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() => {
+                          const next = !showAllDisk;
+                          setShowAllDisk(next);
+                          if (!compact) setShowAllRam(next);
+                        }}
+                        style={({ pressed }) => ({ opacity: pressed ? 0.7 : 1 })}
+                      >
+                        <Text style={{ color: c.accent, fontSize: 12, fontWeight: "500" }}>
+                          {showAllDisk ? "Show top 3" : `Show all (${data.topDisk.length})`}
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                  </View>
                   {data.topDisk.length === 0 ? (
                     <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>No active workspaces.</Text>
                   ) : (
-                    data.topDisk.map((w) => (
+                    (showAllDisk ? data.topDisk : data.topDisk.slice(0, 3)).map((w) => (
                       <View key={w.instance} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                         <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>

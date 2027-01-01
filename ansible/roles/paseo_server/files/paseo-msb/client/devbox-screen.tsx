@@ -1,6 +1,6 @@
 import type { PluginScreenProps, PluginSidebarItemProps } from "@getpaseo/plugin/client";
-import { Icon, ScrollView, SidebarRow } from "@getpaseo/plugin/client/ui";
-import { useState } from "react";
+import { Icon, Modal, ScrollView, SidebarRow } from "@getpaseo/plugin/client/ui";
+import { useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { DevboxAgentsTab } from "./devbox-agents";
 import { DevboxForgesTab } from "./devbox-forges";
@@ -8,6 +8,7 @@ import { DevboxHealthTab } from "./devbox-health";
 import { DevboxProjectsTab } from "./devbox-projects";
 import { DevboxSecretsTab } from "./devbox-secrets";
 import { DevboxSettingsTab } from "./devbox-settings";
+import { PillButton } from "./ui";
 
 type DevboxTab = "projects" | "forges" | "secrets" | "agents" | "health" | "settings";
 
@@ -30,10 +31,27 @@ export function DevboxSidebarItem({ currentScreen, openScreen }: PluginSidebarIt
   );
 }
 
-export function DevboxScreen({ theme, host, layout }: PluginScreenProps) {
+export function DevboxScreen(props: PluginScreenProps) {
+  const { theme, host, layout } = props;
   const c = theme.colors;
   const [activeTab, setActiveTab] = useState<DevboxTab>("projects");
+  const [settingsDirty, setSettingsDirty] = useState(false);
+  const [pendingTab, setPendingTab] = useState<DevboxTab | null>(null);
   const pad = layout.compact ? 14 : 24;
+
+  useEffect(() => {
+    setSettingsDirty(false);
+    setPendingTab(null);
+  }, [host.id]);
+
+  const handleSelectTab = (next: DevboxTab) => {
+    if (next === activeTab) return;
+    if (activeTab === "settings" && settingsDirty) {
+      setPendingTab(next);
+      return;
+    }
+    setActiveTab(next);
+  };
 
   return (
     <View style={{ flex: 1, backgroundColor: c.surface0 }}>
@@ -54,7 +72,7 @@ export function DevboxScreen({ theme, host, layout }: PluginScreenProps) {
               key={t.id}
               accessibilityRole="tab"
               accessibilityState={{ selected: active }}
-              onPress={() => setActiveTab(t.id)}
+              onPress={() => handleSelectTab(t.id)}
               style={({ pressed }) => ({
                 flexDirection: "row",
                 alignItems: "center",
@@ -93,8 +111,38 @@ export function DevboxScreen({ theme, host, layout }: PluginScreenProps) {
       ) : activeTab === "health" ? (
         <DevboxHealthTab theme={theme} host={host} layout={layout} />
       ) : (
-        <DevboxSettingsTab theme={theme} host={host} layout={layout} />
+        <DevboxSettingsTab {...props} onDirtyChange={setSettingsDirty} />
       )}
+
+      <Modal
+        title="Unsaved changes"
+        open={pendingTab !== null}
+        onOpenChange={(open) => { if (!open) setPendingTab(null); }}
+      >
+        <Modal.Content>
+          <View style={{ gap: 14 }}>
+            <Text style={{ color: c.foregroundMuted, fontSize: 13, lineHeight: 19 }}>
+              You have unsaved settings. Discard your changes and switch tabs?
+            </Text>
+            <View style={{ flexDirection: "row", gap: 10 }}>
+              <PillButton c={c} label="Cancel" variant="secondary" size="md" flex onPress={() => setPendingTab(null)} />
+              <PillButton
+                c={c}
+                label="Discard"
+                variant="danger"
+                size="md"
+                flex
+                onPress={() => {
+                  const target = pendingTab;
+                  setPendingTab(null);
+                  setSettingsDirty(false);
+                  if (target) setActiveTab(target);
+                }}
+              />
+            </View>
+          </View>
+        </Modal.Content>
+      </Modal>
     </View>
   );
 }

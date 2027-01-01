@@ -27,7 +27,12 @@ export function settingsQueryKey(hostId: string) {
   return ["devbox-settings", hostId] as const;
 }
 
-export function DevboxSettingsTab({ theme, host, layout }: PluginScreenProps) {
+export function DevboxSettingsTab({
+  theme,
+  host,
+  layout,
+  onDirtyChange,
+}: PluginScreenProps & { onDirtyChange?: (dirty: boolean) => void }) {
   const c = theme.colors;
   const toast = useToast();
   const queryClient = useQueryClient();
@@ -85,6 +90,12 @@ export function DevboxSettingsTab({ theme, host, layout }: PluginScreenProps) {
   const memDirty = Boolean(data && defaultMemGb !== data.defaultMemoryGb);
   const piDirty = Boolean(data && data.gatewayEnabled && piThinking !== null && piThinking !== data.piDefaultThinkingLevel);
   const dirty = nameDirty || emailDirty || idleDirty || memDirty || piDirty;
+
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
+
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
 
   const onSave = () => {
     if (!data || !dirty) return;

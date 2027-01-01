@@ -41,8 +41,16 @@ export const workspaceCountsSchema = z.object({
   outdated: z.number().int().nonnegative(),
 });
 
+export const rebuildScopeSchema = z.enum(["all", "bots"]);
+export type RebuildScope = z.infer<typeof rebuildScopeSchema>;
+
+export const rebuildModeSchema = z.enum(["update", "rebuild"]);
+export type RebuildMode = z.infer<typeof rebuildModeSchema>;
+
 export const rebuildAllStateSchema = z.object({
   status: z.enum(["idle", "running", "succeeded", "failed"]),
+  scope: rebuildScopeSchema.optional(),
+  mode: rebuildModeSchema.optional(),
   total: z.number().int().nonnegative(),
   completed: z.number().int().nonnegative(),
   current: z.string().optional(),
@@ -67,7 +75,11 @@ export const helperDiagSchema = z.object({
   imageBuiltAt: z.string().nullable().optional(),
   msbDisk: diskUsageSchema.nullable().optional(),
   workspaces: workspaceCountsSchema.nullable().optional(),
+  activeInstances: z.array(z.string()).optional(),
+  botInstances: z.array(z.string()).optional(),
   outdatedInstances: z.array(z.string()).optional(),
+  outdatedBotInstances: z.array(z.string()).optional(),
+  instanceLabels: z.record(z.string(), z.string()).optional(),
   topRam: z.array(topRamWorkspaceSchema).optional(),
   topDisk: z.array(topDiskWorkspaceSchema).optional(),
   secretViolations24h: z.number().int().nonnegative().nullable().optional(),
@@ -99,7 +111,10 @@ export const healthSnapshotSchema = z.object({
   services: z.array(serviceHealthSchema),
   msbDisk: diskUsageSchema.nullable(),
   workspaces: workspaceCountsSchema.nullable(),
+  activeLabels: z.array(z.string()),
+  botLabels: z.array(z.string()),
   outdatedLabels: z.array(z.string()),
+  outdatedBotLabels: z.array(z.string()),
   topRam: z.array(topRamWorkspaceSchema),
   topDisk: z.array(topDiskWorkspaceSchema),
   secretViolations24h: z.number().int().nonnegative().nullable(),
@@ -140,7 +155,10 @@ export const purgeArchivesRpc = defineRpc({
 
 export const rebuildOutdatedRpc = defineRpc({
   name: "devbox.health.rebuild_outdated",
-  input: z.object({}),
+  input: z.object({
+    scope: rebuildScopeSchema.optional(),
+    mode: rebuildModeSchema.optional(),
+  }),
   output: rebuildAllStateSchema,
 });
 

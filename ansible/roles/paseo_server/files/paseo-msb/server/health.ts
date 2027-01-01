@@ -240,7 +240,10 @@ export function registerHealth(server: PluginServerContext, opts: HealthOptions)
           services,
           msbDisk: null,
           workspaces: null,
+          activeLabels: [],
+          botLabels: [],
           outdatedLabels: [],
+          outdatedBotLabels: [],
           topRam: [],
           topDisk: [],
           secretViolations24h: null,
@@ -253,14 +256,22 @@ export function registerHealth(server: PluginServerContext, opts: HealthOptions)
 
       const d = diagRes.data;
       if (typeof d.minFreeMemMb === "number") host.memMinFreeMb = d.minFreeMemMb;
+      const activeIds = d.activeInstances ?? [];
+      const botIds = d.botInstances ?? [];
       const outdatedIds = d.outdatedInstances ?? [];
+      const outdatedBotIds = d.outdatedBotInstances ?? [];
+      const diagLabels = d.instanceLabels ?? {};
       const instances = new Set<string>([
+        ...activeIds,
+        ...botIds,
         ...outdatedIds,
+        ...outdatedBotIds,
         ...(d.topRam ?? []).map((w) => w.instance),
         ...(d.topDisk ?? []).map((w) => w.instance),
       ]);
       const wsNames = buildWorkspaceNameMap(workspaces, instances);
       const labelFor = (instance: string, fallback: string) => wsNames.get(instance) ?? fallback;
+      const labelForId = (id: string) => labelFor(id, Object.hasOwn(diagLabels, id) ? diagLabels[id] : id);
 
       return {
         collectedAt: new Date().toISOString(),
@@ -270,7 +281,10 @@ export function registerHealth(server: PluginServerContext, opts: HealthOptions)
         services,
         msbDisk: d.msbDisk ?? null,
         workspaces: d.workspaces ?? null,
-        outdatedLabels: outdatedIds.map((id) => wsNames.get(id) ?? id),
+        activeLabels: activeIds.map(labelForId),
+        botLabels: botIds.map(labelForId),
+        outdatedLabels: outdatedIds.map(labelForId),
+        outdatedBotLabels: outdatedBotIds.map(labelForId),
         topRam: (d.topRam ?? []).map((w) => ({ ...w, label: labelFor(w.instance, w.label) })),
         topDisk: (d.topDisk ?? []).map((w) => ({ ...w, label: labelFor(w.instance, w.label) })),
         secretViolations24h: d.secretViolations24h ?? null,
@@ -294,6 +308,9 @@ export function registerHealth(server: PluginServerContext, opts: HealthOptions)
     }),
 
     server.handle(purgeArchivesRpc, async () => {
+      if (rebuildAll.status === "running" || rebuildAllLaunching) {
+        throw new Error("Cannot purge archives while workspaces are rebuilding.");
+      }
       if (purgeArchivesState.status === "running") return purgeArchivesState;
       const startedAt = new Date().toISOString();
       purgeArchivesState = { status: "running", purgedArchives: 0, failedArchives: 0, staleRelaySessions: 0, startedAt };
@@ -337,10 +354,16 @@ export function registerHealth(server: PluginServerContext, opts: HealthOptions)
       return purgeArchivesState;
     }),
 
-    server.handle(rebuildOutdatedRpc, async (_input, ctx) => {
+    server.handle(rebuildOutdatedRpc, async (input, ctx) => {
+      if (purgeArchivesState.status === "running") {
+        throw new Error("Cannot rebuild workspaces while archives are being purged.");
+      }
       if (rebuildAll.status === "running" || rebuildAllLaunching) return rebuildAll;
+      const scope = input.scope ?? "all";
+      const mode = input.mode ?? "update";
       rebuildAllLaunching = true;
       let targets: string[] = [];
+      let diagLabels: Record<string, string> = {};
       let wsNames = new Map<string, string>();
       try {
         const [raw, workspaces] = await Promise.all([
@@ -348,22 +371,28 @@ export function registerHealth(server: PluginServerContext, opts: HealthOptions)
           fetchWorkspaceList(ctx.paseo),
         ]);
         const parsed = parseDiagJson(raw);
-        if (!parsed.success) throw new Error("Could not read outdated workspaces from devbox-workspace diag.");
-        targets = (parsed.data.outdatedInstances ?? []).filter((inst) => !opts.isInstanceRebuilding(inst));
+        if (!parsed.success) throw new Error("Could not read workspaces from devbox-workspace diag.");
+        const rawTargets = scope === "bots"
+          ? (mode === "rebuild" ? (parsed.data.botInstances ?? []) : (parsed.data.outdatedBotInstances ?? []))
+          : (mode === "rebuild" ? (parsed.data.activeInstances ?? []) : (parsed.data.outdatedInstances ?? []));
+        targets = rawTargets.filter((inst) => !opts.isInstanceRebuilding(inst));
+        diagLabels = parsed.data.instanceLabels ?? {};
         wsNames = buildWorkspaceNameMap(workspaces, new Set(targets));
       } finally {
         rebuildAllLaunching = false;
       }
 
       if (targets.length === 0) {
-        rebuildAll = { status: "idle", total: 0, completed: 0, failed: [] };
+        rebuildAll = { status: "idle", scope, mode, total: 0, completed: 0, failed: [] };
         return rebuildAll;
       }
 
       const startedAt = new Date().toISOString();
-      const labelOf = (inst: string) => wsNames.get(inst) ?? inst;
+      const labelOf = (inst: string) => wsNames.get(inst) ?? (Object.hasOwn(diagLabels, inst) ? diagLabels[inst] : inst);
       rebuildAll = {
         status: "running",
+        scope,
+        mode,
         total: targets.length,
         completed: 0,
         current: targets[0],
@@ -379,6 +408,8 @@ export function registerHealth(server: PluginServerContext, opts: HealthOptions)
           if (opts.isDisposed()) return;
           rebuildAll = {
             status: "running",
+            scope,
+            mode,
             total: targets.length,
             completed,
             current: inst,
@@ -396,6 +427,8 @@ export function registerHealth(server: PluginServerContext, opts: HealthOptions)
         if (opts.isDisposed()) return;
         rebuildAll = {
           status: failed.length > 0 ? "failed" : "succeeded",
+          scope,
+          mode,
           total: targets.length,
           completed,
           failed,

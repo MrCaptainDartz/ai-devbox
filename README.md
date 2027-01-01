@@ -69,7 +69,7 @@ ansible-playbook -i inventory/inventory.yml playbook.yml --tags image -e workspa
 | **Forges** | Add Git forges (live SSH host-key scan + ECDSA P-384 keygen in `git-broker`), rotate SSH keys / `$FORGE_TOKEN`, delete unused forges. |
 | **Secrets** | Add, rotate, or delete write-only host-proxied API secrets (`msb --secret`, substituted outside KVM; opt-in per workspace). |
 | **Agents** | Sign in/out of Antigravity, Mistral Vibe (auto-refreshed every 5 min), and Ollama Cloud; add/edit/delete LiteLLM Gateway / Pi models (`ollama.com` catalog or external endpoints). Enable/disable providers in Paseo **Settings → Providers**. |
-| **Health** | Host RAM/CPU/disks, pending kernel reboot notice, systemd services & brokers, 24h secret-violation count, Top 3 RAM (with **Sleep**) & Disk, **Rebuild all** outdated, **Purge archives**, **Refresh image**, and **Reboot**. |
+| **Health** | Host RAM/CPU/disks, pending kernel reboot notice, systemd services & brokers, 24h secret-violation count, Top 3 RAM (with **Sleep**) & Disk, **Update / Rebuild** (bots or all workspaces), **Purge archives**, **Refresh image**, and **Reboot**. |
 | **Settings** | Default Git author, Worker idle auto-sleep timeout (`0` = off), default Worker RAM preset, and Pi default thinking level. |
 
 ---
@@ -81,7 +81,7 @@ ansible-playbook -i inventory/inventory.yml playbook.yml --tags image -e workspa
   - **LAN:** `Deny` · `Private` · custom RFC1918 `IP/CIDR[:proto[:port]]`.
   - **Forge:** toggle off on declared forge repos to block `git-broker` + forge hosts and omit `$FORGE_TOKEN` / SSH keys.
   - **API secrets:** opt-in per workspace; auto-opens `allow@<host>:tcp:<port>` (private targets respect `devbox_workspace_lan_enabled`). Requests from Bots / Full Access agents with `lanAllow` or `secrets` require operator approval in chat.
-- **Sandbox popover:** **Sleep / Wake**, **Keep alive** (skips idle auto-sleep), **Rebuild** in place (preserves `/workspace` and agent sessions; resets OS packages/Docker/terminals outside `/workspace`; leaves the rebuilt microVM sleeping so it wakes on next use), plus live RAM and network edits.
+- **Sandbox popover:** **Sleep / Wake**, **Keep alive** (skips idle auto-sleep), **Rebuild** in place (preserves `/workspace` and agent sessions, resets OS packages/Docker/terminals outside `/workspace`, leaves Workers sleeping and keeps Bots running), plus live RAM and network edits.
 - **Port forwarding:** use **Ports** in the workspace header (`127.0.0.1:2400-2499`). Set `devbox_workspace_forward_direct_cidrs` in `all.yml` for direct desktop HTTPS (`https://<vm-ip>:<port>`) and trust `ansible/output/devbox-forward-ca.crt` once.
 
 ---

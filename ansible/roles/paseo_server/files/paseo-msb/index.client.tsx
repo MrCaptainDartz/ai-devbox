@@ -1616,7 +1616,7 @@ function SandboxPopover({ workspaceId, host, theme, layout, close }: PluginButto
       void queryClient.invalidateQueries({ queryKey: portsQueryKey(host.id, workspaceId) });
       if (watched.local) {
         dirtyRef.current = false;
-        toast.show(watched.changed ? "Settings applied and microVM rebuilt (sleeping)" : "MicroVM rebuilt (sleeping)", { variant: "success" });
+        toast.show(watched.changed ? "Settings applied and microVM rebuilt" : "MicroVM rebuilt", { variant: "success" });
         close();
       }
     }

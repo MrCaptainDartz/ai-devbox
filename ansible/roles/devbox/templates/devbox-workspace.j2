@@ -1492,10 +1492,24 @@ cmd_rebuild() {
   REBUILD_BACKUP_TMP=""
   [ "$restore_ok" = 1 ] && rm -f "$backup_tar"
   _prune_image_cache
-  # Leave rebuilt microVMs sleeping so manual or batch rebuilds never pile up host RAM; next use wakes automatically.
-  if ! _stop_vm "$instance"; then
-    exec 8>&-
-    die "rebuilt $instance but failed to stop microVM" 3
+  if [ "$mode" = "bot" ]; then
+    # Bots stay awake after rebuild so they remain ready immediately.
+    systemctl --user start "devbox-workspace@$instance" >&2 8>&- || {
+      journalctl --user -u "devbox-workspace@$instance" -n 20 >&2 8>&- || true
+      exec 8>&-
+      die "rebuilt bot $instance but SSH endpoint failed to start" 3
+    }
+    wait_ssh_ready "$instance" "$port" 8>&- || {
+      journalctl --user -u "devbox-workspace@$instance" -n 20 >&2 8>&- || true
+      exec 8>&-
+      die "rebuilt bot $instance but SSH endpoint did not become ready" 3
+    }
+  else
+    # Leave rebuilt Worker/Full Access microVMs sleeping so rebuilds never pile up host RAM; next use wakes automatically.
+    if ! _stop_vm "$instance"; then
+      exec 8>&-
+      die "rebuilt $instance but failed to stop microVM" 3
+    fi
   fi
   exec 8>&-
   json_connection "$dir"
@@ -2961,7 +2975,11 @@ def is_meta_outdated(m: dict) -> bool:
     return False
 
 active_metas = []
+active_instances = []
+bot_instances = []
 outdated_instances = []
+outdated_bot_instances = []
+instance_labels = {}
 counts = {"running": 0, "stopped": 0, "archived": 0, "outdated": 0}
 for mp in meta_paths:
     try:
@@ -2982,10 +3000,18 @@ for mp in meta_paths:
         counts["running"] += 1
     else:
         counts["stopped"] += 1
+    mode = m.get("mode") or "worker"
+    label = fmt_label(m)
+    active_instances.append(inst)
+    instance_labels[inst] = label
+    if mode == "bot":
+        bot_instances.append(inst)
     if is_meta_outdated(m):
         counts["outdated"] += 1
         outdated_instances.append(inst)
-    active_metas.append((m, state))
+        if mode == "bot":
+            outdated_bot_instances.append(inst)
+    active_metas.append((m, state, mode, label))
 
 # Live resident RAM per running microVM (only query msb metrics when at least one is running).
 live_ram_mb = {}
@@ -3008,10 +3034,8 @@ if counts["running"] > 0:
 
 top_ram = []
 top_disk = []
-for m, state in active_metas:
+for m, state, mode, label in active_metas:
     inst = m["instance"]
-    mode = m.get("mode") or "worker"
-    label = fmt_label(m)
     if state == "running":
         limit_mb = int(m.get("memoryMb") or (bot_mem_mb if mode == "bot" else worker_mem_mb))
         entry = {"instance": inst, "label": label, "mode": mode, "limitMb": limit_mb}
@@ -3042,7 +3066,7 @@ top_disk.sort(key=lambda x: (x["totalMb"], x["sandboxMb"]), reverse=True)
 cutoff = time.time() - 86400
 cutoff_iso = datetime.datetime.fromtimestamp(cutoff, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
 violations = 0
-for m, _state in active_metas:
+for m, _state, _mode, _label in active_metas:
     log_dir = os.path.join(msb_home, "sandboxes", m["instance"], "logs")
     for lp in glob.glob(os.path.join(log_dir, "runtime.log*")):
         fd = -1
@@ -3074,7 +3098,11 @@ print(json.dumps({
     "imageBuiltAt": img_built or None,
     "msbDisk": msb_disk,
     "workspaces": counts,
+    "activeInstances": active_instances,
+    "botInstances": bot_instances,
     "outdatedInstances": outdated_instances,
+    "outdatedBotInstances": outdated_bot_instances,
+    "instanceLabels": instance_labels,
     "topRam": top_ram[:3],
     "topDisk": top_disk[:3],
     "secretViolations24h": violations,

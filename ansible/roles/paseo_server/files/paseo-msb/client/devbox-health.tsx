@@ -2,7 +2,7 @@ import { type PluginScreenProps, useRpc } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
-import { Text, View } from "react-native";
+import { Modal as RNModal, Platform, Pressable, Text, useWindowDimensions, View } from "react-native";
 import {
   getHealthRpc,
   purgeArchivesRpc,
@@ -11,6 +11,8 @@ import {
   refreshImageRpc,
   sleepWorkspaceRpc,
   type DiskUsage,
+  type RebuildMode,
+  type RebuildScope,
   type ServiceHealth,
 } from "../shared/health";
 import { cardStyle, type Colors, errMsg, PillButton, rowCardStyle, TabStateCard, TagPill } from "./ui";
@@ -101,6 +103,172 @@ function serviceBadge(c: Colors, s: ServiceHealth): { label: string; color: stri
   return { label: "Stopped", color: c.statusDanger };
 }
 
+type SplitMenuRect = { x: number; y: number; width: number; height: number };
+
+function SplitActionButton({
+  c, icon, iconTint, label, primaryDisabled, menuDisabled, onPress, menuItem,
+}: {
+  c: Colors;
+  icon: string;
+  iconTint?: string;
+  label: string;
+  primaryDisabled?: boolean;
+  menuDisabled?: boolean;
+  onPress: () => void;
+  menuItem: { icon: string; label: string; hint: string; onPress: () => void };
+}) {
+  const { width: viewportWidth, height: viewportHeight } = useWindowDimensions();
+  const containerRef = useRef<View>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [anchor, setAnchor] = useState<SplitMenuRect | null>(null);
+
+  useEffect(() => {
+    if (menuDisabled) setMenuOpen(false);
+  }, [menuDisabled]);
+
+  useEffect(() => {
+    if (!menuOpen || Platform.OS !== "web") return;
+    const target = globalThis as typeof globalThis & {
+      addEventListener?: (type: string, listener: (event: { key?: string }) => void) => void;
+      removeEventListener?: (type: string, listener: (event: { key?: string }) => void) => void;
+    };
+    const onKeyDown = (event: { key?: string }) => { if (event.key === "Escape") setMenuOpen(false); };
+    target.addEventListener?.("keydown", onKeyDown);
+    return () => target.removeEventListener?.("keydown", onKeyDown);
+  }, [menuOpen]);
+
+  const openMenu = () => {
+    const node = containerRef.current;
+    if (!node?.measureInWindow) { setAnchor(null); setMenuOpen(true); return; }
+    node.measureInWindow((x, y, width, height) => {
+      setAnchor(width > 0 && height > 0 ? { x, y, width, height } : null);
+      setMenuOpen(true);
+    });
+  };
+
+  const menuWidth = Math.min(270, Math.max(200, viewportWidth - 24));
+  const left = anchor
+    ? Math.max(12, Math.min(anchor.x + anchor.width - menuWidth, viewportWidth - menuWidth - 12))
+    : Math.max(12, (viewportWidth - menuWidth) / 2);
+  const top = anchor
+    ? Math.max(12, Math.min(anchor.y + anchor.height + 6, viewportHeight - 84))
+    : Math.max(12, (viewportHeight - 72) / 2);
+
+  return (
+    <>
+      <View
+        ref={containerRef}
+        collapsable={false}
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          backgroundColor: c.surface1,
+          borderColor: c.border,
+          borderWidth: 1,
+          borderRadius: 999,
+          overflow: "hidden",
+        }}
+      >
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={label}
+          disabled={primaryDisabled}
+          onPress={onPress}
+          style={({ pressed }) => ({
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 6,
+            paddingLeft: 10,
+            paddingRight: 8,
+            paddingVertical: 5,
+            backgroundColor: pressed && !primaryDisabled ? c.surface2 : "transparent",
+            opacity: primaryDisabled ? 0.45 : 1,
+          })}
+        >
+          <Icon name={icon} size={12} color={iconTint ?? c.foregroundMuted} />
+          <Text style={{ color: c.foreground, fontSize: 12, fontWeight: "500" }} numberOfLines={1}>
+            {label}
+          </Text>
+        </Pressable>
+        <View style={{ width: 1, alignSelf: "stretch", backgroundColor: c.border }} />
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`More options for ${label}`}
+          disabled={menuDisabled}
+          onPress={openMenu}
+          style={({ pressed }) => ({
+            paddingHorizontal: 7,
+            paddingVertical: 5,
+            justifyContent: "center",
+            alignItems: "center",
+            backgroundColor: (menuOpen || pressed) && !menuDisabled ? c.surface2 : "transparent",
+            opacity: menuDisabled ? 0.45 : 1,
+          })}
+        >
+          <Icon name="ChevronDown" size={12} color={c.foregroundMuted} />
+        </Pressable>
+      </View>
+
+      {menuOpen ? (
+        <RNModal transparent visible animationType="none" onRequestClose={() => setMenuOpen(false)} statusBarTranslucent>
+          <View style={{ flex: 1 }}>
+            <Pressable
+              accessibilityLabel="Close menu"
+              onPress={() => setMenuOpen(false)}
+              style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0 }}
+            />
+            <View
+              style={{
+                position: "absolute",
+                top,
+                left,
+                width: menuWidth,
+                backgroundColor: c.surface1,
+                borderColor: c.border,
+                borderWidth: 1,
+                borderRadius: 10,
+                padding: 4,
+                elevation: 24,
+                shadowColor: "#000",
+                shadowOpacity: 0.25,
+                shadowRadius: 14,
+                shadowOffset: { width: 0, height: 6 },
+              }}
+            >
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={menuItem.label}
+                onPress={() => { setMenuOpen(false); menuItem.onPress(); }}
+                style={({ pressed }) => ({
+                  flexDirection: "row",
+                  alignItems: "flex-start",
+                  gap: 8,
+                  paddingHorizontal: 10,
+                  paddingVertical: 8,
+                  borderRadius: 7,
+                  backgroundColor: pressed ? c.surface2 : "transparent",
+                })}
+              >
+                <View style={{ paddingTop: 2 }}>
+                  <Icon name={menuItem.icon} size={13} color={c.foregroundMuted} />
+                </View>
+                <View style={{ flex: 1, gap: 2 }}>
+                  <Text style={{ color: c.foreground, fontSize: 12, fontWeight: "600" }} numberOfLines={1}>
+                    {menuItem.label}
+                  </Text>
+                  <Text style={{ color: c.foregroundMuted, fontSize: 11 }} numberOfLines={1}>
+                    {menuItem.hint}
+                  </Text>
+                </View>
+              </Pressable>
+            </View>
+          </View>
+        </RNModal>
+      ) : null}
+    </>
+  );
+}
+
 export function DevboxHealthTab({ theme, host, layout }: TabProps) {
   const c = theme.colors;
   const compact = layout.compact;
@@ -117,7 +285,7 @@ export function DevboxHealthTab({ theme, host, layout }: TabProps) {
 
   const [sleepingInst, setSleepingInst] = useState<string | null>(null);
   const [confirmPurge, setConfirmPurge] = useState(false);
-  const [confirmRebuildAll, setConfirmRebuildAll] = useState(false);
+  const [confirmAction, setConfirmAction] = useState<{ scope: RebuildScope; mode: RebuildMode } | null>(null);
   const [confirmReboot, setConfirmReboot] = useState(false);
   const [dismissedRebuildAt, setDismissedRebuildAt] = useState<string | null>(null);
   const watchedRebuildRef = useRef<string | null>(null);
@@ -170,11 +338,15 @@ export function DevboxHealthTab({ theme, host, layout }: TabProps) {
     watchedRebuildRef.current = null;
     void queryClient.invalidateQueries({ queryKey: ["devbox-sandbox-status", host.id] });
     if (rebuildAll.status === "succeeded") {
-      toast.show(`Rebuilt ${rebuildAll.completed} workspace${rebuildAll.completed === 1 ? "" : "s"} (sleeping)`, { variant: "success" });
+      const verb = rebuildAll.mode === "rebuild" ? "Rebuilt" : "Updated";
+      const noun = rebuildAll.scope === "bots"
+        ? (rebuildAll.completed === 1 ? "bot" : "bots")
+        : (rebuildAll.completed === 1 ? "workspace" : "workspaces");
+      toast.show(`${verb} ${rebuildAll.completed} ${noun}`, { variant: "success" });
     } else if (rebuildAll.status === "failed") {
-      toast.error(`Rebuild finished with ${rebuildAll.failed.length} error${rebuildAll.failed.length === 1 ? "" : "s"}`);
+      toast.error(`${rebuildAll.mode === "rebuild" ? "Rebuild" : "Update"} finished with ${rebuildAll.failed.length} error${rebuildAll.failed.length === 1 ? "" : "s"}`);
     }
-  }, [rebuildAll?.status, rebuildAll?.startedAt, rebuildAll?.completed, rebuildAll?.failed.length, host.id, queryClient, toast]);
+  }, [rebuildAll?.status, rebuildAll?.scope, rebuildAll?.mode, rebuildAll?.startedAt, rebuildAll?.completed, rebuildAll?.failed.length, host.id, queryClient, toast]);
 
   useEffect(() => {
     if (!purgeState || !purgeState.startedAt) return;
@@ -225,15 +397,30 @@ export function DevboxHealthTab({ theme, host, layout }: TabProps) {
   });
 
   const rebuildAllMut = useMutation({
-    mutationFn: () => rebuildOutdated({}),
-    onSuccess: (state) => {
-      setConfirmRebuildAll(false);
+    mutationFn: (req: { scope: RebuildScope; mode: RebuildMode }) => rebuildOutdated(req),
+    onSuccess: (state, req) => {
+      setConfirmAction(null);
       setDismissedRebuildAt(null);
+      const effectiveScope = state.scope ?? req.scope;
+      const effectiveMode = state.mode ?? req.mode;
+      const isBots = effectiveScope === "bots";
+      const isRebuild = effectiveMode === "rebuild";
       if (state.status === "running" && state.startedAt) {
         watchedRebuildRef.current = state.startedAt;
-        toast.show(`Rebuilding ${state.total} outdated workspace${state.total === 1 ? "" : "s"}…`, { variant: "info" });
+        const noun = isBots ? (state.total === 1 ? "bot" : "bots") : (state.total === 1 ? "workspace" : "workspaces");
+        toast.show(
+          isRebuild
+            ? `Rebuilding ${state.total} ${noun}…`
+            : `Updating ${state.total} outdated ${noun}…`,
+          { variant: "info" },
+        );
       } else if (state.status === "idle") {
-        toast.show("All workspaces are already up to date", { variant: "info" });
+        toast.show(
+          isRebuild
+            ? (isBots ? "No active bots to rebuild" : "No active workspaces to rebuild")
+            : (isBots ? "All bots are already up to date" : "All workspaces are already up to date"),
+          { variant: "info" },
+        );
       }
       void queryClient.invalidateQueries({ queryKey: healthKey });
     },
@@ -254,7 +441,7 @@ export function DevboxHealthTab({ theme, host, layout }: TabProps) {
     mutationFn: () => rebootHost({}),
     onSuccess: () => {
       setConfirmReboot(false);
-      toast.show("Devbox is rebooting — Paseo will reconnect shortly", { variant: "info" });
+      toast.show("Devbox is rebooting. Paseo will reconnect shortly.", { variant: "info" });
     },
     onError: (err) => toast.error(errMsg(err)),
   });
@@ -271,7 +458,17 @@ export function DevboxHealthTab({ theme, host, layout }: TabProps) {
   const imageBuiltRel = formatRelativeIso(data?.imageBuiltAt);
   const hasBrokers = data?.sockets && (data.sockets.gitBroker !== null || data.sockets.vibeKeyring !== null);
   const isBatchRebuilding = rebuildAll?.status === "running";
+  const isRebuildingBots = isBatchRebuilding && rebuildAll?.scope === "bots";
+  const isRebuildingAll = isBatchRebuilding && rebuildAll?.scope !== "bots";
   const isPurging = purgeState?.status === "running";
+  const confirmIsBots = confirmAction?.scope === "bots";
+  const confirmIsRebuild = confirmAction?.mode === "rebuild";
+  const confirmLabels = !confirmAction
+    ? []
+    : confirmIsBots
+      ? (confirmIsRebuild ? (data?.botLabels ?? []) : (data?.outdatedBotLabels ?? []))
+      : (confirmIsRebuild ? (data?.activeLabels ?? []) : (data?.outdatedLabels ?? []));
+  const confirmCount = confirmLabels.length;
 
   return (
     <ScrollView
@@ -429,16 +626,50 @@ export function DevboxHealthTab({ theme, host, layout }: TabProps) {
                   <TagPill c={c} label={`${data.workspaces.archived} archived`} />
                 </View>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                  {data.workspaces.outdated > 0 || isBatchRebuilding ? (
-                    <PillButton
+                  {data.botLabels.length > 0 || isRebuildingBots ? (
+                    <SplitActionButton
+                      c={c}
+                      icon="Bot"
+                      iconTint={data.outdatedBotLabels.length > 0 || isRebuildingBots ? c.statusWarning : c.foregroundMuted}
+                      label={
+                        isRebuildingBots
+                          ? `${rebuildAll?.mode === "rebuild" ? "Rebuilding" : "Updating"} bots ${rebuildAll?.completed ?? 0}/${rebuildAll?.total ?? 0}…`
+                          : data.outdatedBotLabels.length > 0
+                            ? `Update bots (${data.outdatedBotLabels.length})`
+                            : "Update bots"
+                      }
+                      primaryDisabled={data.outdatedBotLabels.length === 0 || isBatchRebuilding || isPurging || rebuildAllMut.isPending}
+                      menuDisabled={data.botLabels.length === 0 || isBatchRebuilding || isPurging || rebuildAllMut.isPending}
+                      onPress={() => setConfirmAction({ scope: "bots", mode: "update" })}
+                      menuItem={{
+                        icon: "RefreshCw",
+                        label: `Rebuild bots (${data.botLabels.length})`,
+                        hint: "All active bots, latest image",
+                        onPress: () => setConfirmAction({ scope: "bots", mode: "rebuild" }),
+                      }}
+                    />
+                  ) : null}
+                  {data.activeLabels.length > 0 || isRebuildingAll ? (
+                    <SplitActionButton
                       c={c}
                       icon="RefreshCw"
-                      label={isBatchRebuilding ? `Rebuilding ${rebuildAll.completed}/${rebuildAll.total}…` : `Rebuild all (${data.workspaces.outdated})`}
-                      variant="surface"
-                      size="xs"
-                      iconTint={c.statusWarning}
-                      disabled={isBatchRebuilding || rebuildAllMut.isPending}
-                      onPress={() => setConfirmRebuildAll(true)}
+                      iconTint={data.outdatedLabels.length > 0 || isRebuildingAll ? c.statusWarning : c.foregroundMuted}
+                      label={
+                        isRebuildingAll
+                          ? `${rebuildAll?.mode === "rebuild" ? "Rebuilding" : "Updating"} ${rebuildAll?.completed ?? 0}/${rebuildAll?.total ?? 0}…`
+                          : data.outdatedLabels.length > 0
+                            ? `Update all (${data.outdatedLabels.length})`
+                            : "Update all"
+                      }
+                      primaryDisabled={data.outdatedLabels.length === 0 || isBatchRebuilding || isPurging || rebuildAllMut.isPending}
+                      menuDisabled={data.activeLabels.length === 0 || isBatchRebuilding || isPurging || rebuildAllMut.isPending}
+                      onPress={() => setConfirmAction({ scope: "all", mode: "update" })}
+                      menuItem={{
+                        icon: "RefreshCw",
+                        label: `Rebuild all (${data.activeLabels.length})`,
+                        hint: "All active workspaces, latest image",
+                        onPress: () => setConfirmAction({ scope: "all", mode: "rebuild" }),
+                      }}
                     />
                   ) : null}
                   {data.workspaces.archived > 0 || isPurging ? (
@@ -460,14 +691,14 @@ export function DevboxHealthTab({ theme, host, layout }: TabProps) {
                 <View style={[cardStyle(c, c.statusWarning), { flexDirection: "row", alignItems: "center", gap: 8 }]}>
                   <Icon name="RefreshCw" size={14} color={c.statusWarning} />
                   <Text style={{ color: c.foreground, fontSize: 12, flex: 1 }}>
-                    Rebuilding outdated workspaces ({rebuildAll.completed}/{rebuildAll.total}){(rebuildAll.currentLabel || rebuildAll.current) ? ` · ${rebuildAll.currentLabel || rebuildAll.current}` : ""}…
+                    {rebuildAll.mode === "rebuild" ? "Rebuilding" : "Updating outdated"} {rebuildAll.scope === "bots" ? "bots" : "workspaces"} ({rebuildAll.completed}/{rebuildAll.total}){(rebuildAll.currentLabel || rebuildAll.current) ? ` · ${rebuildAll.currentLabel || rebuildAll.current}` : ""}…
                   </Text>
                 </View>
               ) : rebuildAll && rebuildAll.status === "failed" && rebuildAll.failed.length > 0 && dismissedRebuildAt !== (rebuildAll.finishedAt ?? rebuildAll.startedAt ?? "failed") ? (
                 <View style={[cardStyle(c, c.statusDanger), { gap: 6 }]}>
                   <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                     <Text style={{ color: c.statusDanger, fontSize: 12, fontWeight: "600", flex: 1 }}>
-                      Last batch rebuild: {rebuildAll.completed - rebuildAll.failed.length}/{rebuildAll.total} succeeded, {rebuildAll.failed.length} failed
+                      Last {rebuildAll.scope === "bots" ? "bot" : "batch"} {rebuildAll.mode === "rebuild" ? "rebuild" : "update"}: {rebuildAll.completed - rebuildAll.failed.length}/{rebuildAll.total} succeeded, {rebuildAll.failed.length} failed
                     </Text>
                     <PillButton
                       c={c}
@@ -619,32 +850,48 @@ export function DevboxHealthTab({ theme, host, layout }: TabProps) {
       )}
 
       <Modal
-        title={`Rebuild ${data?.workspaces?.outdated ?? 0} outdated workspace${(data?.workspaces?.outdated ?? 0) === 1 ? "" : "s"}`}
-        open={confirmRebuildAll}
-        onOpenChange={(next) => { if (!rebuildAllMut.isPending && !next) setConfirmRebuildAll(false); }}
+        title={`${confirmIsRebuild ? "Rebuild" : "Update"} ${confirmCount} ${confirmIsRebuild ? "active" : "outdated"} ${confirmIsBots ? (confirmCount === 1 ? "bot" : "bots") : (confirmCount === 1 ? "workspace" : "workspaces")}`}
+        open={confirmAction !== null}
+        onOpenChange={(next) => { if (!rebuildAllMut.isPending && !next) setConfirmAction(null); }}
       >
         <Modal.Content>
           <View style={{ gap: 14 }}>
             <Text style={{ color: c.foregroundMuted, fontSize: 13, lineHeight: 19 }}>
-              {"Running workspaces (including Bots) will be stopped and left sleeping until next use.\nFiles, packages, and apps installed inside microVMs outside /workspace (OS packages, Docker state, open terminals, port forwards) will be lost; /workspace and agent sessions are preserved."}
+              {confirmIsBots
+                ? "Files and packages outside /workspace will be lost.\nYour /workspace files and sessions are kept."
+                : "Files, apps, and Docker outside /workspace will be lost.\nYour /workspace files and agent sessions are kept."}
             </Text>
-            {data && data.outdatedLabels.length > 0 ? (
+            {confirmLabels.length > 0 ? (
               <View style={[cardStyle(c), { gap: 4 }]}>
-                {data.outdatedLabels.slice(0, 8).map((lbl, idx) => (
+                {confirmLabels.slice(0, 8).map((lbl, idx) => (
                   <Text key={`${lbl}-${idx}`} style={{ color: c.foreground, fontSize: 12 }} numberOfLines={1}>
                     • {lbl}
                   </Text>
                 ))}
-                {data.outdatedLabels.length > 8 ? (
+                {confirmLabels.length > 8 ? (
                   <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>
-                    +{data.outdatedLabels.length - 8} more
+                    +{confirmLabels.length - 8} more
                   </Text>
                 ) : null}
               </View>
             ) : null}
             <View style={{ flexDirection: "row", gap: 10 }}>
-              <PillButton c={c} label="Cancel" variant="secondary" size="md" flex disabled={rebuildAllMut.isPending} onPress={() => setConfirmRebuildAll(false)} />
-              <PillButton c={c} label={rebuildAllMut.isPending ? "Starting…" : "Rebuild all"} variant="primary" size="md" flex disabled={rebuildAllMut.isPending} onPress={() => rebuildAllMut.mutate()} />
+              <PillButton c={c} label="Cancel" variant="secondary" size="md" flex disabled={rebuildAllMut.isPending} onPress={() => setConfirmAction(null)} />
+              <PillButton
+                c={c}
+                label={
+                  rebuildAllMut.isPending
+                    ? "Starting…"
+                    : confirmIsBots
+                      ? (confirmIsRebuild ? "Rebuild bots" : "Update bots")
+                      : (confirmIsRebuild ? "Rebuild all" : "Update all")
+                }
+                variant="primary"
+                size="md"
+                flex
+                disabled={rebuildAllMut.isPending || isBatchRebuilding || isPurging || confirmCount === 0}
+                onPress={() => { if (confirmAction) rebuildAllMut.mutate(confirmAction); }}
+              />
             </View>
           </View>
         </Modal.Content>
@@ -662,7 +909,7 @@ export function DevboxHealthTab({ theme, host, layout }: TabProps) {
             </Text>
             <View style={{ flexDirection: "row", gap: 10 }}>
               <PillButton c={c} label="Cancel" variant="secondary" size="md" flex disabled={purgeMut.isPending} onPress={() => setConfirmPurge(false)} />
-              <PillButton c={c} label={purgeMut.isPending ? "Purging…" : "Purge archives"} variant="danger" size="md" flex disabled={purgeMut.isPending} onPress={() => purgeMut.mutate()} />
+              <PillButton c={c} label={purgeMut.isPending ? "Purging…" : "Purge archives"} variant="danger" size="md" flex disabled={purgeMut.isPending || isPurging || isBatchRebuilding || (data?.workspaces?.archived ?? 0) === 0} onPress={() => purgeMut.mutate()} />
             </View>
           </View>
         </Modal.Content>

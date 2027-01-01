@@ -683,10 +683,12 @@
     - client/devbox-secrets.tsx
     - client/devbox-agents.tsx
     - client/devbox-health.tsx
+    - client/devbox-settings.tsx
     - client/devbox-screen.tsx
     - server/ollama-usage.ts
     - server/agents.ts
     - server/health.ts
+    - server/settings.ts
     - shared/projects.ts
     - shared/git.ts
     - shared/lan.ts
@@ -695,6 +697,7 @@
     - shared/secrets.ts
     - shared/agents.ts
     - shared/health.ts
+    - shared/settings.ts
     - index.client.tsx
     - index.server.ts
   notify: Reload paseo-msb plugin

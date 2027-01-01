@@ -11,6 +11,7 @@ import { z } from "zod";
 import { readLivePiModelAliases, registerAgentsAndGateway } from "./server/agents";
 import { RUNTIME_CONFIG } from "./server/config";
 import { registerHealth } from "./server/health";
+import { registerSettings } from "./server/settings";
 import { registerOllamaUsageSource } from "./server/ollama-usage";
 import { WORKER_MEMORY_DEFAULT_GB, WORKER_MEMORY_PRESETS_GB } from "./shared/config";
 import { branchNameFromRef, sanitizeBranchName } from "./shared/git";
@@ -767,7 +768,7 @@ const sandboxMeta = (record: SandboxRecord) => ({
 const formatMemGb = (mb: number | undefined): string =>
   mb ? `${Math.round(mb / 1024)}G` : `${WORKER_MEMORY_DEFAULT_GB}G`;
 const memoryCliArgs = (gb: number | undefined): string[] =>
-  gb && gb !== WORKER_MEMORY_DEFAULT_GB ? ["--memory-gb", String(gb)] : [];
+  gb ? ["--memory-gb", String(gb)] : [];
 
 function parseOptionalMemoryGb(raw: unknown): number | undefined {
   if (raw === undefined || raw === null || raw === "") return undefined;
@@ -2130,6 +2131,13 @@ export default function contribute(server: PluginServerContext) {
       gatewayEnabled: RUNTIME_CONFIG.gatewayEnabled,
       ollamaEnabled: RUNTIME_CONFIG.ollamaUsageEnabled,
       runHelper,
+    }),
+    registerSettings(server, {
+      paseoUserHome: RUNTIME_CONFIG.paseoUserHome,
+      gatewayEnabled: RUNTIME_CONFIG.gatewayEnabled,
+      gatewayHelperBin: RUNTIME_CONFIG.gatewayHelperBin,
+      runHelper,
+      runHelperWithStdin,
     }),
   );
 

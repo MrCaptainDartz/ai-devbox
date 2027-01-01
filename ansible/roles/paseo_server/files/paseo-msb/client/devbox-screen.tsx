@@ -7,8 +7,9 @@ import { DevboxForgesTab } from "./devbox-forges";
 import { DevboxHealthTab } from "./devbox-health";
 import { DevboxProjectsTab } from "./devbox-projects";
 import { DevboxSecretsTab } from "./devbox-secrets";
+import { DevboxSettingsTab } from "./devbox-settings";
 
-type DevboxTab = "projects" | "forges" | "secrets" | "agents" | "health";
+type DevboxTab = "projects" | "forges" | "secrets" | "agents" | "health" | "settings";
 
 const DEVBOX_TABS: readonly { id: DevboxTab; label: string; icon: string }[] = [
   { id: "projects", label: "Projects", icon: "FolderGit2" },
@@ -16,6 +17,7 @@ const DEVBOX_TABS: readonly { id: DevboxTab; label: string; icon: string }[] = [
   { id: "secrets", label: "Secrets", icon: "KeyRound" },
   { id: "agents", label: "Agents", icon: "Bot" },
   { id: "health", label: "Health", icon: "Activity" },
+  { id: "settings", label: "Settings", icon: "Settings" },
 ];
 
 export function DevboxSidebarItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
@@ -88,8 +90,10 @@ export function DevboxScreen({ theme, host, layout }: PluginScreenProps) {
         <DevboxSecretsTab theme={theme} host={host} layout={layout} />
       ) : activeTab === "agents" ? (
         <DevboxAgentsTab theme={theme} host={host} layout={layout} />
-      ) : (
+      ) : activeTab === "health" ? (
         <DevboxHealthTab theme={theme} host={host} layout={layout} />
+      ) : (
+        <DevboxSettingsTab theme={theme} host={host} layout={layout} />
       )}
     </View>
   );

@@ -15,6 +15,11 @@ MSB_HOME={{ devbox_msb_home | quote }}
 PROJECTS_ROOT={{ paseo_server_repos_root | default('/home/' ~ dev_name ~ '/projects') | quote }}
 IMPORTS_DIR="$ROOT/_imports"
 LOCK_FILE="$ROOT/.lock"
+SETTINGS_FILE="$ROOT/settings.json"
+SETTINGS_LOCK="$ROOT/.settings.lock"
+DEFAULT_GIT_USER_NAME={{ (devbox_git_user_name | default('Devbox Agent', true)) | quote }}
+DEFAULT_GIT_USER_EMAIL={{ (devbox_git_user_email | default('devbox-agent@local', true)) | quote }}
+DEFAULT_IDLE_STOP_MIN={{ (devbox_workspace_idle_stop_minutes | default(30, true)) | int }}
 SSH_HOST={{ devbox_workspace_ssh_host | quote }}
 BASE={{ devbox_workspace_ssh_port_base }}
 SPAN={{ devbox_workspace_ssh_port_span }}
@@ -24,7 +29,7 @@ ROOT_DISK_GB={{ devbox_workspace_root_disk_gb | int }}
 DOCKER_GB={{ devbox_workspace_docker_disk_gb | int }}
 CPUS={{ devbox_workspace_cpus | int }}
 BOT_CPUS={{ devbox_workspace_bot_cpus | int }}
-MEMORY_MB={{ devbox_workspace_memory_mb | int }}
+MEMORY_MB={{ (devbox_workspace_memory_mb | default(4096, true)) | int }}
 BOT_MEMORY_MB={{ devbox_workspace_bot_memory_mb | int }}
 MIN_FREE_DISK_GB={{ devbox_workspace_min_free_disk_gb | int }}
 MIN_FREE_MEM_MB={{ devbox_workspace_min_free_mem_mb | int }}
@@ -816,6 +821,15 @@ restore_guest_sessions() {
   return 1
 }
 
+# Read a single field from the dynamic settings file (falls back cleanly when absent).
+read_setting() {
+  local expr="$1" fallback="$2" val=""
+  if [ -r "$SETTINGS_FILE" ]; then
+    val="$(jq -r "($expr) // empty" "$SETTINGS_FILE" 2>/dev/null || true)"
+  fi
+  [ -n "$val" ] && printf '%s' "$val" || printf '%s' "$fallback"
+}
+
 # Validate/clamp requested memory (GiB) or return the clamped current/default memory in MiB.
 resolve_memory_mb() {
   local mode="$1" mem_gb_arg="$2" cur_mb="${3:-}"
@@ -835,7 +849,12 @@ resolve_memory_mb() {
     mem_mb=$(( mem_gb_arg * 1024 ))
   else
     mem_mb="$MEMORY_MB"
-    [[ "$cur_mb" =~ ^[0-9]+$ ]] && [ "$cur_mb" -gt 0 ] && mem_mb="$cur_mb"
+    if [[ "$cur_mb" =~ ^[0-9]+$ ]] && [ "$cur_mb" -gt 0 ]; then
+      mem_mb="$cur_mb"
+    else
+      local dyn_gb; dyn_gb="$(read_setting '.defaultMemoryGb | select(type == "number") | floor' '')"
+      [[ "$dyn_gb" =~ ^[1-9][0-9]{0,3}$ ]] && [ "$dyn_gb" -ge 2 ] && mem_mb=$(( dyn_gb * 1024 ))
+    fi
     [ "$mem_mb" -gt $(( max_gb * 1024 )) ] && mem_mb=$(( max_gb * 1024 ))
   fi
   printf '%s' "$mem_mb"
@@ -1187,9 +1206,12 @@ cmd_create() {
   fi
 
   if { [ "$mode" = "worker" ] || [ "$mode" = "full" ]; } && [ "$scratch" = 0 ]; then
+    local git_name git_email
+    git_name="$(read_setting '.gitUserName | select(type == "string")' "$DEFAULT_GIT_USER_NAME")"
+    git_email="$(read_setting '.gitUserEmail | select(type == "string")' "$DEFAULT_GIT_USER_EMAIL")"
     safe_git -C "$clone" config core.hooksPath /nonexistent-hooks
-    safe_git -C "$clone" config user.name {{ devbox_git_user_name | quote }}
-    safe_git -C "$clone" config user.email {{ devbox_git_user_email | quote }}
+    safe_git -C "$clone" config user.name "$git_name"
+    safe_git -C "$clone" config user.email "$git_email"
   fi
 
   local -a img_meta=()
@@ -2962,6 +2984,138 @@ print(json.dumps({
 PY
 }
 
+cmd_settings() {
+  local sub="${1:-}"; [ -n "$sub" ] || usage; shift
+  [ "$#" -eq 0 ] || usage
+  local host_gb max_gb def_mem_gb
+  host_gb="$(host_mem_gb)"
+  max_gb=$(( host_gb > 4 ? host_gb - 2 : 2 ))
+  def_mem_gb=$(( (MEMORY_MB + 512) / 1024 ))
+  [ "$def_mem_gb" -lt 2 ] && def_mem_gb=2
+  [ "$def_mem_gb" -gt "$max_gb" ] && def_mem_gb="$max_gb"
+
+  mkdir -p "$ROOT"
+  exec 8>"$SETTINGS_LOCK"; flock 8
+  local py_script
+  read -r -d '' py_script <<'PY' || true
+import json, os, re, sys, tempfile
+
+action, path, def_name, def_email, def_idle_s, def_mem_s, max_gb_s = sys.argv[1:8]
+defaults = {
+    "gitUserName": def_name or "Devbox Agent",
+    "gitUserEmail": def_email or "devbox-agent@local",
+    "idleStopMinutes": max(0, min(1440, int(def_idle_s))),
+    "defaultMemoryGb": max(2, min(int(max_gb_s), int(def_mem_s))),
+}
+max_gb = int(max_gb_s)
+
+def die(msg: str) -> None:
+    sys.stderr.write(f"devbox-workspace: {msg}\n")
+    sys.exit(2)
+
+stored = {}
+if os.path.isfile(path):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        if isinstance(raw, dict):
+            stored = raw
+    except Exception:
+        stored = {}
+
+def merged(src: dict) -> dict:
+    out = dict(defaults)
+    if isinstance(src.get("gitUserName"), str) and src["gitUserName"].strip():
+        out["gitUserName"] = src["gitUserName"].strip()
+    if isinstance(src.get("gitUserEmail"), str) and src["gitUserEmail"].strip():
+        out["gitUserEmail"] = src["gitUserEmail"].strip()
+    if isinstance(src.get("idleStopMinutes"), int) and not isinstance(src.get("idleStopMinutes"), bool):
+        v = src["idleStopMinutes"]
+        if v == 0 or (5 <= v <= 1440):
+            out["idleStopMinutes"] = v
+    if isinstance(src.get("defaultMemoryGb"), int) and not isinstance(src.get("defaultMemoryGb"), bool):
+        out["defaultMemoryGb"] = max(2, min(max_gb, src["defaultMemoryGb"]))
+    return out
+
+if action == "get":
+    print(json.dumps(merged(stored)))
+    sys.exit(0)
+
+if action != "set":
+    die(f"unknown settings subcommand '{action}'")
+
+raw_in = sys.stdin.buffer.read(4097)
+if len(raw_in) > 4096:
+    die("settings payload exceeds 4 KiB")
+try:
+    patch = json.loads(raw_in.decode("utf-8", errors="strict"))
+except Exception as exc:
+    die(f"invalid JSON payload: {exc}")
+if not isinstance(patch, dict):
+    die("settings payload must be a JSON object")
+
+allowed = {"gitUserName", "gitUserEmail", "idleStopMinutes", "defaultMemoryGb"}
+unknown = set(patch) - allowed
+if unknown:
+    die(f"unknown setting(s): {', '.join(sorted(unknown))}")
+
+cur = merged(stored)
+nxt = dict(cur)
+
+if "gitUserName" in patch:
+    v = patch["gitUserName"]
+    if not isinstance(v, str):
+        die("gitUserName must be a string")
+    v = v.strip()
+    if not v or len(v) > 80 or any(ord(c) < 0x20 or ord(c) == 0x7f for c in v):
+        die("gitUserName must be 1..80 printable characters")
+    nxt["gitUserName"] = v
+
+if "gitUserEmail" in patch:
+    v = patch["gitUserEmail"]
+    if not isinstance(v, str):
+        die("gitUserEmail must be a string")
+    v = v.strip()
+    if not v or len(v) > 120 or "@" not in v or re.search(r"[\s\x00-\x1f\x7f]", v):
+        die("gitUserEmail must be a valid email address without whitespace")
+    nxt["gitUserEmail"] = v
+
+if "idleStopMinutes" in patch:
+    v = patch["idleStopMinutes"]
+    if isinstance(v, bool) or not isinstance(v, int) or (v != 0 and not (5 <= v <= 1440)):
+        die("idleStopMinutes must be 0 (disabled) or between 5 and 1440")
+    nxt["idleStopMinutes"] = v
+
+if "defaultMemoryGb" in patch:
+    v = patch["defaultMemoryGb"]
+    if isinstance(v, bool) or not isinstance(v, int) or not (2 <= v <= max_gb):
+        die(f"defaultMemoryGb must be an integer between 2 and {max_gb}")
+    nxt["defaultMemoryGb"] = v
+
+changed = (nxt != cur) or (not os.path.isfile(path))
+if changed:
+    fd, tmp = tempfile.mkstemp(prefix=".settings.tmp.", dir=os.path.dirname(path))
+    try:
+        os.fchmod(fd, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(nxt, fh, indent=2)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try: os.unlink(tmp)
+        except OSError: pass
+        raise
+
+print(json.dumps({"changed": changed, "settings": nxt}))
+PY
+  local rc=0
+  python3 -c "$py_script" "$sub" "$SETTINGS_FILE" "$DEFAULT_GIT_USER_NAME" "$DEFAULT_GIT_USER_EMAIL" "$DEFAULT_IDLE_STOP_MIN" "$def_mem_gb" "$max_gb" 8>&- || rc=$?
+  exec 8>&-
+  [ "$rc" -eq 0 ] || exit "$rc"
+}
+
 cmd_exec() {
   local instance="${1:-}"; shift || usage
   instance_ok "$instance" || die "instance must match [a-z0-9][a-z0-9-]*" 2
@@ -2993,6 +3147,7 @@ case "${1:-}" in
   prune)          shift; cmd_prune "$@" ;;
   doctor)         cmd_doctor ;;
   diag)           shift; cmd_diag "$@" ;;
+  settings)       shift; cmd_settings "$@" ;;
   exec)           shift; cmd_exec "$@" ;;
   serve)
     instance="${2:-}"; [ -n "$instance" ] || usage

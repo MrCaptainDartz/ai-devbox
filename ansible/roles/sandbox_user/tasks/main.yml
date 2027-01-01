@@ -81,7 +81,9 @@
         {{ sandbox_user_helper }} prune, \
         {{ sandbox_user_helper }} prune --apply, \
         {{ sandbox_user_helper }} doctor, \
-        {{ sandbox_user_helper }} diag
+        {{ sandbox_user_helper }} diag, \
+        {{ sandbox_user_helper }} settings get, \
+        {{ sandbox_user_helper }} settings set
     dest: /etc/sudoers.d/devbox-workspace
     owner: root
     group: root

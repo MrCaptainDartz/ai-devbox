@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 CONFIG_DIR = {{ inference_gateway_config_dir | to_json }}
 MODELS_FILE = os.path.join(CONFIG_DIR, "models.json")
+SETTINGS_FILE = os.path.join(CONFIG_DIR, "settings.json")
 KEYS_DIR = os.path.join(CONFIG_DIR, "keys")
 ALLOWED_LAN_FILE = os.path.join(CONFIG_DIR, "allowed-lan-bases.json")
 CONFIG_YAML = {{ inference_gateway_config_file | to_json }}
@@ -43,6 +44,7 @@ MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,191}$")
 PROVIDER_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 API_BASE_RE = re.compile(r"^https?://[A-Za-z0-9._:/-]+$")
 DEFAULT_THINKING_MAP = {"off": "none", "minimal": None, "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"}
+VALID_THINKING_LEVELS = tuple(DEFAULT_THINKING_MAP.keys())
 CLOUD_META_IPS = {ipaddress.ip_address("100.100.100.200"), ipaddress.ip_address("192.0.0.192"), ipaddress.ip_address("fd00:ec2::254")}
 CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 MAX_MODELS, MAX_KEY_BYTES, MAX_STDIN_BYTES = 64, 8192, 65536
@@ -426,7 +428,22 @@ def build_pi_models_doc(models: list[dict], base_url: str) -> dict:
     }
 
 
-def build_pi_settings_doc(models: list[dict], packages: list[str], include_default: bool) -> dict:
+def load_settings() -> dict:
+    out = {"defaultThinkingLevel": "max"}
+    if not os.path.isfile(SETTINGS_FILE):
+        return out
+    try:
+        with open(SETTINGS_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict) and data.get("defaultThinkingLevel") in VALID_THINKING_LEVELS:
+            out["defaultThinkingLevel"] = data["defaultThinkingLevel"]
+    except Exception:
+        pass
+    return out
+
+
+def build_pi_settings_doc(models: list[dict], packages: list[str], include_default: bool, settings: dict | None = None) -> dict:
+    st = settings if settings is not None else load_settings()
     overrides = {}
     for m in models:
         reserve, keep = effective_compaction(m)
@@ -437,7 +454,7 @@ def build_pi_settings_doc(models: list[dict], packages: list[str], include_defau
         compaction["modelOverrides"] = overrides
     cfg: dict = {
         "defaultProvider": "devbox",
-        "defaultThinkingLevel": "max",
+        "defaultThinkingLevel": st["defaultThinkingLevel"],
         "enabledModels": ["devbox/*"],
         "enableInstallTelemetry": False,
         "quietStartup": "header",
@@ -770,6 +787,42 @@ def cmd_upsert(no_restart: bool) -> None:
     with_lock(_run)
 
 
+def cmd_settings_get() -> None:
+    def _read():
+        st = load_settings()
+        print(json.dumps({"defaultThinkingLevel": st["defaultThinkingLevel"]}))
+    if os.path.isfile(LOCK_FILE):
+        with open(LOCK_FILE, "r", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_SH)
+            try:
+                _read()
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    else:
+        _read()
+
+
+def cmd_settings_set() -> None:
+    payload = parse_json_stdin()
+    lvl = payload.get("defaultThinkingLevel")
+    if not isinstance(lvl, str) or lvl not in VALID_THINKING_LEVELS:
+        die(f"defaultThinkingLevel must be one of: {', '.join(VALID_THINKING_LEVELS)}", 2)
+
+    def _run():
+        gw_gid, devbox_gid = ensure_dirs()
+        st = {"defaultThinkingLevel": lvl}
+        changed = atomic_write(SETTINGS_FILE, json.dumps(st, indent=2) + "\n", 0, gw_gid, 0o640)
+        models = load_models()
+        if PI_ENABLED:
+            changed |= atomic_write(
+                PI_SETTINGS_FILE,
+                json.dumps(build_pi_settings_doc(models, list(PI_SETTINGS_PACKAGES), include_default=False, settings=st), indent=2) + "\n",
+                0, devbox_gid, 0o640,
+            )
+        print(json.dumps({"changed": changed, "defaultThinkingLevel": lvl, "hostPi": host_pi_bundle(models)}))
+    with_lock(_run)
+
+
 def cmd_render(no_restart: bool) -> None:
     with_lock(lambda: print(json.dumps({"changed": sync_derived(load_models(), restart=not no_restart)})))
 
@@ -786,12 +839,16 @@ def main() -> None:
         cmd_rm(args[1])
     elif len(args) == 2 and args[0] == "update":
         cmd_update(args[1])
+    elif args == ["settings", "get"]:
+        cmd_settings_get()
+    elif args == ["settings", "set"]:
+        cmd_settings_set()
     elif args in (["upsert"], ["upsert", "--no-restart"]):
         cmd_upsert(len(args) == 2)
     elif args in (["render"], ["render", "--no-restart"]):
         cmd_render(len(args) == 2)
     else:
-        die("usage: devbox-gateway <list|add|rm <alias>|update <alias>|upsert [--no-restart]|render [--no-restart]>", 2)
+        die("usage: devbox-gateway <list|add|rm <alias>|update <alias>|settings <get|set>|upsert [--no-restart]|render [--no-restart]>", 2)
 
 
 if __name__ == "__main__":

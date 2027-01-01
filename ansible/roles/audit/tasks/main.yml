@@ -806,6 +806,11 @@
       printf '%s\n' "$out" | jq -e 'type == "array"' >/dev/null
       diag_out="$(sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} diag)"
       printf '%s\n' "$diag_out" | jq -e '(.msbDisk | type == "object") and (.sockets | type == "object") and (.workspaces | type == "object") and (.topRam | type == "array") and (.topDisk | type == "array") and (.secretViolations24h | type == "number")' >/dev/null
+      set_out="$(sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} settings get)"
+      printf '%s\n' "$set_out" | jq -e '(.gitUserName | type == "string") and (.gitUserEmail | type == "string") and (.idleStopMinutes | type == "number") and (.defaultMemoryGb | type == "number")' >/dev/null
+      rc=0
+      printf '{"idleStopMinutes":3}\n' | sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} settings set >/dev/null 2>&1 || rc=$?
+      [ "$rc" -eq 2 ] || { echo "expected rc=2 for invalid idleStopMinutes, got $rc" >&2; exit 1; }
       for bad_env in FORGE_TOKEN LD_PRELOAD PATH MSB_HOME; do
         rc=0
         printf 'x' | sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} \
@@ -830,6 +835,11 @@
       gw_out="$(sudo -n {{ inference_gateway_helper | default('/usr/local/sbin/devbox-gateway') | quote }} list)"
       printf '%s\n' "$gw_out" | jq -e '.models | type == "array"' >/dev/null
       printf '%s\n' "$gw_out" | jq -e '[.models[] | has("apiKey") or has("api_key")] | any | not' >/dev/null || { echo "devbox-gateway list leaked apiKey field" >&2; exit 1; }
+      gw_set="$(sudo -n {{ inference_gateway_helper | default('/usr/local/sbin/devbox-gateway') | quote }} settings get)"
+      printf '%s\n' "$gw_set" | jq -e '.defaultThinkingLevel | type == "string"' >/dev/null
+      rc=0
+      printf '{"defaultThinkingLevel":"invalid"}\n' | sudo -n {{ inference_gateway_helper | default('/usr/local/sbin/devbox-gateway') | quote }} settings set >/dev/null 2>&1 || rc=$?
+      [ "$rc" -eq 2 ] || { echo "expected rc=2 for invalid defaultThinkingLevel, got $rc" >&2; exit 1; }
       rc=0
       printf '{"alias":"audit-bad-gw","model":"openai/gpt-4o","apiBase":"https://127.0.0.1:8443/v1"}\n' \
         | sudo -n {{ inference_gateway_helper | default('/usr/local/sbin/devbox-gateway') | quote }} add >/dev/null 2>&1 || rc=$?

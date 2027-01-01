@@ -25,6 +25,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState, useCallback, type ReactNode } from "react";
 import { KeyboardAvoidingView, Linking, Modal as RNModal, Platform, Pressable, Text, useWindowDimensions, View } from "react-native";
 import { DevboxScreen, DevboxSidebarItem } from "./client/devbox-screen";
+import { settingsQueryKey } from "./client/devbox-settings";
+import { getSettingsRpc } from "./shared/settings";
 import { cardStyle, CompactSwitch, errMsg, PillButton, textInputStyle, useDevboxSecrets, type Colors } from "./client/ui";
 import { BOTS_PLUGIN_ROOTS, LAN_ENABLED, WORK_ROOT, WORKER_MEMORY_DEFAULT_GB, WORKER_MEMORY_PRESETS_GB } from "./shared/config";
 import { sanitizeBranchName } from "./shared/git";
@@ -936,10 +938,20 @@ function MemoryLimitField({ theme, layout, host }: PluginNewWorkspaceItemProps) 
   const isMobile = layout.compact || layout.platform !== "web";
   const { isImportedRepo } = useNewWorkspaceProjectInfo(host.id, nw.project?.id);
   const profile = resolveSelectedProfile(nw.project?.name, Boolean(nw.project), nw.metadata["paseo-msb.profile"], isImportedRepo);
+  const getSettings = useRpc(getSettingsRpc);
+  const settingsQuery = useQuery({
+    queryKey: settingsQueryKey(host.id),
+    queryFn: () => getSettings({}),
+    staleTime: 60_000,
+  });
+  const defaultMemGb =
+    settingsQuery.data && WORKER_MEMORY_PRESETS_GB.includes(settingsQuery.data.defaultMemoryGb)
+      ? settingsQuery.data.defaultMemoryGb
+      : WORKER_MEMORY_DEFAULT_GB;
   const raw = nw.metadata["paseo-msb.memoryGb"];
   const validRaw = typeof raw === "number" && WORKER_MEMORY_PRESETS_GB.includes(raw) ? raw : undefined;
-  const value = validRaw ?? WORKER_MEMORY_DEFAULT_GB;
-  const custom = value !== WORKER_MEMORY_DEFAULT_GB;
+  const value = validRaw ?? defaultMemGb;
+  const custom = value !== defaultMemGb;
   if (profile === "bot" || WORKER_MEMORY_PRESETS_GB.length <= 1) return null;
 
   const yellow = c.statusWarning ?? c.accent;
@@ -947,7 +959,7 @@ function MemoryLimitField({ theme, layout, host }: PluginNewWorkspaceItemProps) 
     if (saving) return;
     setSaving(true);
     try {
-      await nw.setMetadata({ "paseo-msb.memoryGb": gb === WORKER_MEMORY_DEFAULT_GB ? null : gb });
+      await nw.setMetadata({ "paseo-msb.memoryGb": gb === defaultMemGb ? null : gb });
       editor.close();
     } catch (err) {
       toast.error(errMsg(err));
@@ -983,13 +995,13 @@ function MemoryLimitField({ theme, layout, host }: PluginNewWorkspaceItemProps) 
         <AnchoredEditor c={c} title="MicroVM RAM" anchor={editor.anchor} sheet={isMobile} onClose={editor.dismiss}>
           {WORKER_MEMORY_PRESETS_GB.map((gb) => {
             const selected = gb === value;
-            const label = `${gb} GB${gb === WORKER_MEMORY_DEFAULT_GB ? " (default)" : ""}`;
+            const label = `${gb} GB${gb === defaultMemGb ? " (default)" : ""}`;
             return (
               <ChoiceRow
                 key={gb}
                 c={c}
                 icon="Cpu"
-                iconColor={gb !== WORKER_MEMORY_DEFAULT_GB && selected ? yellow : selected ? c.foreground : c.foregroundMuted}
+                iconColor={gb !== defaultMemGb && selected ? yellow : selected ? c.foreground : c.foregroundMuted}
                 label={label}
                 selected={selected}
                 disabled={saving}

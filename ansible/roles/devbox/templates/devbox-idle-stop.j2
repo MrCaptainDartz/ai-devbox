@@ -7,7 +7,14 @@ ROOT={{ devbox_workspace_root | quote }}
 SHARED_GROUP={{ devbox_shared_group | quote }}
 IMPORTS_DIR="$ROOT/_imports"
 LOCK_FILE="$ROOT/.lock"
-IDLE_SECONDS={{ ((devbox_workspace_idle_stop_minutes | default(30)) | int) * 60 }}
+SETTINGS_FILE="$ROOT/settings.json"
+DEFAULT_IDLE_MIN={{ (devbox_workspace_idle_stop_minutes | default(30, true)) | int }}
+IDLE_MIN="$DEFAULT_IDLE_MIN"
+if [ -r "$SETTINGS_FILE" ]; then
+  _dyn_idle="$(jq -r 'if (.idleStopMinutes | type) == "number" then (.idleStopMinutes | floor) else empty end' "$SETTINGS_FILE" 2>/dev/null || true)"
+  [[ "$_dyn_idle" =~ ^[0-9]+$ ]] && IDLE_MIN="$_dyn_idle"
+fi
+IDLE_SECONDS=$(( IDLE_MIN * 60 ))
 export MSB_LIBKRUNFW_PATH={{ devbox_msb_libkrunfw | quote }}
 export XDG_RUNTIME_DIR="/run/user/$(id -u)"
 unset DBUS_SESSION_BUS_ADDRESS

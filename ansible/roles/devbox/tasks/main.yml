@@ -429,6 +429,30 @@
     - item.stat.isreg | default(false)
   no_log: true
 
+- name: Seed or update kickstart workspace settings when explicitly declared in Ansible
+  vars:
+    _s_name: "{{ devbox_git_user_name | default('', true) | trim }}"
+    _s_email: "{{ devbox_git_user_email | default('', true) | trim }}"
+    _has_idle: "{{ (devbox_workspace_idle_stop_minutes is defined) and (devbox_workspace_idle_stop_minutes is not none) and ((devbox_workspace_idle_stop_minutes | string | trim) | length > 0) }}"
+    _has_mem: "{{ (devbox_workspace_memory_mb is defined) and (devbox_workspace_memory_mb is not none) and ((devbox_workspace_memory_mb | string | trim) | length > 0) }}"
+    _settings_patch: >-
+      {{ ({}
+          | combine({'gitUserName': _s_name} if (_s_name | length > 0) else {})
+          | combine({'gitUserEmail': _s_email} if (_s_email | length > 0) else {})
+          | combine({'idleStopMinutes': (devbox_workspace_idle_stop_minutes | int)} if (_has_idle | bool) else {})
+          | combine({'defaultMemoryGb': [(((devbox_workspace_memory_mb | int) + 512) // 1024), 2] | max} if (_has_mem | bool) else {})) }}
+  ansible.builtin.command:
+    argv:
+      - "{{ devbox_workspace_helper }}"
+      - settings
+      - set
+    stdin: "{{ _settings_patch | to_json }}"
+  become: true
+  become_user: "{{ devbox_msb_dev_name }}"
+  register: devbox_kickstart_settings
+  changed_when: (devbox_kickstart_settings.stdout | default('{}') | from_json).changed | default(false)
+  when: (_settings_patch | length) > 0
+
 - name: Create the user unit directory
   ansible.builtin.file:
     path: "{{ devbox_workspace_unit_dir }}"
@@ -482,12 +506,12 @@
   register: devbox_dev_uid
   changed_when: false
 
-- name: Enable or disable the idle worker auto-stop timer
+- name: Enable and start the idle worker auto-stop timer
   ansible.builtin.systemd_service:
     name: devbox-idle-stop.timer
     scope: user
-    enabled: "{{ (devbox_workspace_idle_stop_minutes | default(30) | int) > 0 }}"
-    state: "{{ 'started' if (devbox_workspace_idle_stop_minutes | default(30) | int) > 0 else 'stopped' }}"
+    enabled: true
+    state: started
     daemon_reload: "{{ (devbox_workspace_units.changed | default(false)) or (devbox_pi_bridge_unit.changed | default(false)) }}"
   become: true
   become_user: "{{ devbox_msb_dev_name }}"

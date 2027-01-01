@@ -81,11 +81,12 @@ git_broker_enabled: true
 # 2. Optional Kickstart (upsert-only; manage day-to-day in Paseo -> Devbox)
 # ==============================================================================
 
-# Initial workspace defaults (commented = keep UI settings; uncomment to upsert on Ansible run):
-devbox_git_user_name: "Devbox Agent"
-devbox_git_user_email: "devbox-agent@local"
-devbox_workspace_idle_stop_minutes: 30
+# Initial workspace & Pi defaults (commented = keep UI settings; uncomment to upsert on Ansible run):
+# devbox_git_user_name: "Devbox Agent"
+# devbox_git_user_email: "devbox-agent@local"
+# devbox_workspace_idle_stop_minutes: 30
 # devbox_workspace_memory_mb: 4096
+# pi_default_thinking_level: "max"  # off | minimal | low | medium | high | xhigh | max
 
 # Optional kickstart Gateway / Pi models (matches Paseo Devbox -> Agents form).
 # - source: "ollama" (Ollama Cloud model name) or "external" (provider/model + optional api_base / api_key).

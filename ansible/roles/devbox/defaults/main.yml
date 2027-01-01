@@ -24,7 +24,7 @@ devbox_workspace_unit_dir: "/home/{{ devbox_msb_dev_name }}/.config/systemd/user
 devbox_workspace_image: devbox/workspace:1
 devbox_workspace_cpus: "{{ [((ansible_facts['processor_vcpus'] | default(6)) | int) - 2, 2] | max }}"
 devbox_workspace_bot_cpus: "{{ devbox_workspace_cpus }}"
-devbox_workspace_memory_mb: 4096
+devbox_workspace_memory_mb: null
 devbox_workspace_memory_presets_gb: [4, 8, 12, 16, 32]
 devbox_workspace_bot_memory_mb: 2048
 devbox_workspace_root_disk_gb: 32
@@ -33,7 +33,7 @@ devbox_workspace_min_free_disk_gb: 15
 devbox_workspace_min_free_mem_mb: 3072
 devbox_workspace_max_archived: 40
 devbox_workspace_min_archived: 4
-devbox_workspace_idle_stop_minutes: 30
+devbox_workspace_idle_stop_minutes: null
 devbox_workspace_lan_enabled: true
 devbox_secrets_dir: /var/lib/devbox/secrets
 # Optional kickstart API secrets (pre-populated/updated on Ansible run; editable/deletable in Paseo UI too).
@@ -66,8 +66,8 @@ paseo_bots_skills_mount_dir: "/home/{{ sandbox_user_name | default('devbox') }}/
 paseo_bots_skills_root: "{{ paseo_server_user_home | default('/home/' ~ dev_name) }}/.paseo/plugin-data/paseo-bots/library/skills"
 devbox_agy_auth_dir: "{{ devbox_secrets_dir }}/agy-auth"
 devbox_agy_login_cmd_file: "{{ playbook_dir }}/output/devbox-agy-login.txt"
-devbox_git_user_name: "Devbox Agent"
-devbox_git_user_email: "devbox-agent@local"
+devbox_git_user_name: ""
+devbox_git_user_email: ""
 
 # Loopback-only SSH endpoints dialed by Paseo's devbox-wrap (never exposed on LAN).
 devbox_workspace_ssh_host: "127.0.0.1"

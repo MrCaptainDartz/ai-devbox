@@ -130,7 +130,9 @@
         {{ inference_gateway_helper }} list, \
         {{ inference_gateway_helper }} add, \
         {{ inference_gateway_helper }} rm *, \
-        {{ inference_gateway_helper }} update *
+        {{ inference_gateway_helper }} update *, \
+        {{ inference_gateway_helper }} settings get, \
+        {{ inference_gateway_helper }} settings set
     dest: /etc/sudoers.d/devbox-gateway
     owner: root
     group: root
@@ -206,6 +208,21 @@
   when: inference_gateway_enabled | default(true)
   no_log: "{{ (item.api_key | default('', true) | length) > 0 }}"
   notify: Restart inference gateway
+
+- name: Seed or update Pi default thinking level when declared in Ansible
+  vars:
+    _thinking: "{{ pi_default_thinking_level | default('', true) | trim }}"
+  ansible.builtin.command:
+    argv:
+      - "{{ inference_gateway_helper }}"
+      - settings
+      - set
+    stdin: "{{ {'defaultThinkingLevel': _thinking} | to_json }}"
+  register: inference_gateway_settings_set
+  changed_when: (inference_gateway_settings_set.stdout | default('{}') | from_json).changed | default(false)
+  when:
+    - inference_gateway_enabled | default(true)
+    - (_thinking | length) > 0
 
 - name: Render gateway config, env, and guest Pi catalogs from registry
   ansible.builtin.command:

@@ -9,6 +9,8 @@ inference_gateway_port: 4000
 inference_gateway_upstream_url: "http://127.0.0.1:11434"
 # Optional kickstart models (upsert-only on Ansible run; UI-added models are preserved).
 inference_gateway_models: []
+# Optional Pi default thinking level kickstart (empty = preserve UI setting; built-in default: "max").
+pi_default_thinking_level: ""
 # Optional extra internal LAN api_base URLs whitelisted in nftables + allowed from the Paseo UI.
 inference_gateway_allowed_lan_bases: []
 inference_gateway_default_rpm: 120

@@ -81,39 +81,39 @@ def read_token_status() -> dict:
 
 
 async def cmd_refresh(if_expiring: bool) -> None:
-    with store_lock():
-        st = read_token_status()
-        if not st["signedIn"]:
-            if if_expiring:
-                emit({"refreshed": False, "reason": "not_signed_in"})
-                return
-            die("Mistral Vibe is not signed in", 3)
-        rem, id_rem = st["expiresInSec"], st["idExpiresInSec"]
-        if if_expiring and (rem is None or rem > REFRESH_MARGIN_SEC) and (id_rem is None or id_rem > REFRESH_MARGIN_SEC):
-            emit({"refreshed": False, "reason": "still_fresh", "expiresInSec": rem, "idExpiresInSec": id_rem})
+    st = read_token_status()
+    if not st["signedIn"]:
+        if if_expiring:
+            emit({"refreshed": False, "reason": "not_signed_in"})
             return
-        from vibe.setup.auth._oidc_service import OidcService
+        die("Mistral Vibe is not signed in", 3)
+    rem, id_rem = st["expiresInSec"], st["idExpiresInSec"]
+    if if_expiring and (rem is None or rem > REFRESH_MARGIN_SEC) and (id_rem is None or id_rem > REFRESH_MARGIN_SEC):
+        emit({"refreshed": False, "reason": "still_fresh", "expiresInSec": rem, "idExpiresInSec": id_rem})
+        return
+    # OidcService acquires .oidc_tokens.json.lock internally; never hold store_lock() across it.
+    from vibe.setup.auth._oidc_service import OidcService
 
-        try:
-            tokens = await asyncio.wait_for(
-                OidcService.from_env().access_tokens(force_refresh=True, require_fresh_id_token=True),
-                timeout=30.0,
-            )
-        except TimeoutError:
-            die("timed out refreshing Mistral Vibe OIDC tokens", 3)
-        except Exception as exc:
-            die(str(exc), 3)
-        emit({"refreshed": True, "expiresInSec": int(float(tokens.expires_at) - time.time())})
+    try:
+        tokens = await asyncio.wait_for(
+            OidcService.from_env().access_tokens(force_refresh=True, require_fresh_id_token=True),
+            timeout=30.0,
+        )
+    except TimeoutError:
+        die("timed out refreshing Mistral Vibe OIDC tokens", 3)
+    except Exception as exc:
+        die(str(exc), 3)
+    emit({"refreshed": True, "expiresInSec": int(float(tokens.expires_at) - time.time())})
 
 
 async def cmd_signout() -> None:
     from vibe.setup.auth._oidc_service import OidcService
 
+    try:
+        await OidcService.from_env().clear_session()
+    except Exception:
+        pass
     with store_lock():
-        try:
-            await OidcService.from_env().clear_session()
-        except Exception:
-            pass
         try:
             if os.path.isfile(TOKENS_FILE):
                 os.unlink(TOKENS_FILE)

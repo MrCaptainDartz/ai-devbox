@@ -1,0 +1,33 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2023"],
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    "resolveJsonModule": true,
+    "types": ["node"],
+    "typeRoots": ["./node_modules/@types"],
+    "paths": {
+      "*": ["./node_modules/*"],
+      "@getpaseo/plugin": ["./node_modules/@getpaseo/plugin/dist/index.d.ts"],
+      "@getpaseo/plugin/server": ["./node_modules/@getpaseo/plugin/dist/server/index.d.ts"],
+      "@getpaseo/plugin/server/usage": ["./node_modules/@getpaseo/plugin/dist/server/usage.d.ts"],
+      "@getpaseo/plugin/server/provider": ["./node_modules/@getpaseo/plugin/dist/server/provider.d.ts"],
+      "@getpaseo/plugin/server/acp": ["./node_modules/@getpaseo/plugin/dist/server/acp.d.ts"]
+    },
+    "rootDirs": [
+      "../../ansible/roles/paseo_server/files/paseo-msb",
+      "./stubs"
+    ]
+  },
+  "include": [
+    "../../ansible/roles/paseo_server/files/paseo-msb/index.server.ts",
+    "../../ansible/roles/paseo_server/files/paseo-msb/server/**/*.ts",
+    "../../ansible/roles/paseo_server/files/paseo-msb/shared/**/*.ts",
+    "./stubs/**/*.ts"
+  ]
+}

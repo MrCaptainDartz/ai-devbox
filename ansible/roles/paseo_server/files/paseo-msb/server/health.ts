@@ -214,8 +214,7 @@ export function registerHealth(server: PluginServerContext, opts: HealthOptions)
   let rebuildAllLaunching = false;
   let purgeArchivesState: PurgeArchivesState = { status: "idle", purgedArchives: 0, failedArchives: 0, staleRelaySessions: 0 };
 
-  const disposers = [
-    server.handle(getHealthRpc, async (_input, ctx) => {
+  server.handle(getHealthRpc, async (_input, ctx) => {
       const host = readHostStats();
       const reboot = readRebootStatus();
       const [services, workspaces, diagRes] = await Promise.all([
@@ -292,9 +291,9 @@ export function registerHealth(server: PluginServerContext, opts: HealthOptions)
         rebuildAll,
         purgeArchives: purgeArchivesState,
       };
-    }),
+    });
 
-    server.handle(sleepWorkspaceRpc, async ({ instance }) => {
+  server.handle(sleepWorkspaceRpc, async ({ instance }) => {
       if (opts.getSandboxMode(instance) === "bot") {
         throw new Error("Bot workspaces cannot be put to sleep from Health.");
       }
@@ -305,9 +304,9 @@ export function registerHealth(server: PluginServerContext, opts: HealthOptions)
       opts.onInstanceStopped(instance);
       await opts.onSandboxesChanged();
       return { ok: true as const };
-    }),
+    });
 
-    server.handle(purgeArchivesRpc, async () => {
+  server.handle(purgeArchivesRpc, async () => {
       if (rebuildAll.status === "running" || rebuildAllLaunching) {
         throw new Error("Cannot purge archives while workspaces are rebuilding.");
       }
@@ -352,9 +351,9 @@ export function registerHealth(server: PluginServerContext, opts: HealthOptions)
       })();
 
       return purgeArchivesState;
-    }),
+    });
 
-    server.handle(rebuildOutdatedRpc, async (input, ctx) => {
+  server.handle(rebuildOutdatedRpc, async (input, ctx) => {
       if (purgeArchivesState.status === "running") {
         throw new Error("Cannot rebuild workspaces while archives are being purged.");
       }
@@ -438,20 +437,17 @@ export function registerHealth(server: PluginServerContext, opts: HealthOptions)
       })();
 
       return rebuildAll;
-    }),
+    });
 
-    server.handle(refreshImageRpc, async () => {
+  server.handle(refreshImageRpc, async () => {
       await runHostCtl("refresh-image");
       return { started: true as const };
-    }),
+    });
 
-    server.handle(rebootHostRpc, async () => {
+  server.handle(rebootHostRpc, async () => {
       await runHostCtl("reboot");
       return { scheduled: true as const };
-    }),
-  ];
+    });
 
-  return () => {
-    for (const d of disposers) d();
-  };
+  return () => {};
 }

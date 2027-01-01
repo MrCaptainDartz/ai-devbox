@@ -82,13 +82,12 @@ export function registerSettings(server: PluginServerContext, cfg: SettingsRunti
     });
   }
 
-  const disposers = [
-    server.handle(getSettingsRpc, async () => {
-      const [ws, piLevel] = await Promise.all([readWorkspaceSettings(), readPiThinkingLevel()]);
-      return buildSnapshot(ws, piLevel);
-    }),
+  server.handle(getSettingsRpc, async () => {
+    const [ws, piLevel] = await Promise.all([readWorkspaceSettings(), readPiThinkingLevel()]);
+    return buildSnapshot(ws, piLevel);
+  });
 
-    server.handle(updateSettingsRpc, async (input, { paseo }) => {
+  server.handle(updateSettingsRpc, async (input, { paseo }) => {
       const wsPatch: Record<string, unknown> = {};
       if (input.gitUserName !== undefined) {
         const name = input.gitUserName.trim();
@@ -143,10 +142,7 @@ export function registerSettings(server: PluginServerContext, cfg: SettingsRunti
       }
 
       return buildSnapshot(ws, piLevel);
-    }),
-  ];
+    });
 
-  return () => {
-    for (const d of disposers) d();
-  };
+  return () => {};
 }

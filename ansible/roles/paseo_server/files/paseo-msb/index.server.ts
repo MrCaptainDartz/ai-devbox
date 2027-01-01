@@ -1765,89 +1765,90 @@ export default function contribute(server: PluginServerContext) {
   const isDisposed = () => disposed;
   void refreshSandboxState();
 
+  server.handle(listProjectsRpc, async (_input, { paseo }) => ({
+    forges: (await listForgeCredentials()).map((f) => f.name),
+    projects: await listImportedProjects(paseo),
+  }));
+  server.handle(importProjectRpc, async (input, { paseo }) => runImport(input, paseo));
+  server.handle(syncProjectsRpc, async (input) => ({ results: await runSync(input.project) }));
+  server.handle(deleteProjectRpc, async (input, { paseo }) => runDeleteProject(input.project, paseo));
+  server.handle(listSecretsRpc, async () => ({ secrets: await listSecrets() }));
+  server.handle(upsertSecretRpc, async (input) => upsertSecret(input));
+  server.handle(deleteSecretRpc, async (input) => deleteSecret(input.name));
+  server.handle(listForgeCredentialsRpc, async () => ({ forges: await listForgeCredentials(true) }));
+  server.handle(addForgeRpc, async (input) => addForge(input));
+  server.handle(deleteForgeRpc, async (input) => deleteForge(input.forge));
+  server.handle(scanForgeHostKeyRpc, async (input) => scanForgeHostKey(input.host, input.port));
+  server.handle(updateForgeTokenRpc, async (input) => updateForgeToken(input.forge, input.token));
+  server.handle(deleteForgeTokenRpc, async (input) => deleteForgeToken(input.forge));
+  server.handle(updateForgeSshKeyRpc, async (input) => updateForgeSshKey(input.forge, input.privateKey));
+  server.handle(generateForgeSshKeyRpc, async (input) => generateForgeSshKey(input.forge));
+  server.handle(listWorkspaceApprovalsRpc, async (input) => ({
+    requests: [...pendingApprovalRequests.values()]
+      .filter((req) => !input.agentId || req.agentId === input.agentId)
+      .map(({ resolve: _drop, ...pub }) => pub),
+  }));
+  server.handle(resolveWorkspaceApprovalRpc, async (input) => {
+    const req = pendingApprovalRequests.get(input.id);
+    if (!req) throw new Error("Workspace approval request is no longer pending.");
+    if (!input.approved) {
+      req.resolve({ approved: false, reason: "Denied by operator." });
+      return { ok: true };
+    }
+    let finalLan: string[] | undefined;
+    if (req.proposedLanAllow.length > 0) {
+      if (!LAN_ENABLED) throw new Error("LAN workspaces are disabled by host policy.");
+      finalLan = normalizeLanRules(input.lanAllow?.length ? input.lanAllow : req.proposedLanAllow);
+      const err = validateLanRules(finalLan);
+      if (err) throw new Error(err);
+    }
+    let finalSecrets: string[] | undefined;
+    if (req.proposedSecrets.length > 0) {
+      const proposedByName = new Map(req.proposedSecrets.map((s) => [s.name, s]));
+      const chosen = input.secrets !== undefined ? parseOptionalSecrets(input.secrets) : req.proposedSecrets.map((s) => s.name);
+      if (chosen.length === 0) throw new Error("Select at least one secret to approve (or Deny the request).");
+      const liveByName = new Map((await listSecrets()).map((s) => [s.name, s]));
+      const seenEnvs = new Set<string>();
+      for (const name of chosen) {
+        const item = proposedByName.get(name);
+        if (!item) throw new Error(`Secret '${name}' was not part of this approval request.`);
+        const live = liveByName.get(name);
+        const sameSpec = Boolean(
+          live
+          && live.env === item.env
+          && live.port === item.port
+          && live.hosts.length === item.hosts.length
+          && live.hosts.every((h, i) => h === item.hosts[i]),
+        );
+        if (!sameSpec) throw new Error(`Secret '${name}' changed or was deleted since this request was created; deny and retry.`);
+        if (seenEnvs.has(item.env)) throw new Error(`Duplicate env variable '${item.env}' in approved secrets.`);
+        seenEnvs.add(item.env);
+      }
+      finalSecrets = chosen;
+    }
+    req.resolve({ approved: true, ...(finalLan ? { lanAllow: finalLan } : {}), ...(finalSecrets ? { secrets: finalSecrets } : {}) });
+    return { ok: true, ...(finalLan ? { lanAllow: finalLan } : {}), ...(finalSecrets ? { secrets: finalSecrets } : {}) };
+  });
+  server.handle(listPortsRpc, async (input) => ({
+    forwards: [...activePortForwards.values()]
+      .filter((p) => p.proc.exitCode === null && (!input.workspaceId || p.workspaceId === input.workspaceId))
+      .map(toPortForward),
+  }));
+  server.handle(startPortForwardRpc, async (input, { paseo }) => ({ forward: await startPortForward(input.workspaceId, input.guestPort, paseo) }));
+  server.handle(stopPortForwardRpc, async (input) => ({ stopped: stopPortForwardById(input.id) }));
+  server.handle(getSandboxStatusRpc, async (input, { paseo }) => ({
+    sandbox: await getSandboxStatusForWorkspace(input.workspaceId, Boolean(input.fresh), paseo),
+  }));
+  server.handle(rebuildSandboxRpc, async (input, { paseo }) => ({
+    sandbox: await startSandboxRebuildForWorkspace(input, paseo, server.paseo, isDisposed),
+  }));
+  server.handle(setSandboxPowerRpc, async (input, { paseo }) => ({
+    sandbox: await setSandboxPowerForWorkspace(input.workspaceId, input.action, paseo),
+  }));
+  server.handle(setSandboxKeepAliveRpc, async (input, { paseo }) =>
+    setSandboxKeepAliveForWorkspace(input.workspaceId, input.keepAlive, paseo));
+
   const disposers: Array<() => void> = [
-    server.handle(listProjectsRpc, async (_input, { paseo }) => ({
-      forges: (await listForgeCredentials()).map((f) => f.name),
-      projects: await listImportedProjects(paseo),
-    })),
-    server.handle(importProjectRpc, async (input, { paseo }) => runImport(input, paseo)),
-    server.handle(syncProjectsRpc, async (input) => ({ results: await runSync(input.project) })),
-    server.handle(deleteProjectRpc, async (input, { paseo }) => runDeleteProject(input.project, paseo)),
-    server.handle(listSecretsRpc, async () => ({ secrets: await listSecrets() })),
-    server.handle(upsertSecretRpc, async (input) => upsertSecret(input)),
-    server.handle(deleteSecretRpc, async (input) => deleteSecret(input.name)),
-    server.handle(listForgeCredentialsRpc, async () => ({ forges: await listForgeCredentials(true) })),
-    server.handle(addForgeRpc, async (input) => addForge(input)),
-    server.handle(deleteForgeRpc, async (input) => deleteForge(input.forge)),
-    server.handle(scanForgeHostKeyRpc, async (input) => scanForgeHostKey(input.host, input.port)),
-    server.handle(updateForgeTokenRpc, async (input) => updateForgeToken(input.forge, input.token)),
-    server.handle(deleteForgeTokenRpc, async (input) => deleteForgeToken(input.forge)),
-    server.handle(updateForgeSshKeyRpc, async (input) => updateForgeSshKey(input.forge, input.privateKey)),
-    server.handle(generateForgeSshKeyRpc, async (input) => generateForgeSshKey(input.forge)),
-    server.handle(listWorkspaceApprovalsRpc, async (input) => ({
-      requests: [...pendingApprovalRequests.values()]
-        .filter((req) => !input.agentId || req.agentId === input.agentId)
-        .map(({ resolve: _drop, ...pub }) => pub),
-    })),
-    server.handle(resolveWorkspaceApprovalRpc, async (input) => {
-      const req = pendingApprovalRequests.get(input.id);
-      if (!req) throw new Error("Workspace approval request is no longer pending.");
-      if (!input.approved) {
-        req.resolve({ approved: false, reason: "Denied by operator." });
-        return { ok: true };
-      }
-      let finalLan: string[] | undefined;
-      if (req.proposedLanAllow.length > 0) {
-        if (!LAN_ENABLED) throw new Error("LAN workspaces are disabled by host policy.");
-        finalLan = normalizeLanRules(input.lanAllow?.length ? input.lanAllow : req.proposedLanAllow);
-        const err = validateLanRules(finalLan);
-        if (err) throw new Error(err);
-      }
-      let finalSecrets: string[] | undefined;
-      if (req.proposedSecrets.length > 0) {
-        const proposedByName = new Map(req.proposedSecrets.map((s) => [s.name, s]));
-        const chosen = input.secrets !== undefined ? parseOptionalSecrets(input.secrets) : req.proposedSecrets.map((s) => s.name);
-        if (chosen.length === 0) throw new Error("Select at least one secret to approve (or Deny the request).");
-        const liveByName = new Map((await listSecrets()).map((s) => [s.name, s]));
-        const seenEnvs = new Set<string>();
-        for (const name of chosen) {
-          const item = proposedByName.get(name);
-          if (!item) throw new Error(`Secret '${name}' was not part of this approval request.`);
-          const live = liveByName.get(name);
-          const sameSpec = Boolean(
-            live
-            && live.env === item.env
-            && live.port === item.port
-            && live.hosts.length === item.hosts.length
-            && live.hosts.every((h, i) => h === item.hosts[i]),
-          );
-          if (!sameSpec) throw new Error(`Secret '${name}' changed or was deleted since this request was created; deny and retry.`);
-          if (seenEnvs.has(item.env)) throw new Error(`Duplicate env variable '${item.env}' in approved secrets.`);
-          seenEnvs.add(item.env);
-        }
-        finalSecrets = chosen;
-      }
-      req.resolve({ approved: true, ...(finalLan ? { lanAllow: finalLan } : {}), ...(finalSecrets ? { secrets: finalSecrets } : {}) });
-      return { ok: true, ...(finalLan ? { lanAllow: finalLan } : {}), ...(finalSecrets ? { secrets: finalSecrets } : {}) };
-    }),
-    server.handle(listPortsRpc, async (input) => ({
-      forwards: [...activePortForwards.values()]
-        .filter((p) => p.proc.exitCode === null && (!input.workspaceId || p.workspaceId === input.workspaceId))
-        .map(toPortForward),
-    })),
-    server.handle(startPortForwardRpc, async (input, { paseo }) => ({ forward: await startPortForward(input.workspaceId, input.guestPort, paseo) })),
-    server.handle(stopPortForwardRpc, async (input) => ({ stopped: stopPortForwardById(input.id) })),
-    server.handle(getSandboxStatusRpc, async (input, { paseo }) => ({
-      sandbox: await getSandboxStatusForWorkspace(input.workspaceId, Boolean(input.fresh), paseo),
-    })),
-    server.handle(rebuildSandboxRpc, async (input, { paseo }) => ({
-      sandbox: await startSandboxRebuildForWorkspace(input, paseo, server.paseo, isDisposed),
-    })),
-    server.handle(setSandboxPowerRpc, async (input, { paseo }) => ({
-      sandbox: await setSandboxPowerForWorkspace(input.workspaceId, input.action, paseo),
-    })),
-    server.handle(setSandboxKeepAliveRpc, async (input, { paseo }) =>
-      setSandboxKeepAliveForWorkspace(input.workspaceId, input.keepAlive, paseo)),
 
     server.addHook("workspace.create.before", async ({ request }, { paseo }) => {
       let sourcePath: string | null = null;
@@ -2019,8 +2020,8 @@ export default function contribute(server: PluginServerContext) {
         instance, mode: effectiveMode, forge: recordForge, repo: recordRepo, url: recordUrl, branch: recordBranch, lanAllow, secrets, internet, forgeAccess: effectiveForgeAccess,
       });
 
-      const nextMeta: Record<string, unknown> = { ...(request.metadata ?? {}), "paseo-msb": sandboxMeta(record) };
-      if (!hasDeclaredForge(record)) delete nextMeta["paseo-msb.forgeAccess"];
+      const nextMeta = { ...(request.metadata ?? {}), "paseo-msb": sandboxMeta(record) };
+      if (!hasDeclaredForge(record)) delete (nextMeta as Record<string, unknown>)["paseo-msb.forgeAccess"];
       return {
         ...request,
         source: { kind: "directory" as const, path: record.projectRoot, ...(projectId ? { projectId } : {}) },

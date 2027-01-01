@@ -454,128 +454,125 @@ export function registerAgentsAndGateway(server: PluginServerContext, cfg: Agent
     }
   };
 
-  const disposers: Array<() => void> = [
-    server.handle(getAgentsOverviewRpc, async () => {
-      const [antigravity, mistralVibe, ollama, gateway] = await Promise.all([
-        readAgyStatus(),
-        readVibeStatus(),
-        cfg.ollamaEnabled
-          ? ollamaJson<{ signedIn?: boolean; name?: string; plan?: string }>("status", 8_000)
-              .then((p) => ({ enabled: true, signedIn: Boolean(p.signedIn), name: p.name ?? "", plan: p.plan ?? "" }))
-              .catch((err) => ({ enabled: true, signedIn: false, name: "", plan: "", error: err instanceof Error ? err.message : String(err) }))
-          : Promise.resolve({ enabled: false, signedIn: false, name: "", plan: "" }),
-        cfg.gatewayEnabled
-          ? execJson<{ models?: GatewayModel[]; allowedLanBases?: string[]; compactionDefaults?: CompactionDefaults }>("sudo", ["-n", cfg.gatewayHelperBin, "list"], { timeout: 10_000 })
-              .then((p) => ({ enabled: true, models: p.models ?? [], allowedLanBases: p.allowedLanBases ?? [], compactionDefaults: p.compactionDefaults ?? DEFAULT_COMPACTION }))
-              .catch((err) => ({ enabled: true, models: [], allowedLanBases: [], compactionDefaults: DEFAULT_COMPACTION, error: err instanceof Error ? err.message : String(err) }))
-          : Promise.resolve({ enabled: false, models: [], allowedLanBases: [], compactionDefaults: DEFAULT_COMPACTION }),
-      ]);
-      return { antigravity, mistralVibe, ollama, gateway };
-    }),
-    server.handle(startAgyLoginRpc, () => startAgyLogin()),
-    server.handle(completeAgyLoginRpc, async (input, ctx) => {
-      const res = await completeAgyLogin(input.code);
-      void ctx.paseo.providers.refresh({ providers: ["antigravity"] }).catch(() => {});
-      return res;
-    }),
-    server.handle(cancelAgyLoginRpc, async () => { stopAgy(); return { ok: true as const }; }),
-    server.handle(signOutAgyRpc, async (_input, ctx) => {
-      await signOutAgy();
-      void ctx.paseo.providers.refresh({ providers: ["antigravity"] }).catch(() => {});
-      return { ok: true as const };
-    }),
-    server.handle(startVibeLoginRpc, () => startVibeLogin()),
-    server.handle(cancelVibeLoginRpc, async () => { stopVibe(); vibeLastError = ""; return { ok: true as const }; }),
-    server.handle(signOutVibeRpc, async (_input, ctx) => {
-      if (vibeInstalled) {
-        stopVibe();
-        vibeLastError = "";
-        await execJson(cfg.vibeAuthBin, ["signout"], { env: vibeEnv() });
-        void ctx.paseo.providers.refresh({ providers: ["mistral-vibe"] }).catch(() => {});
-      }
-      return { ok: true as const };
-    }),
-    server.handle(startOllamaSigninRpc, async (input) => {
-      if (input.reconnect) await ollamaJson("signout");
-      const p = await ollamaJson<{ status: "signed_in" | "pending"; url?: string; name?: string; plan?: string }>("signin");
-      return { status: p.status, url: p.url ?? "", name: p.name ?? "", plan: p.plan ?? "" };
-    }),
-    server.handle(signOutOllamaRpc, async () => { await ollamaJson("signout"); return { ok: true as const }; }),
-    server.handle(listOllamaCatalogRpc, async () => ({ models: await listOllamaCatalog() })),
-    server.handle(getOllamaModelInfoRpc, (input) => fetchOllamaModelInfo(input.model)),
-    server.handle(addGatewayModelRpc, async (input, ctx) => {
-      const alias = requireGatewayAlias(input.alias);
-      let model = "", apiBase = "", apiKey = "";
-      let contextWindow = input.contextWindow;
-      let reasoning = input.reasoning;
-      let vision = input.vision;
-      if (input.source === "ollama") {
-        if (!cfg.ollamaEnabled) throw new Error("Ollama is disabled on this host.");
-        const norm = normalizeOllamaCloudModel(input.model);
-        if (!norm) throw new Error("Ollama Cloud model name is required.");
-        model = `ollama_chat/${norm}`;
-        const mErr = validateGatewayModel(model);
-        if (mErr) throw new Error(mErr);
-        const info = await fetchOllamaModelInfo(norm);
-        contextWindow = info.contextWindow;
-        reasoning = info.reasoning;
-        vision = info.vision;
-      } else {
-        model = input.model.trim();
-        const mErr = validateGatewayModel(model);
-        if (mErr) throw new Error(mErr);
-        apiBase = (input.apiBase ?? "").trim().replace(/\/+$/, "");
-        apiKey = input.apiKey ?? "";
-        assertApiKey(apiKey);
-      }
-      const payload = {
-        alias,
-        model,
-        ...(apiBase ? { apiBase } : {}),
-        ...(apiKey ? { apiKey } : {}),
-        ...(contextWindow !== undefined ? { contextWindow } : {}),
-        ...(reasoning !== undefined ? { reasoning } : {}),
-        input: vision ? ["text", "image"] : ["text"],
-        ...(input.compactionReserveTokens !== undefined ? { compactionReserveTokens: input.compactionReserveTokens } : {}),
-        ...(input.compactionKeepRecentTokens !== undefined ? { compactionKeepRecentTokens: input.compactionKeepRecentTokens } : {}),
-      };
-      const res = await spawnWithStdinJson<{ model: GatewayModel; models: GatewayModel[]; hostPi?: HostPiBundle }>(
-        "sudo", ["-n", cfg.gatewayHelperBin, "add"], JSON.stringify(payload), 60_000,
-      );
-      await writeHostPi(res.hostPi, ctx.paseo);
-      return { model: res.model, models: res.models };
-    }),
-    server.handle(deleteGatewayModelRpc, async (input, ctx) => {
-      const alias = requireGatewayAlias(input.alias);
-      const res = await execJson<{ deleted: string; models: GatewayModel[]; hostPi?: HostPiBundle }>(
-        "sudo", ["-n", cfg.gatewayHelperBin, "rm", alias], { timeout: 60_000 },
-      );
-      await writeHostPi(res.hostPi, ctx.paseo);
-      return { deleted: res.deleted, models: res.models };
-    }),
-    server.handle(updateGatewayModelRpc, async (input, ctx) => {
-      const alias = requireGatewayAlias(input.alias);
-      const apiKey = input.apiKey ?? "";
+  server.handle(getAgentsOverviewRpc, async () => {
+    const [antigravity, mistralVibe, ollama, gateway] = await Promise.all([
+      readAgyStatus(),
+      readVibeStatus(),
+      cfg.ollamaEnabled
+        ? ollamaJson<{ signedIn?: boolean; name?: string; plan?: string }>("status", 8_000)
+            .then((p) => ({ enabled: true, signedIn: Boolean(p.signedIn), name: p.name ?? "", plan: p.plan ?? "" }))
+            .catch((err) => ({ enabled: true, signedIn: false, name: "", plan: "", error: err instanceof Error ? err.message : String(err) }))
+        : Promise.resolve({ enabled: false, signedIn: false, name: "", plan: "" }),
+      cfg.gatewayEnabled
+        ? execJson<{ models?: GatewayModel[]; allowedLanBases?: string[]; compactionDefaults?: CompactionDefaults }>("sudo", ["-n", cfg.gatewayHelperBin, "list"], { timeout: 10_000 })
+            .then((p) => ({ enabled: true, models: p.models ?? [], allowedLanBases: p.allowedLanBases ?? [], compactionDefaults: p.compactionDefaults ?? DEFAULT_COMPACTION }))
+            .catch((err) => ({ enabled: true, models: [], allowedLanBases: [], compactionDefaults: DEFAULT_COMPACTION, error: err instanceof Error ? err.message : String(err) }))
+        : Promise.resolve({ enabled: false, models: [], allowedLanBases: [], compactionDefaults: DEFAULT_COMPACTION }),
+    ]);
+    return { antigravity, mistralVibe, ollama, gateway };
+  });
+  server.handle(startAgyLoginRpc, () => startAgyLogin());
+  server.handle(completeAgyLoginRpc, async (input, ctx) => {
+    const res = await completeAgyLogin(input.code);
+    void ctx.paseo.providers.refresh({ providers: ["antigravity"] }).catch(() => {});
+    return res;
+  });
+  server.handle(cancelAgyLoginRpc, async () => { stopAgy(); return { ok: true as const }; });
+  server.handle(signOutAgyRpc, async (_input, ctx) => {
+    await signOutAgy();
+    void ctx.paseo.providers.refresh({ providers: ["antigravity"] }).catch(() => {});
+    return { ok: true as const };
+  });
+  server.handle(startVibeLoginRpc, () => startVibeLogin());
+  server.handle(cancelVibeLoginRpc, async () => { stopVibe(); vibeLastError = ""; return { ok: true as const }; });
+  server.handle(signOutVibeRpc, async (_input, ctx) => {
+    if (vibeInstalled) {
+      stopVibe();
+      vibeLastError = "";
+      await execJson(cfg.vibeAuthBin, ["signout"], { env: vibeEnv() });
+      void ctx.paseo.providers.refresh({ providers: ["mistral-vibe"] }).catch(() => {});
+    }
+    return { ok: true as const };
+  });
+  server.handle(startOllamaSigninRpc, async (input) => {
+    if (input.reconnect) await ollamaJson("signout");
+    const p = await ollamaJson<{ status: "signed_in" | "pending"; url?: string; name?: string; plan?: string }>("signin");
+    return { status: p.status, url: p.url ?? "", name: p.name ?? "", plan: p.plan ?? "" };
+  });
+  server.handle(signOutOllamaRpc, async () => { await ollamaJson("signout"); return { ok: true as const }; });
+  server.handle(listOllamaCatalogRpc, async () => ({ models: await listOllamaCatalog() }));
+  server.handle(getOllamaModelInfoRpc, (input) => fetchOllamaModelInfo(input.model));
+  server.handle(addGatewayModelRpc, async (input, ctx) => {
+    const alias = requireGatewayAlias(input.alias);
+    let model = "", apiBase = "", apiKey = "";
+    let contextWindow = input.contextWindow;
+    let reasoning = input.reasoning;
+    let vision = input.vision;
+    if (input.source === "ollama") {
+      if (!cfg.ollamaEnabled) throw new Error("Ollama is disabled on this host.");
+      const norm = normalizeOllamaCloudModel(input.model);
+      if (!norm) throw new Error("Ollama Cloud model name is required.");
+      model = `ollama_chat/${norm}`;
+      const mErr = validateGatewayModel(model);
+      if (mErr) throw new Error(mErr);
+      const info = await fetchOllamaModelInfo(norm);
+      contextWindow = info.contextWindow;
+      reasoning = info.reasoning;
+      vision = info.vision;
+    } else {
+      model = input.model.trim();
+      const mErr = validateGatewayModel(model);
+      if (mErr) throw new Error(mErr);
+      apiBase = (input.apiBase ?? "").trim().replace(/\/+$/, "");
+      apiKey = input.apiKey ?? "";
       assertApiKey(apiKey);
-      const payload = {
-        ...(input.contextWindow !== undefined ? { contextWindow: input.contextWindow } : {}),
-        ...(input.reasoning !== undefined ? { reasoning: input.reasoning } : {}),
-        ...(input.vision !== undefined ? { input: input.vision ? ["text", "image"] : ["text"] } : {}),
-        ...(input.compactionReserveTokens !== undefined ? { compactionReserveTokens: input.compactionReserveTokens } : {}),
-        ...(input.compactionKeepRecentTokens !== undefined ? { compactionKeepRecentTokens: input.compactionKeepRecentTokens } : {}),
-        ...(apiKey ? { apiKey } : {}),
-      };
-      const res = await spawnWithStdinJson<{ model: GatewayModel; models: GatewayModel[]; hostPi?: HostPiBundle }>(
-        "sudo", ["-n", cfg.gatewayHelperBin, "update", alias], JSON.stringify(payload), 60_000,
-      );
-      await writeHostPi(res.hostPi, ctx.paseo);
-      return { model: res.model, models: res.models };
-    }),
-  ];
+    }
+    const payload = {
+      alias,
+      model,
+      ...(apiBase ? { apiBase } : {}),
+      ...(apiKey ? { apiKey } : {}),
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
+      ...(reasoning !== undefined ? { reasoning } : {}),
+      input: vision ? ["text", "image"] : ["text"],
+      ...(input.compactionReserveTokens !== undefined ? { compactionReserveTokens: input.compactionReserveTokens } : {}),
+      ...(input.compactionKeepRecentTokens !== undefined ? { compactionKeepRecentTokens: input.compactionKeepRecentTokens } : {}),
+    };
+    const res = await spawnWithStdinJson<{ model: GatewayModel; models: GatewayModel[]; hostPi?: HostPiBundle }>(
+      "sudo", ["-n", cfg.gatewayHelperBin, "add"], JSON.stringify(payload), 60_000,
+    );
+    await writeHostPi(res.hostPi, ctx.paseo);
+    return { model: res.model, models: res.models };
+  });
+  server.handle(deleteGatewayModelRpc, async (input, ctx) => {
+    const alias = requireGatewayAlias(input.alias);
+    const res = await execJson<{ deleted: string; models: GatewayModel[]; hostPi?: HostPiBundle }>(
+      "sudo", ["-n", cfg.gatewayHelperBin, "rm", alias], { timeout: 60_000 },
+    );
+    await writeHostPi(res.hostPi, ctx.paseo);
+    return { deleted: res.deleted, models: res.models };
+  });
+  server.handle(updateGatewayModelRpc, async (input, ctx) => {
+    const alias = requireGatewayAlias(input.alias);
+    const apiKey = input.apiKey ?? "";
+    assertApiKey(apiKey);
+    const payload = {
+      ...(input.contextWindow !== undefined ? { contextWindow: input.contextWindow } : {}),
+      ...(input.reasoning !== undefined ? { reasoning: input.reasoning } : {}),
+      ...(input.vision !== undefined ? { input: input.vision ? ["text", "image"] : ["text"] } : {}),
+      ...(input.compactionReserveTokens !== undefined ? { compactionReserveTokens: input.compactionReserveTokens } : {}),
+      ...(input.compactionKeepRecentTokens !== undefined ? { compactionKeepRecentTokens: input.compactionKeepRecentTokens } : {}),
+      ...(apiKey ? { apiKey } : {}),
+    };
+    const res = await spawnWithStdinJson<{ model: GatewayModel; models: GatewayModel[]; hostPi?: HostPiBundle }>(
+      "sudo", ["-n", cfg.gatewayHelperBin, "update", alias], JSON.stringify(payload), 60_000,
+    );
+    await writeHostPi(res.hostPi, ctx.paseo);
+    return { model: res.model, models: res.models };
+  });
 
   return () => {
     stopAgy();
     stopVibe();
-    for (const dispose of disposers) if (typeof dispose === "function") dispose();
   };
 }

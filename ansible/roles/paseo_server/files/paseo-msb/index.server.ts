@@ -2045,23 +2045,45 @@ export default function contribute(server: PluginServerContext) {
       }
       const disableAskQuestions = isChildAgent || request.metadata?.["paseo-msb.askQuestions"] === false;
       const wrap = buildWrap("agent", live, request.cwd, disableAskQuestions);
-      let secretPromptNote = "";
+      const extraNotes: string[] = [];
+      if (live.mode !== "bot") {
+        const internetMode = live.internet ?? "allow";
+        extraNotes.push(
+          internetMode === "allow"
+            ? "Isolated KVM microVM (root inside the VM): Docker and headless Chromium are preinstalled, and you can install extra packages/tools as needed (apt, npm, uv); files outside /workspace are reset on rebuild."
+            : "Isolated KVM microVM (root inside the VM, restricted internet): Docker and headless Chromium are preinstalled; files outside /workspace are reset on rebuild.",
+        );
+        if (hasDeclaredForge(live) && live.forgeAccess !== false) {
+          try {
+            const forgeMeta = (await listForgeCredentials()).find((f) => f.name === live.forge);
+            const hosts = forgeMeta ? Array.from(new Set([forgeMeta.host, ...forgeMeta.apiHosts].filter(Boolean))).join(", ") : "";
+            if (forgeMeta?.hasToken && hosts) {
+              extraNotes.push(
+                `Forge API token for '${forgeMeta.name}' is available in $FORGE_TOKEN (placeholder substituted outside the microVM on HTTPS requests to ${hosts}; no gh/tea CLI preinstalled, call the forge HTTPS API directly).`,
+              );
+            }
+          } catch {}
+        }
+      }
       if (live.secrets?.length) {
         try {
           const byName = new Map((await listSecrets()).map((s) => [s.name, s]));
           const entries = live.secrets
             .map((n) => byName.get(n))
             .filter((s): s is SecretMetadata => Boolean(s))
-            .map((s) => `${s.env} -> ${formatSecretEndpoint(s.hosts, s.port)}${s.description ? ` (${s.description})` : ""}`);
+            .map((s) => {
+              const hosts = s.hosts.map((h) => (s.port === 443 ? h : `${h}:${s.port}`)).join(", ");
+              return `${s.env} -> ${hosts}${s.description ? ` (${s.description})` : ""}`;
+            });
           if (entries.length > 0) {
-            secretPromptNote = `Host-proxied custom API secrets available as env vars in this microVM (real values are injected outside the microVM on HTTPS requests to their allowed hosts): ${entries.join("; ")}.`;
+            extraNotes.push(
+              `Host-proxied custom API secrets available as env vars in this microVM (real values are injected outside the microVM on HTTPS requests to their allowed hosts): ${entries.join("; ")}.`,
+            );
           }
         } catch {}
       }
       if (live.mode === "worker") {
-        return secretPromptNote
-          ? { ...request, wrap, appendSystemPrompt: [...(request.appendSystemPrompt ?? []), secretPromptNote] }
-          : { ...request, wrap };
+        return { ...request, wrap, appendSystemPrompt: [...(request.appendSystemPrompt ?? []), ...extraNotes] };
       }
       const { defaultProvider, altProviders } = getWorkerModelHints();
       const otherModelsHint = altProviders.length ? ` (other providers/models: ${altProviders.join(", ")})` : "";
@@ -2075,7 +2097,7 @@ export default function contribute(server: PluginServerContext) {
             `To delegate work, ${delegateHint} Never pass your own workspaceId (or any Bot/Full Access workspaceId) to create_agent.`,
           ].join(" ")
         : [
-            "Full Access microVM for this workspace: you have full read/write + Git + Docker access here (other repos are not mounted under /projects).",
+            "Full Access microVM for this workspace.",
             `Work directly in /workspace, spawn subagents in this same workspace by omitting workspaceId in create_agent({ title, provider: '${defaultProvider}', initialPrompt })${otherModelsHint} (great for parallel non-Git tasks on shared /workspace files), or for Git repos ${delegateHint}`,
           ].join(" ");
       const parentInternet = live.internet ?? "allow";
@@ -2086,7 +2108,7 @@ export default function contribute(server: PluginServerContext) {
         ...request,
         wrap,
         tools: [...(request.tools ?? []), ...(allowHostGitTools ? [importProjectTool, syncProjectsTool] : []), listSecretsTool, createTool],
-        appendSystemPrompt: [...(request.appendSystemPrompt ?? []), prompt, ...(secretPromptNote ? [secretPromptNote] : [])],
+        appendSystemPrompt: [...(request.appendSystemPrompt ?? []), prompt, ...extraNotes],
       };
     }),
 

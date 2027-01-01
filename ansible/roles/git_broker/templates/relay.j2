@@ -110,6 +110,7 @@ exec /usr/bin/ssh -F /dev/null -i "${BROKER_SSH_DIR}/forge-${forge}" \
   -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
   -o UserKnownHostsFile="$KNOWN_HOSTS" -o SendEnv=GIT_PROTOCOL \
   -o ClearAllForwardings=yes \
+  -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
   -p "$fport" -- "${fuser}@${fhost}" \
   "$verb '${fprefix}${repo}'"
 {% endraw %}

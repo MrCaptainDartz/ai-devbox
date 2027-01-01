@@ -80,12 +80,13 @@ say() { printf 'devbox-workspace: %s\n' "$*" >&2; }
 die() { printf 'devbox-workspace: %s\n' "$1" >&2; exit "${2:-1}"; }
 
 # Only invoked on freshly cloned trees (never guest-modified trees).
-safe_git() {
-  git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.sshCommand=/bin/false \
-      -c credential.helper= -c gpg.program=/bin/false -c gpg.ssh.program=/bin/false \
-      -c filter.lfs.smudge= -c filter.lfs.process= -c filter.lfs.clean= -c filter.lfs.required=false \
-      -c log.showSignature=false "$@"
-}
+SAFE_GIT_ARGS=(
+  -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.sshCommand=/bin/false
+  -c credential.helper= -c gpg.program=/bin/false -c gpg.ssh.program=/bin/false
+  -c filter.lfs.smudge= -c filter.lfs.process= -c filter.lfs.clean= -c filter.lfs.required=false
+  -c log.showSignature=false
+)
+safe_git() { git "${SAFE_GIT_ARGS[@]}" "$@"; }
 
 ROLLBACK=0 MADE_DIR="" MADE_PARENTS="" MADE_TREE_DIR="" MADE_TREE_PARENTS="" MADE_SESSIONS_DIR="" MADE_SESSION="" MADE_SANDBOX=""
 RESTORE_INST="" RESTORE_DIR="" RESTORE_ARCHIVED_AT="" REBUILD_BACKUP_TMP=""
@@ -997,14 +998,14 @@ json_connection() {
 }
 
 checkout_branch() {
-  local clone="$1" branch="$2" sha="$3" fetch_env="${4:-}"
+  local clone="$1" branch="$2" sha="$3" fetch_env="${4:-}" fetch_timeout="${5:-15}"
   if [ -n "$sha" ]; then
     if ! safe_git -C "$clone" cat-file -e "$sha^{commit}" 2>/dev/null; then
       local why="commit $sha is not available from the forge; push it and Sync the project, then retry"
       if [ -n "$fetch_env" ]; then
-        GIT_SSH_COMMAND="$fetch_env" git -c core.hooksPath=/dev/null -C "$clone" fetch --quiet origin "$sha" >&2 || die "$why" 3
+        timeout --kill-after=3 "$fetch_timeout" git "${SAFE_GIT_ARGS[@]}" -c "core.sshCommand=$fetch_env" -C "$clone" fetch --quiet origin "$sha" >&2 || die "$why" 3
       else
-        GIT_TERMINAL_PROMPT=0 safe_git -C "$clone" -c http.followRedirects=false fetch --quiet origin "$sha" >&2 || die "$why" 3
+        GIT_TERMINAL_PROMPT=0 timeout --kill-after=3 "$fetch_timeout" git "${SAFE_GIT_ARGS[@]}" -c http.followRedirects=false -C "$clone" fetch --quiet origin "$sha" >&2 || die "$why" 3
       fi
     fi
     safe_git -C "$clone" checkout --quiet -B "$branch" "$sha"
@@ -1182,27 +1183,79 @@ cmd_create() {
   exec 8>&-
 
   local key_file=""
+  local mirror="$PROJECTS_ROOT/$forge/$owner/$name"
+  local -a git_cfg=(-c core.hooksPath=/dev/null)
+  local -a ref_args=()
+  if [ "$forge" != "none" ] && [ -n "$owner" ] && [ -n "$name" ] \
+     && [ ! -L "$PROJECTS_ROOT/$forge" ] && [ ! -L "$PROJECTS_ROOT/$forge/$owner" ] \
+     && [ ! -L "$mirror" ] && [ ! -L "$mirror/.git" ] \
+     && [ -d "$mirror/.git/objects" ] && [ -r "$mirror/.git/objects" ] && [ -x "$mirror/.git/objects" ] \
+     && [ -r "$mirror/.git/HEAD" ]; then
+    local mirror_ok=1
+    if [ "$forge" = "public" ]; then
+      local murl="" norm_url="${url%/}"
+      murl="$(safe_git -c "safe.directory=$mirror" -C "$mirror" remote get-url origin 2>/dev/null || true)"
+      murl="${murl%/}"
+      [ "${murl%.git}" = "${norm_url%.git}" ] || mirror_ok=0
+    fi
+    if [ "$mirror_ok" = 1 ]; then
+      git_cfg+=(-c "safe.directory=$mirror")
+      ref_args=(--reference-if-able "$mirror" --dissociate)
+    fi
+  fi
   if [ "$mode" = "bot" ]; then
     [ -n "$bot_dir" ] || { mkdir -p "$clone" && chmod 0700 "$clone"; }
   elif [ "$scratch" = 1 ]; then
     mkdir -p "$clone"
     chmod 0700 "$clone"
   elif [ "$forge" = "public" ]; then
+    local git_t0="$SECONDS" clone_rc=0 rem=0
     GIT_LFS_SKIP_SMUDGE=1 GIT_TERMINAL_PROMPT=0 \
-      git -c core.hooksPath=/dev/null -c http.followRedirects=false clone --quiet "$url" "$clone" >&2 \
-      || die "public clone failed for $url" 3
-    sha="$(checkout_branch "$clone" "$branch" "$sha")"
+      timeout --kill-after=3 20 git "${git_cfg[@]}" -c http.followRedirects=false clone --quiet ${ref_args[@]+"${ref_args[@]}"} "$url" "$clone" >&2 \
+      || clone_rc=$?
+    if [ "$clone_rc" -ne 0 ] && [ "$clone_rc" -ne 124 ] && [ "$clone_rc" -ne 137 ] && [ -n "${ref_args[0]:-}" ]; then
+      rem=$(( 20 - (SECONDS - git_t0) ))
+      if [ "$rem" -gt 2 ]; then
+        rm -rf "$clone"
+        clone_rc=0
+        GIT_LFS_SKIP_SMUDGE=1 GIT_TERMINAL_PROMPT=0 \
+          timeout --kill-after=3 "$rem" git -c core.hooksPath=/dev/null -c http.followRedirects=false clone --quiet "$url" "$clone" >&2 \
+          || clone_rc=$?
+      fi
+    fi
+    [ "$clone_rc" -eq 0 ] || {
+      [ "$clone_rc" -eq 124 ] || [ "$clone_rc" -eq 137 ] && die "public clone timed out for $url" 3
+      die "public clone failed for $url" 3
+    }
+    rem=$(( 20 - (SECONDS - git_t0) )); [ "$rem" -gt 0 ] || rem=1
+    sha="$(checkout_branch "$clone" "$branch" "$sha" "" "$rem")"
   else
     key_file="$sb/id_ecdsa"
     ssh-keygen -q -t ecdsa -b 384 -N '' -C "devbox-session:$instance" -f "$key_file"
     sudo -n "$RELAY_KEY_HELPER" add "$instance" "$forge" "$repo.git" < "$key_file.pub" >&2 || die "could not register session key" 3
     MADE_SESSION="$instance"
 
-    local ssh_cmd="ssh -i $key_file -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RELAY_KNOWN_HOSTS -p $RELAY_PORT"
+    local ssh_cmd="ssh -i $key_file -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RELAY_KNOWN_HOSTS -o ConnectTimeout=10 -p $RELAY_PORT"
+    local git_t0="$SECONDS" clone_rc=0 rem=0
     GIT_LFS_SKIP_SMUDGE=1 GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$ssh_cmd" \
-      git -c core.hooksPath=/dev/null clone --quiet "ssh://git-broker@$RELAY_HOST:$RELAY_PORT/$repo.git" "$clone" >&2 \
-      || die "clone failed: forge or relay refused" 3
-    sha="$(checkout_branch "$clone" "$branch" "$sha" "$ssh_cmd")"
+      timeout --kill-after=3 20 git "${git_cfg[@]}" clone --quiet ${ref_args[@]+"${ref_args[@]}"} "ssh://git-broker@$RELAY_HOST:$RELAY_PORT/$repo.git" "$clone" >&2 \
+      || clone_rc=$?
+    if [ "$clone_rc" -ne 0 ] && [ "$clone_rc" -ne 124 ] && [ "$clone_rc" -ne 137 ] && [ -n "${ref_args[0]:-}" ]; then
+      rem=$(( 20 - (SECONDS - git_t0) ))
+      if [ "$rem" -gt 2 ]; then
+        rm -rf "$clone"
+        clone_rc=0
+        GIT_LFS_SKIP_SMUDGE=1 GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$ssh_cmd" \
+          timeout --kill-after=3 "$rem" git -c core.hooksPath=/dev/null clone --quiet "ssh://git-broker@$RELAY_HOST:$RELAY_PORT/$repo.git" "$clone" >&2 \
+          || clone_rc=$?
+      fi
+    fi
+    [ "$clone_rc" -eq 0 ] || {
+      [ "$clone_rc" -eq 124 ] || [ "$clone_rc" -eq 137 ] && die "clone timed out for $repo (forge '$forge')" 3
+      die "clone failed: forge or relay refused" 3
+    }
+    rem=$(( 20 - (SECONDS - git_t0) )); [ "$rem" -gt 0 ] || rem=1
+    sha="$(checkout_branch "$clone" "$branch" "$sha" "$ssh_cmd" "$rem")"
     safe_git -C "$clone" remote set-url origin "ssh://git-broker/$repo.git"
   fi
 

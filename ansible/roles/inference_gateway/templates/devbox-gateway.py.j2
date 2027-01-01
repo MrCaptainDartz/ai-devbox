@@ -35,7 +35,7 @@ SANDBOX_USER = {{ sandbox_user_name | default('devbox') | to_json }}
 PI_ENABLED = True
 PI_MODELS_FILE = "/etc/devbox/pi-models.json"
 PI_SETTINGS_FILE = "/etc/devbox/pi-settings.json"
-PI_SETTINGS_PACKAGES = {{ workspace_image_pi_packages | default(['npm:@juicesharp/rpiv-todo', 'npm:pi-web-access', 'npm:@aliou/pi-processes']) | to_json }}
+PI_SETTINGS_PACKAGES = {{ workspace_image_pi_packages | default(['npm:@juicesharp/rpiv-todo', 'npm:pi-web-access', 'npm:@aliou/pi-processes', 'npm:pi-subagents']) | to_json }}
 BASE_RESERVE, BASE_KEEP = 62144, 25000
 LARGE_RESERVE, LARGE_KEEP = 598576, 50000
 

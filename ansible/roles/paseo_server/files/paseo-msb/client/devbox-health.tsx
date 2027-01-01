@@ -618,7 +618,6 @@ export function DevboxHealthTab({ theme, host, layout }: TabProps) {
         </>
       )}
 
-      {/* Confirm Rebuild All */}
       <Modal
         title={`Rebuild ${data?.workspaces?.outdated ?? 0} outdated workspace${(data?.workspaces?.outdated ?? 0) === 1 ? "" : "s"}`}
         open={confirmRebuildAll}
@@ -651,7 +650,6 @@ export function DevboxHealthTab({ theme, host, layout }: TabProps) {
         </Modal.Content>
       </Modal>
 
-      {/* Confirm Purge Archives */}
       <Modal
         title="Purge archived workspaces"
         open={confirmPurge}
@@ -670,7 +668,6 @@ export function DevboxHealthTab({ theme, host, layout }: TabProps) {
         </Modal.Content>
       </Modal>
 
-      {/* Confirm Reboot Devbox */}
       <Modal
         title="Reboot Devbox host"
         open={confirmReboot}

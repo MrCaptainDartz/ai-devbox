@@ -59,7 +59,7 @@ export function validateLanRule(rule: string): string | null {
 }
 
 export function validateLanRules(rules: readonly string[]): string | null {
-  if (rules.length === 0) return "At least one LAN allow rule is required (e.g. 'private' or '10.20.53.0/24:tcp:22').";
+  if (rules.length === 0) return "At least one LAN allow rule is required (e.g. 'private' or '10.0.0.0/24:tcp:22').";
   if (rules.length > MAX_LAN_RULES) return `Too many LAN rules (max ${MAX_LAN_RULES}).`;
   for (const r of rules) {
     const err = validateLanRule(r);

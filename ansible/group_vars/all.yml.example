@@ -28,7 +28,7 @@ devbox_workspace_lan_enabled: true
 paseo_server_direct_cidrs: []
 # Optional IPv4 CIDRs for direct HTTPS port forwarding (prefer /32 on shared LANs).
 devbox_workspace_forward_direct_cidrs: []
-# devbox_workspace_forward_tls_ip: "10.20.53.3"  # override if reachable LAN IP differs from default_ipv4
+# devbox_workspace_forward_tls_ip: "10.0.0.10"  # override if reachable LAN IP differs from default_ipv4
 # Optional extra internal LAN api_base URLs whitelisted in nftables and selectable from Paseo UI.
 inference_gateway_allowed_lan_bases: []
 
@@ -99,10 +99,10 @@ inference_gateway_models:
     source: ollama
     model: "ergo:cloud"
     vision: false
-#  - alias: cyber-local
+#  - alias: local-llm
 #    source: external
 #    model: "litellm_proxy/my-model"
-#    api_base: "http://10.x.x.x:4000"
+#    api_base: "http://10.0.0.20:4000"
 #    api_key: "sk-..."
 #    context_window: 262144
 #    reasoning: true
@@ -117,7 +117,7 @@ git_broker_forges: []
 devbox_workspace_secrets: []
 #  - name: proxmox-ro
 #    env: PROXMOX_API_TOKEN
-#    hosts: ["pve.infra.local"]
+#    hosts: ["pve.example.local"]
 #    port: 8006
 #    value_src: "~/.secrets/proxmox-ro.token"
 #    description: "Proxmox VE API (read-only)"

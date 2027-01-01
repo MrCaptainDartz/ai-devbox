@@ -97,7 +97,7 @@ async def cmd_refresh(if_expiring: bool) -> None:
     try:
         tokens = await asyncio.wait_for(
             OidcService.from_env().access_tokens(force_refresh=True, require_fresh_id_token=True),
-            timeout=30.0,
+            timeout=120.0,
         )
     except TimeoutError:
         die("timed out refreshing Mistral Vibe OIDC tokens", 3)

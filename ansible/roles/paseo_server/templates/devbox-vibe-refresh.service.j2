@@ -10,7 +10,8 @@ ConditionPathExists={{ paseo_server_user_home }}/.vibe/oidc_tokens.json
 
 [Service]
 Type=oneshot
-TimeoutStartSec=45s
+# Leave headroom for fsync() during heavy disk I/O (e.g. image builds) so SIGTERM cannot interrupt OIDC token rotation before rename.
+TimeoutStartSec=180s
 User={{ paseo_server_user }}
 Group={{ paseo_server_user }}
 Environment=HOME={{ paseo_server_user_home }}

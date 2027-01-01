@@ -660,7 +660,7 @@ export function DevboxHealthTab({ theme, host, layout }: TabProps) {
         <Modal.Content>
           <View style={{ gap: 14 }}>
             <Text style={{ color: c.foregroundMuted, fontSize: 13, lineHeight: 19 }}>
-              {`Permanently destroys ${data?.workspaces?.archived ?? 0} archived workspace${(data?.workspaces?.archived ?? 0) === 1 ? "" : "s"} and prunes unreferenced image cache.\nActive workspaces are untouched.`}
+              {`Permanently deletes ${data?.workspaces?.archived ?? 0} archived workspace${(data?.workspaces?.archived ?? 0) === 1 ? "" : "s"} and unused image cache.`}
             </Text>
             <View style={{ flexDirection: "row", gap: 10 }}>
               <PillButton c={c} label="Cancel" variant="secondary" size="md" flex disabled={purgeMut.isPending} onPress={() => setConfirmPurge(false)} />

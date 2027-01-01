@@ -1461,7 +1461,6 @@ cmd_rebuild() {
   provision_msb_vm "$instance" "$mode" "$forge" "$dir" "$clone" "$guest_root" "$sessions_host" "$sessions" "$mem_mb" "$bot_name_arg" "$key_file" "$internet" "$forge_access" "$secrets_csv" "${lan_allow[@]}"
   MADE_SANDBOX="$instance"
 
-  systemctl --user restart "devbox-workspace@$instance" >&2 8>&- || { journalctl --user -u "devbox-workspace@$instance" -n 20 >&2 8>&- || true; die "SSH endpoint failed to start for $instance" 3; }
   post_boot_guest "$instance" "$mode" "$guest_root"
   if [ "$have_backup" = 1 ]; then
     restore_guest_sessions "$instance" "$backup_tar" && restore_ok=1 || true
@@ -1485,7 +1484,8 @@ cmd_rebuild() {
      + (if $forge_access == "deny" then {forgeAccess: false} else {} end)
      + ({botName: $bot_name, imageKey: $img_key, imageDigest: $img_digest, imageBuilt: $img_built} | with_entries(select(.value != "")))'
 
-  wait_ssh_ready "$instance" "$port" 8>&- || { journalctl --user -u "devbox-workspace@$instance" -n 20 >&2 8>&- || true; die "SSH endpoint is not ready for $instance" 3; }
+  # Leave rebuilt microVMs sleeping so manual or batch rebuilds never pile up host RAM; next use wakes automatically.
+  _stop_vm "$instance" || true
   touch "$dir/.devbox/last_active" 2>/dev/null || true
   ROLLBACK=0
   RESTORE_INST=""
@@ -1961,6 +1961,40 @@ cmd_prune() {
   else
     say "dry run: pass --apply to remove (also prunes unreferenced msb image cache)"
   fi
+}
+
+cmd_purge_archives() {
+  [ "$#" -eq 0 ] || usage
+  mkdir -p "$ROOT"; exec 8>"$LOCK_FILE"; flock 8
+  local -a metas=() archived_insts=()
+  collect_metas metas
+  if [ -n "${metas[0]:-}" ]; then
+    mapfile -t archived_insts < <(
+      jq -r 'select((.archived // false) == true and (.creating // false) == false) | .instance // empty' "${metas[@]}" 2>/dev/null || true
+    )
+  fi
+  local purged=0 stale=0 inst found
+  for inst in ${archived_insts[@]+"${archived_insts[@]}"}; do
+    [ -n "$inst" ] || continue
+    if _destroy_unlocked "$inst"; then
+      purged=$((purged + 1))
+    else
+      say "warning: failed to purge archived sandbox $inst"
+    fi
+  done
+  while IFS=$'\t' read -r inst _repo; do
+    [ -n "${inst:-}" ] || continue
+    [ -d "$IMPORTS_DIR/$inst" ] && continue
+    found="$(find_instance "$inst")"
+    if [ -z "$found" ] || [ "$(meta_get '.archived // false' "$found" 2>/dev/null || echo false)" = "true" ]; then
+      if sudo -n "$RELAY_KEY_HELPER" rm "$inst" >&2 8>&-; then
+        stale=$((stale + 1))
+      fi
+    fi
+  done < <(sudo -n "$RELAY_KEY_HELPER" list 2>/dev/null 8>&- || true)
+  _prune_image_cache
+  exec 8>&-
+  printf '{"purgedArchives":%d,"staleRelaySessions":%d}\n' "$purged" "$stale"
 }
 
 cmd_secret() {
@@ -2723,15 +2757,16 @@ cmd_diag() {
   local -a img_meta=()
   mapfile -t img_meta < <(read_image_manifest)
   local cur_key="${img_meta[0]:-}"
+  local img_built="${img_meta[2]:-}"
   local cur_spec; cur_spec="$(current_spec_hash)"
   python3 - "$MSB" "$MSB_HOME" "$TREES_ROOT" "$MIN_FREE_DISK_GB" "$MIN_FREE_MEM_MB" \
     "$MEMORY_MB" "$BOT_MEMORY_MB" "$GIT_BROKER_ENABLED" "$RELAY_PORT" "$VIBE_KEYRING_PORT" \
-    "$cur_key" "$cur_spec" "${metas[@]}" <<'PY'
+    "$cur_key" "$cur_spec" "$img_built" "$SECRETS_INDEX" "$SECRETS_VALUES" "$FORGES_INDEX" "${metas[@]}" <<'PY'
 import datetime, fcntl, glob, json, os, re, stat, struct, subprocess, sys, time
 
 (msb_bin, msb_home, trees_root, min_disk_gb, min_mem_mb,
  worker_mem_mb, bot_mem_mb, git_broker_enabled, relay_port, vibe_port,
- cur_key, cur_spec, *meta_paths) = sys.argv[1:]
+ cur_key, cur_spec, img_built, sec_idx_path, sec_val_dir, forges_idx_path, *meta_paths) = sys.argv[1:]
 
 min_disk_gb = int(min_disk_gb)
 min_mem_mb = int(min_mem_mb)
@@ -2862,7 +2897,54 @@ try:
 except Exception:
     pass
 
+live_secrets = {}
+try:
+    if os.path.isfile(sec_idx_path):
+        with open(sec_idx_path, "r", encoding="utf-8") as fh:
+            raw_sec = json.load(fh)
+        if isinstance(raw_sec, dict):
+            for k, v in raw_sec.items():
+                vp = os.path.join(sec_val_dir, f"{k}.secret")
+                if isinstance(v, dict) and os.path.isfile(vp) and os.path.getsize(vp) > 0:
+                    live_secrets[k] = {"env": v.get("env"), "hosts": list(v.get("hosts") or []), "port": int(v.get("port", 443))}
+except Exception:
+    pass
+
+live_forges = {}
+try:
+    if os.path.isfile(forges_idx_path):
+        with open(forges_idx_path, "r", encoding="utf-8") as fh:
+            raw_fg = json.load(fh)
+        if isinstance(raw_fg, dict):
+            for k, v in raw_fg.items():
+                if isinstance(v, dict):
+                    live_forges[k] = {"host": v.get("host") or "", "apiHosts": sorted(v.get("apiHosts") or [])}
+except Exception:
+    pass
+
+def is_meta_outdated(m: dict) -> bool:
+    if cur_spec and (m.get("specHash") or "") != cur_spec:
+        return True
+    if cur_key and (m.get("imageKey") or "") != cur_key:
+        return True
+    for s in (m.get("secrets") or []):
+        ls = live_secrets.get(s)
+        ms = (m.get("secretSpecs") or {}).get(s)
+        if not ls or not isinstance(ms, dict):
+            return True
+        if ls != {"env": ms.get("env"), "hosts": list(ms.get("hosts") or []), "port": int(ms.get("port", 443))}:
+            return True
+    fg = m.get("forge") or ""
+    if fg not in ("", "public", "none") and m.get("forgeAccess", True) is not False:
+        mf = m.get("forgeSpec")
+        if isinstance(mf, dict):
+            lf = live_forges.get(fg)
+            if not lf or lf != {"host": mf.get("host") or "", "apiHosts": sorted(mf.get("apiHosts") or [])}:
+                return True
+    return False
+
 active_metas = []
+outdated_instances = []
 counts = {"running": 0, "stopped": 0, "archived": 0, "outdated": 0}
 for mp in meta_paths:
     try:
@@ -2883,8 +2965,9 @@ for mp in meta_paths:
         counts["running"] += 1
     else:
         counts["stopped"] += 1
-    if (cur_spec and (m.get("specHash") or "") != cur_spec) or (cur_key and (m.get("imageKey") or "") != cur_key):
+    if is_meta_outdated(m):
         counts["outdated"] += 1
+        outdated_instances.append(inst)
     active_metas.append((m, state))
 
 # Live resident RAM per running microVM (only query msb metrics when at least one is running).
@@ -2971,8 +3054,10 @@ for m, _state in active_metas:
 listen_ports = listening_loopback_ports()
 print(json.dumps({
     "minFreeMemMb": min_mem_mb,
+    "imageBuiltAt": img_built or None,
     "msbDisk": msb_disk,
     "workspaces": counts,
+    "outdatedInstances": outdated_instances,
     "topRam": top_ram[:3],
     "topDisk": top_disk[:3],
     "secretViolations24h": violations,
@@ -3145,6 +3230,7 @@ case "${1:-}" in
   cleanup-import) shift; cmd_cleanup_import "$@" ;;
   ls)             shift; cmd_ls "$@" ;;
   prune)          shift; cmd_prune "$@" ;;
+  purge-archives) shift; cmd_purge_archives "$@" ;;
   doctor)         cmd_doctor ;;
   diag)           shift; cmd_diag "$@" ;;
   settings)       shift; cmd_settings "$@" ;;

@@ -1,0 +1,22 @@
+#!/bin/bash
+# Narrow root host control helper invoked by Paseo via whitelisted sudoers (no arbitrary args).
+set -euo pipefail
+
+[ "$#" -eq 1 ] || { echo "devbox-host-ctl: usage: devbox-host-ctl <refresh-image|reboot>" >&2; exit 2; }
+[ "$(id -u)" -eq 0 ] || { echo "devbox-host-ctl: must run as root" >&2; exit 3; }
+
+case "$1" in
+  refresh-image)
+    /usr/bin/systemctl start --no-block devbox-image-refresh.service
+    printf '{"started":true}\n'
+    ;;
+  reboot)
+    # Short delay lets the Paseo RPC reply reach the client before systemd stops paseo-server.
+    /usr/bin/systemd-run --quiet --on-active=2 --unit=devbox-operator-reboot --description="Devbox operator reboot" /usr/bin/systemctl reboot
+    printf '{"scheduled":true}\n'
+    ;;
+  *)
+    echo "devbox-host-ctl: unsupported command '$1'" >&2
+    exit 2
+    ;;
+esac

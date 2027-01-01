@@ -453,6 +453,27 @@
   changed_when: (devbox_kickstart_settings.stdout | default('{}') | from_json).changed | default(false)
   when: (_settings_patch | length) > 0
 
+- name: Deploy the narrow host control helper (refresh-image and reboot only)
+  ansible.builtin.template:
+    src: devbox-host-ctl.j2
+    dest: /usr/local/sbin/devbox-host-ctl
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Allow Paseo to invoke devbox-host-ctl for image refresh and host reboot
+  ansible.builtin.copy:
+    content: |
+      Defaults:{{ dev_name | default('paseo') }} env_reset, !setenv
+      {{ dev_name | default('paseo') }} ALL=(root) NOPASSWD: \
+        /usr/local/sbin/devbox-host-ctl refresh-image, \
+        /usr/local/sbin/devbox-host-ctl reboot
+    dest: /etc/sudoers.d/devbox-host-ctl
+    owner: root
+    group: root
+    mode: '0440'
+    validate: visudo -cf %s
+
 - name: Create the user unit directory
   ansible.builtin.file:
     path: "{{ devbox_workspace_unit_dir }}"

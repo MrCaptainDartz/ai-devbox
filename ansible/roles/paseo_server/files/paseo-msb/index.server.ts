@@ -2131,6 +2131,9 @@ export default function contribute(server: PluginServerContext) {
       gatewayEnabled: RUNTIME_CONFIG.gatewayEnabled,
       ollamaEnabled: RUNTIME_CONFIG.ollamaUsageEnabled,
       runHelper,
+      onInstanceStopped: (instance) => stopPortForwardsForInstance(instance),
+      onSandboxesChanged: async () => { await refreshSandboxState(true); },
+      isDisposed,
     }),
     registerSettings(server, {
       paseoUserHome: RUNTIME_CONFIG.paseoUserHome,

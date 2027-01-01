@@ -41,10 +41,22 @@ export const workspaceCountsSchema = z.object({
   outdated: z.number().int().nonnegative(),
 });
 
+export const rebuildAllStateSchema = z.object({
+  status: z.enum(["idle", "running", "succeeded", "failed"]),
+  total: z.number().int().nonnegative(),
+  completed: z.number().int().nonnegative(),
+  current: z.string().optional(),
+  failed: z.array(z.object({ instance: z.string(), error: z.string() })),
+  startedAt: z.string().optional(),
+  finishedAt: z.string().optional(),
+});
+
 export const helperDiagSchema = z.object({
   minFreeMemMb: z.number().int().nonnegative().optional(),
+  imageBuiltAt: z.string().nullable().optional(),
   msbDisk: diskUsageSchema.nullable().optional(),
   workspaces: workspaceCountsSchema.nullable().optional(),
+  outdatedInstances: z.array(z.string()).optional(),
   topRam: z.array(topRamWorkspaceSchema).optional(),
   topDisk: z.array(topDiskWorkspaceSchema).optional(),
   secretViolations24h: z.number().int().nonnegative().nullable().optional(),
@@ -56,6 +68,7 @@ export const helperDiagSchema = z.object({
 
 export const healthSnapshotSchema = z.object({
   collectedAt: z.string(),
+  imageBuiltAt: z.string().nullable(),
   host: z.object({
     memTotalMb: z.number().int().nonnegative(),
     memUsedMb: z.number().int().nonnegative(),
@@ -82,6 +95,7 @@ export const healthSnapshotSchema = z.object({
     gitBroker: z.boolean().nullable(),
     vibeKeyring: z.boolean().nullable(),
   }).nullable(),
+  rebuildAll: rebuildAllStateSchema,
   diagError: z.string().optional(),
 });
 
@@ -90,9 +104,43 @@ export type DiskUsage = z.infer<typeof diskUsageSchema>;
 export type ServiceHealth = z.infer<typeof serviceHealthSchema>;
 export type TopRamWorkspace = z.infer<typeof topRamWorkspaceSchema>;
 export type TopDiskWorkspace = z.infer<typeof topDiskWorkspaceSchema>;
+export type RebuildAllState = z.infer<typeof rebuildAllStateSchema>;
 
 export const getHealthRpc = defineRpc({
   name: "devbox.health.get",
   input: z.object({}),
   output: healthSnapshotSchema,
+});
+
+export const sleepWorkspaceRpc = defineRpc({
+  name: "devbox.health.sleep_workspace",
+  input: z.object({ instance: z.string().regex(/^[a-z0-9][a-z0-9-]{0,31}$/) }),
+  output: z.object({ ok: z.literal(true) }),
+});
+
+export const purgeArchivesRpc = defineRpc({
+  name: "devbox.health.purge_archives",
+  input: z.object({}),
+  output: z.object({
+    purgedArchives: z.number().int().nonnegative(),
+    staleRelaySessions: z.number().int().nonnegative(),
+  }),
+});
+
+export const rebuildOutdatedRpc = defineRpc({
+  name: "devbox.health.rebuild_outdated",
+  input: z.object({}),
+  output: rebuildAllStateSchema,
+});
+
+export const refreshImageRpc = defineRpc({
+  name: "devbox.health.refresh_image",
+  input: z.object({}),
+  output: z.object({ started: z.literal(true) }),
+});
+
+export const rebootHostRpc = defineRpc({
+  name: "devbox.health.reboot_host",
+  input: z.object({}),
+  output: z.object({ scheduled: z.literal(true) }),
 });

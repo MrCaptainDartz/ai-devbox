@@ -805,7 +805,10 @@
       out="$(sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} secret list --json)"
       printf '%s\n' "$out" | jq -e 'type == "array"' >/dev/null
       diag_out="$(sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} diag)"
-      printf '%s\n' "$diag_out" | jq -e '(.msbDisk | type == "object") and (.sockets | type == "object") and (.workspaces | type == "object") and (.topRam | type == "array") and (.topDisk | type == "array") and (.secretViolations24h | type == "number")' >/dev/null
+      printf '%s\n' "$diag_out" | jq -e '(.msbDisk | type == "object") and (.sockets | type == "object") and (.workspaces | type == "object") and (.outdatedInstances | type == "array") and (.topRam | type == "array") and (.topDisk | type == "array") and (.secretViolations24h | type == "number")' >/dev/null
+      rc=0
+      sudo -n /usr/local/sbin/devbox-host-ctl invalid-op >/dev/null 2>&1 || rc=$?
+      [ "$rc" -eq 1 ] || [ "$rc" -eq 2 ] || { echo "expected refusal for invalid devbox-host-ctl op, got $rc" >&2; exit 1; }
       set_out="$(sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} settings get)"
       printf '%s\n' "$set_out" | jq -e '(.gitUserName | type == "string") and (.gitUserEmail | type == "string") and (.idleStopMinutes | type == "number") and (.defaultMemoryGb | type == "number")' >/dev/null
       rc=0

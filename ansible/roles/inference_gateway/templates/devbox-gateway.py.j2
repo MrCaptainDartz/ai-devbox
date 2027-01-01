@@ -723,7 +723,7 @@ def cmd_update(raw_alias: str) -> None:
                     die("'contextWindow' is required", 2)
                 new_ctx = val
                 target["contextWindow"] = new_ctx
-                is_cloud = "cloud" in alias
+                is_cloud = "cloud" in alias or target["model"].endswith((":cloud", "-cloud"))
                 target["maxTokens"] = min(65_536 if is_cloud else 32_768, max(256, new_ctx // 2))
             if "reasoning" in payload:
                 if not isinstance(payload["reasoning"], bool):
@@ -804,6 +804,9 @@ def cmd_settings_get() -> None:
 
 def cmd_settings_set() -> None:
     payload = parse_json_stdin()
+    unknown = set(payload) - {"defaultThinkingLevel"}
+    if unknown:
+        die(f"unknown setting(s): {', '.join(sorted(unknown))}", 2)
     lvl = payload.get("defaultThinkingLevel")
     if not isinstance(lvl, str) or lvl not in VALID_THINKING_LEVELS:
         die(f"defaultThinkingLevel must be one of: {', '.join(VALID_THINKING_LEVELS)}", 2)

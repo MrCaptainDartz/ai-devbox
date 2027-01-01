@@ -1,6 +1,6 @@
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
-import { execFile, spawn } from "node:child_process";
-import { chmodSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { WORKER_MEMORY_PRESETS_GB } from "../shared/config";
@@ -12,6 +12,7 @@ import {
   type DevboxSettings,
   type PiThinkingLevel,
 } from "../shared/settings";
+import { atomicWrite, spawnWithStdinJson } from "./agents";
 
 const execFileAsync = promisify(execFile);
 
@@ -35,56 +36,10 @@ interface GatewaySettingsResult {
   hostPi?: { models?: Record<string, unknown>; settings?: Record<string, unknown> };
 }
 
-function lastErrorLine(stderr: string, fallback: unknown): Error {
-  const lines = stderr.trim().split("\n").map((l) => l.trim()).filter(Boolean);
-  return lines.length > 0 ? new Error(lines[lines.length - 1]) : (fallback instanceof Error ? fallback : new Error(String(fallback)));
-}
-
-function atomicWrite(path: string, content: string): void {
-  const tmp = `${path}.tmp.${process.pid}.${Date.now()}`;
-  try {
-    writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600 });
-    chmodSync(tmp, 0o600);
-    renameSync(tmp, path);
-  } catch (err) {
-    try { unlinkSync(tmp); } catch {}
-    throw err;
-  }
-}
-
-function spawnGatewayStdinJson<T>(helperBin: string, args: string[], stdinText: string, timeoutMs = 15_000): Promise<T> {
-  return new Promise((resolveOut, rejectOut) => {
-    const child = spawn("sudo", ["-n", helperBin, ...args], { stdio: ["pipe", "pipe", "pipe"] });
-    let stdout = "", stderr = "", settled = false;
-    const finish = (err: Error | null, out = "") => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (err) rejectOut(err);
-      else {
-        try { resolveOut(JSON.parse(out.trim()) as T); }
-        catch (e) { rejectOut(e instanceof Error ? e : new Error(String(e))); }
-      }
-    };
-    const timer = setTimeout(() => {
-      try { child.kill("SIGTERM"); } catch {}
-      finish(new Error("devbox-gateway timed out."));
-    }, timeoutMs);
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (c: string) => { if (stdout.length < 1024 * 1024) stdout += c; });
-    child.stderr.on("data", (c: string) => { if (stderr.length < 128 * 1024) stderr += c; });
-    child.once("error", (err) => finish(err));
-    child.once("close", (code) => finish(code === 0 ? null : lastErrorLine(stderr, `devbox-gateway exited with code ${code ?? "?"}`), stdout));
-    child.stdin.on("error", () => {});
-    child.stdin.end(stdinText, "utf8");
-  });
-}
-
-function parseThinkingLevel(raw: unknown): PiThinkingLevel {
+function parseThinkingLevel(raw: unknown): PiThinkingLevel | null {
   return typeof raw === "string" && (PI_THINKING_LEVELS as readonly string[]).includes(raw)
     ? (raw as PiThinkingLevel)
-    : "max";
+    : null;
 }
 
 export function registerSettings(server: PluginServerContext, cfg: SettingsRuntimeConfig): () => void {
@@ -102,7 +57,7 @@ export function registerSettings(server: PluginServerContext, cfg: SettingsRunti
       });
       return parseThinkingLevel((JSON.parse(stdout.trim()) as GatewaySettingsResult).defaultThinkingLevel);
     } catch {
-      return "max";
+      return null;
     }
   }
 
@@ -116,7 +71,7 @@ export function registerSettings(server: PluginServerContext, cfg: SettingsRunti
     });
   }
 
-  async function buildSnapshot(ws: HelperSettingsPayload, piLevel: PiThinkingLevel | null): Promise<DevboxSettings> {
+  function buildSnapshot(ws: HelperSettingsPayload, piLevel: PiThinkingLevel | null): DevboxSettings {
     return devboxSettingsSchema.parse({
       gitUserName: ws.gitUserName,
       gitUserEmail: ws.gitUserEmail,
@@ -137,14 +92,14 @@ export function registerSettings(server: PluginServerContext, cfg: SettingsRunti
       const wsPatch: Record<string, unknown> = {};
       if (input.gitUserName !== undefined) {
         const name = input.gitUserName.trim();
-        if (!name || name.length > 80 || /[\x00-\x1f\x7f]/.test(name)) {
-          throw new Error("Git author name must be 1..80 printable characters.");
+        if (!name || name.length > 80 || name.startsWith("-") || /[\x00-\x1f\x7f]/.test(name)) {
+          throw new Error("Git author name must be 1..80 printable characters and not start with '-'.");
         }
         wsPatch.gitUserName = name;
       }
       if (input.gitUserEmail !== undefined) {
         const email = input.gitUserEmail.trim();
-        if (!email || email.length > 120 || !email.includes("@") || /[\s\x00-\x1f\x7f]/.test(email)) {
+        if (!email || email.length > 120 || email.startsWith("-") || !email.includes("@") || /[\s\x00-\x1f\x7f]/.test(email)) {
           throw new Error("Git author email must be a valid email address.");
         }
         wsPatch.gitUserEmail = email;
@@ -175,10 +130,11 @@ export function registerSettings(server: PluginServerContext, cfg: SettingsRunti
 
       let piLevel: PiThinkingLevel | null;
       if (input.piDefaultThinkingLevel !== undefined && cfg.gatewayEnabled) {
-        const res = await spawnGatewayStdinJson<GatewaySettingsResult>(
-          cfg.gatewayHelperBin,
-          ["settings", "set"],
+        const res = await spawnWithStdinJson<GatewaySettingsResult>(
+          "sudo",
+          ["-n", cfg.gatewayHelperBin, "settings", "set"],
           JSON.stringify({ defaultThinkingLevel: input.piDefaultThinkingLevel }),
+          15_000,
         );
         await writeHostPiSettings(res.hostPi, paseo);
         piLevel = parseThinkingLevel(res.defaultThinkingLevel);

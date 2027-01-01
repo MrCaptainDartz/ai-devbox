@@ -80,25 +80,31 @@
          if (workspace_image_manifest.content | default('')) else 'no manifest' }}
       {% if workspace_image_build is changed %}· built now{% else %}· reused (recipe unchanged){% endif %}
 
-- name: Deploy nightly workspace image refresh service and timer
+- name: Deploy workspace image refresh service (used by nightly timer and on-demand Health button)
   ansible.builtin.template:
-    src: "{{ item }}.j2"
-    dest: "/etc/systemd/system/{{ item }}"
+    src: devbox-image-refresh.service.j2
+    dest: /etc/systemd/system/devbox-image-refresh.service
     owner: root
     group: root
     mode: '0644'
-  loop:
-    - devbox-image-refresh.service
-    - devbox-image-refresh.timer
-  register: workspace_image_refresh_units
+  register: workspace_image_refresh_service
+
+- name: Deploy nightly workspace image refresh timer
+  ansible.builtin.template:
+    src: devbox-image-refresh.timer.j2
+    dest: /etc/systemd/system/devbox-image-refresh.timer
+    owner: root
+    group: root
+    mode: '0644'
+  register: workspace_image_refresh_timer_unit
   when: workspace_image_refresh_enabled | default(true)
 
 - name: Enable, restart, or disable nightly workspace image refresh timer
   ansible.builtin.systemd_service:
     name: devbox-image-refresh.timer
     enabled: "{{ workspace_image_refresh_enabled | default(true) | bool }}"
-    state: "{{ 'restarted' if ((workspace_image_refresh_enabled | default(true) | bool) and (workspace_image_refresh_units.changed | default(false))) else ('started' if (workspace_image_refresh_enabled | default(true) | bool) else 'stopped') }}"
-    daemon_reload: "{{ workspace_image_refresh_units.changed | default(false) }}"
+    state: "{{ 'restarted' if ((workspace_image_refresh_enabled | default(true) | bool) and ((workspace_image_refresh_service.changed | default(false)) or (workspace_image_refresh_timer_unit.changed | default(false)))) else ('started' if (workspace_image_refresh_enabled | default(true) | bool) else 'stopped') }}"
+    daemon_reload: "{{ (workspace_image_refresh_service.changed | default(false)) or (workspace_image_refresh_timer_unit.changed | default(false)) }}"
   register: workspace_image_refresh_timer
   failed_when: >-
     (workspace_image_refresh_timer.failed | default(false))

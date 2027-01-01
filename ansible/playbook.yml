@@ -32,7 +32,8 @@
 
     - name: Pre-flight check per-model source, vision, context_window, and compaction overrides
       vars:
-        ctx_val: "{{ (item.context_window | default(1048576 if ('cloud' in (item.alias | default(''))) else 262144)) | int }}"
+        is_cloud_model: "{{ ('cloud' in (item.alias | default(''))) or ((item.model | default('')) is match('.*[:\\-]cloud$')) }}"
+        ctx_val: "{{ (item.context_window | default(1048576 if (is_cloud_model | bool) else 262144)) | int }}"
         raw_reserve: >-
           {{ 598576 if (ctx_val | int) >= 800000
              else (262144 if (ctx_val | int) >= 400000

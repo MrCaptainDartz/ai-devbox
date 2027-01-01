@@ -12,7 +12,9 @@ case "$1" in
     ;;
   reboot)
     # Short delay lets the Paseo RPC reply reach the client before systemd stops paseo-server.
-    /usr/bin/systemd-run --quiet --on-active=2 --unit=devbox-operator-reboot --description="Devbox operator reboot" /usr/bin/systemctl reboot
+    if ! /usr/bin/systemctl is-active --quiet devbox-operator-reboot.timer 2>/dev/null; then
+      /usr/bin/systemd-run --quiet --on-active=2 --unit=devbox-operator-reboot --description="Devbox operator reboot" /usr/bin/systemctl reboot
+    fi
     printf '{"scheduled":true}\n'
     ;;
   *)

@@ -46,9 +46,20 @@ export const rebuildAllStateSchema = z.object({
   total: z.number().int().nonnegative(),
   completed: z.number().int().nonnegative(),
   current: z.string().optional(),
-  failed: z.array(z.object({ instance: z.string(), error: z.string() })),
+  currentLabel: z.string().optional(),
+  failed: z.array(z.object({ instance: z.string(), label: z.string(), error: z.string() })),
   startedAt: z.string().optional(),
   finishedAt: z.string().optional(),
+});
+
+export const purgeArchivesStateSchema = z.object({
+  status: z.enum(["idle", "running", "succeeded", "failed"]),
+  purgedArchives: z.number().int().nonnegative(),
+  failedArchives: z.number().int().nonnegative(),
+  staleRelaySessions: z.number().int().nonnegative(),
+  startedAt: z.string().optional(),
+  finishedAt: z.string().optional(),
+  error: z.string().optional(),
 });
 
 export const helperDiagSchema = z.object({
@@ -88,6 +99,7 @@ export const healthSnapshotSchema = z.object({
   services: z.array(serviceHealthSchema),
   msbDisk: diskUsageSchema.nullable(),
   workspaces: workspaceCountsSchema.nullable(),
+  outdatedLabels: z.array(z.string()),
   topRam: z.array(topRamWorkspaceSchema),
   topDisk: z.array(topDiskWorkspaceSchema),
   secretViolations24h: z.number().int().nonnegative().nullable(),
@@ -96,6 +108,7 @@ export const healthSnapshotSchema = z.object({
     vibeKeyring: z.boolean().nullable(),
   }).nullable(),
   rebuildAll: rebuildAllStateSchema,
+  purgeArchives: purgeArchivesStateSchema,
   diagError: z.string().optional(),
 });
 
@@ -105,6 +118,7 @@ export type ServiceHealth = z.infer<typeof serviceHealthSchema>;
 export type TopRamWorkspace = z.infer<typeof topRamWorkspaceSchema>;
 export type TopDiskWorkspace = z.infer<typeof topDiskWorkspaceSchema>;
 export type RebuildAllState = z.infer<typeof rebuildAllStateSchema>;
+export type PurgeArchivesState = z.infer<typeof purgeArchivesStateSchema>;
 
 export const getHealthRpc = defineRpc({
   name: "devbox.health.get",
@@ -121,10 +135,7 @@ export const sleepWorkspaceRpc = defineRpc({
 export const purgeArchivesRpc = defineRpc({
   name: "devbox.health.purge_archives",
   input: z.object({}),
-  output: z.object({
-    purgedArchives: z.number().int().nonnegative(),
-    staleRelaySessions: z.number().int().nonnegative(),
-  }),
+  output: purgeArchivesStateSchema,
 });
 
 export const rebuildOutdatedRpc = defineRpc({

@@ -1226,7 +1226,7 @@ function WorkspaceApprovalFooter({ agentId, host, theme }: PluginChatFooterItemP
                 <Text style={{ color: c.foregroundMuted, fontSize: 12, flexShrink: 1 }} numberOfLines={1}>
                   {req.project}{req.branch ? ` · ${req.branch}` : ""}
                 </Text>
-                {req.memoryGb && req.memoryGb !== WORKER_MEMORY_DEFAULT_GB ? (
+                {req.memoryGb ? (
                   <Text style={{ color: yellow, fontSize: 12, fontWeight: "600", flexShrink: 0 }}>
                     {req.memoryGb}G
                   </Text>

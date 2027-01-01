@@ -1,5 +1,5 @@
-import { type PluginScreenProps, useRpc, useToast } from "@getpaseo/plugin/client";
-import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui";
+import { type PluginScreenProps, useRpc } from "@getpaseo/plugin/client";
+import { Icon, Modal, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { Text, View } from "react-native";
@@ -119,7 +119,10 @@ export function DevboxHealthTab({ theme, host, layout }: TabProps) {
   const [confirmPurge, setConfirmPurge] = useState(false);
   const [confirmRebuildAll, setConfirmRebuildAll] = useState(false);
   const [confirmReboot, setConfirmReboot] = useState(false);
+  const [dismissedRebuildAt, setDismissedRebuildAt] = useState<string | null>(null);
   const watchedRebuildRef = useRef<string | null>(null);
+  const watchedPurgeRef = useRef<string | null>(null);
+  const watchedImgRefreshRef = useRef(false);
 
   const healthKey = ["devbox-health", host.id] as const;
   const healthQuery = useQuery({
@@ -129,7 +132,7 @@ export function DevboxHealthTab({ theme, host, layout }: TabProps) {
     refetchInterval: (q) => {
       const snap = q.state.data;
       if (!snap) return false;
-      if (snap.rebuildAll.status === "running") return 2_500;
+      if (snap.rebuildAll.status === "running" || snap.purgeArchives.status === "running") return 2_500;
       const imgSvc = snap.services.find((s) => s.name === "devbox-image-refresh.service");
       if (imgSvc && (imgSvc.state === "activating" || imgSvc.state === "active")) return 4_000;
       return false;
@@ -138,6 +141,24 @@ export function DevboxHealthTab({ theme, host, layout }: TabProps) {
 
   const data = healthQuery.data;
   const rebuildAll = data?.rebuildAll;
+  const purgeState = data?.purgeArchives;
+  const imgRefreshSvc = data?.services.find((s) => s.name === "devbox-image-refresh.service");
+
+  useEffect(() => {
+    if (!imgRefreshSvc) return;
+    if (imgRefreshSvc.state === "activating" || imgRefreshSvc.state === "active") {
+      watchedImgRefreshRef.current = true;
+      return;
+    }
+    if (!watchedImgRefreshRef.current) return;
+    watchedImgRefreshRef.current = false;
+    void queryClient.invalidateQueries({ queryKey: ["devbox-sandbox-status", host.id] });
+    if (imgRefreshSvc.state === "failed" || (imgRefreshSvc.result && imgRefreshSvc.result !== "success")) {
+      toast.error("Workspace image refresh failed");
+    } else {
+      toast.show("Workspace image refreshed", { variant: "success" });
+    }
+  }, [imgRefreshSvc?.state, imgRefreshSvc?.result, imgRefreshSvc?.lastRunIso, host.id, queryClient, toast]);
 
   useEffect(() => {
     if (!rebuildAll || !rebuildAll.startedAt) return;
@@ -149,11 +170,32 @@ export function DevboxHealthTab({ theme, host, layout }: TabProps) {
     watchedRebuildRef.current = null;
     void queryClient.invalidateQueries({ queryKey: ["devbox-sandbox-status", host.id] });
     if (rebuildAll.status === "succeeded") {
-      toast.success(`Rebuilt ${rebuildAll.completed} workspace${rebuildAll.completed === 1 ? "" : "s"} (sleeping)`);
+      toast.show(`Rebuilt ${rebuildAll.completed} workspace${rebuildAll.completed === 1 ? "" : "s"} (sleeping)`, { variant: "success" });
     } else if (rebuildAll.status === "failed") {
       toast.error(`Rebuild finished with ${rebuildAll.failed.length} error${rebuildAll.failed.length === 1 ? "" : "s"}`);
     }
   }, [rebuildAll?.status, rebuildAll?.startedAt, rebuildAll?.completed, rebuildAll?.failed.length, host.id, queryClient, toast]);
+
+  useEffect(() => {
+    if (!purgeState || !purgeState.startedAt) return;
+    if (purgeState.status === "running") {
+      watchedPurgeRef.current = purgeState.startedAt;
+      return;
+    }
+    if (watchedPurgeRef.current !== purgeState.startedAt) return;
+    watchedPurgeRef.current = null;
+    void queryClient.invalidateQueries({ queryKey: ["devbox-sandbox-status", host.id] });
+    if (purgeState.status === "succeeded") {
+      toast.show(
+        purgeState.purgedArchives > 0
+          ? `Purged ${purgeState.purgedArchives} archived workspace${purgeState.purgedArchives === 1 ? "" : "s"}`
+          : "Image cache pruned (no archived workspaces)",
+        { variant: "success" },
+      );
+    } else if (purgeState.status === "failed") {
+      toast.error(purgeState.error || "Failed to purge archived workspaces");
+    }
+  }, [purgeState?.status, purgeState?.startedAt, purgeState?.purgedArchives, purgeState?.failedArchives, purgeState?.error, host.id, queryClient, toast]);
 
   const sleepMut = useMutation({
     mutationFn: async (instance: string) => {
@@ -161,7 +203,7 @@ export function DevboxHealthTab({ theme, host, layout }: TabProps) {
       return sleepWorkspace({ instance });
     },
     onSuccess: () => {
-      toast.success("Workspace put to sleep");
+      toast.show("Workspace put to sleep", { variant: "success" });
       void queryClient.invalidateQueries({ queryKey: healthKey });
       void queryClient.invalidateQueries({ queryKey: ["devbox-sandbox-status", host.id] });
     },
@@ -171,15 +213,13 @@ export function DevboxHealthTab({ theme, host, layout }: TabProps) {
 
   const purgeMut = useMutation({
     mutationFn: () => purgeArchives({}),
-    onSuccess: (res) => {
+    onSuccess: (state) => {
       setConfirmPurge(false);
-      toast.success(
-        res.purgedArchives > 0
-          ? `Purged ${res.purgedArchives} archived workspace${res.purgedArchives === 1 ? "" : "s"}`
-          : "Image cache pruned (no archived workspaces)",
-      );
+      if (state.status === "running" && state.startedAt) {
+        watchedPurgeRef.current = state.startedAt;
+        toast.show("Purging archived workspaces…", { variant: "info" });
+      }
       void queryClient.invalidateQueries({ queryKey: healthKey });
-      void queryClient.invalidateQueries({ queryKey: ["devbox-sandbox-status", host.id] });
     },
     onError: (err) => toast.error(errMsg(err)),
   });
@@ -188,9 +228,12 @@ export function DevboxHealthTab({ theme, host, layout }: TabProps) {
     mutationFn: () => rebuildOutdated({}),
     onSuccess: (state) => {
       setConfirmRebuildAll(false);
+      setDismissedRebuildAt(null);
       if (state.status === "running" && state.startedAt) {
         watchedRebuildRef.current = state.startedAt;
-        toast.info(`Rebuilding ${state.total} outdated workspace${state.total === 1 ? "" : "s"}…`);
+        toast.show(`Rebuilding ${state.total} outdated workspace${state.total === 1 ? "" : "s"}…`, { variant: "info" });
+      } else if (state.status === "idle") {
+        toast.show("All workspaces are already up to date", { variant: "info" });
       }
       void queryClient.invalidateQueries({ queryKey: healthKey });
     },
@@ -200,7 +243,8 @@ export function DevboxHealthTab({ theme, host, layout }: TabProps) {
   const refreshImgMut = useMutation({
     mutationFn: () => refreshImage({}),
     onSuccess: () => {
-      toast.info("Workspace image refresh started");
+      watchedImgRefreshRef.current = true;
+      toast.show("Workspace image refresh started", { variant: "info" });
       void queryClient.invalidateQueries({ queryKey: healthKey });
     },
     onError: (err) => toast.error(errMsg(err)),
@@ -210,7 +254,7 @@ export function DevboxHealthTab({ theme, host, layout }: TabProps) {
     mutationFn: () => rebootHost({}),
     onSuccess: () => {
       setConfirmReboot(false);
-      toast.info("Devbox is rebooting — Paseo will reconnect shortly");
+      toast.show("Devbox is rebooting — Paseo will reconnect shortly", { variant: "info" });
     },
     onError: (err) => toast.error(errMsg(err)),
   });
@@ -227,6 +271,7 @@ export function DevboxHealthTab({ theme, host, layout }: TabProps) {
   const imageBuiltRel = formatRelativeIso(data?.imageBuiltAt);
   const hasBrokers = data?.sockets && (data.sockets.gitBroker !== null || data.sockets.vibeKeyring !== null);
   const isBatchRebuilding = rebuildAll?.status === "running";
+  const isPurging = purgeState?.status === "running";
 
   return (
     <ScrollView
@@ -290,7 +335,7 @@ export function DevboxHealthTab({ theme, host, layout }: TabProps) {
             <View style={[cardStyle(c, c.statusWarning), { flexDirection: "row", alignItems: "center", gap: 10, flexWrap: "wrap" }]}>
               <Icon name="AlertTriangle" size={16} color={c.statusWarning} />
               <Text style={{ color: c.foreground, fontSize: 13, flex: 1 }}>
-                System reboot pending{data.reboot.daysPending ? ` (${data.reboot.daysPending}d)` : " (< 1d)"} for kernel or security updates.
+                System reboot pending{data.reboot.daysPending !== undefined ? (data.reboot.daysPending > 0 ? ` (${data.reboot.daysPending}d)` : " (< 1d)") : ""} for kernel or security updates.
               </Text>
               <PillButton
                 c={c}
@@ -396,15 +441,15 @@ export function DevboxHealthTab({ theme, host, layout }: TabProps) {
                       onPress={() => setConfirmRebuildAll(true)}
                     />
                   ) : null}
-                  {data.workspaces.archived > 0 ? (
+                  {data.workspaces.archived > 0 || isPurging ? (
                     <PillButton
                       c={c}
                       icon="Trash2"
-                      label={purgeMut.isPending ? "Purging…" : "Purge archives"}
+                      label={isPurging || purgeMut.isPending ? "Purging…" : "Purge archives"}
                       variant="outline"
                       size="xs"
                       iconTint={c.statusDanger}
-                      disabled={purgeMut.isPending || isBatchRebuilding}
+                      disabled={isPurging || purgeMut.isPending || isBatchRebuilding}
                       onPress={() => setConfirmPurge(true)}
                     />
                   ) : null}
@@ -415,17 +460,27 @@ export function DevboxHealthTab({ theme, host, layout }: TabProps) {
                 <View style={[cardStyle(c, c.statusWarning), { flexDirection: "row", alignItems: "center", gap: 8 }]}>
                   <Icon name="RefreshCw" size={14} color={c.statusWarning} />
                   <Text style={{ color: c.foreground, fontSize: 12, flex: 1 }}>
-                    Rebuilding outdated workspaces ({rebuildAll.completed}/{rebuildAll.total}){rebuildAll.current ? ` · ${rebuildAll.current}` : ""}…
+                    Rebuilding outdated workspaces ({rebuildAll.completed}/{rebuildAll.total}){(rebuildAll.currentLabel || rebuildAll.current) ? ` · ${rebuildAll.currentLabel || rebuildAll.current}` : ""}…
                   </Text>
                 </View>
-              ) : rebuildAll && rebuildAll.status === "failed" && rebuildAll.failed.length > 0 ? (
-                <View style={[cardStyle(c, c.statusDanger), { gap: 4 }]}>
-                  <Text style={{ color: c.statusDanger, fontSize: 12, fontWeight: "600" }}>
-                    Last batch rebuild: {rebuildAll.completed - rebuildAll.failed.length}/{rebuildAll.total} succeeded, {rebuildAll.failed.length} failed
-                  </Text>
+              ) : rebuildAll && rebuildAll.status === "failed" && rebuildAll.failed.length > 0 && dismissedRebuildAt !== (rebuildAll.finishedAt ?? rebuildAll.startedAt ?? "failed") ? (
+                <View style={[cardStyle(c, c.statusDanger), { gap: 6 }]}>
+                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <Text style={{ color: c.statusDanger, fontSize: 12, fontWeight: "600", flex: 1 }}>
+                      Last batch rebuild: {rebuildAll.completed - rebuildAll.failed.length}/{rebuildAll.total} succeeded, {rebuildAll.failed.length} failed
+                    </Text>
+                    <PillButton
+                      c={c}
+                      icon="X"
+                      variant="outline"
+                      size="xs"
+                      accessibilityLabel="Dismiss rebuild error"
+                      onPress={() => setDismissedRebuildAt(rebuildAll.finishedAt ?? rebuildAll.startedAt ?? "failed")}
+                    />
+                  </View>
                   {rebuildAll.failed.slice(0, 3).map((f) => (
                     <Text key={f.instance} style={{ color: c.foregroundMuted, fontSize: 11 }}>
-                      {f.instance}: {f.error}
+                      {f.label}: {f.error}
                     </Text>
                   ))}
                 </View>
@@ -528,7 +583,7 @@ export function DevboxHealthTab({ theme, host, layout }: TabProps) {
                           label={imgRunning ? "Refreshing…" : "Refresh image"}
                           variant="surface"
                           size="xs"
-                          disabled={imgRunning || refreshImgMut.isPending}
+                          disabled={imgRunning || s.state === "unknown" || isBatchRebuilding || refreshImgMut.isPending}
                           onPress={() => refreshImgMut.mutate()}
                         />
                       ) : null}
@@ -572,8 +627,22 @@ export function DevboxHealthTab({ theme, host, layout }: TabProps) {
         <Modal.Content>
           <View style={{ gap: 14 }}>
             <Text style={{ color: c.foregroundMuted, fontSize: 13, lineHeight: 19 }}>
-              {"Files, packages, and apps installed inside the microVMs outside /workspace (OS packages, Docker state, open terminals, port forwards) will be lost.\n/workspace and agent sessions are preserved; rebuilt VMs stay sleeping until next use."}
+              {"Running workspaces (including Bots) will be stopped and left sleeping until next use.\nFiles, packages, and apps installed inside microVMs outside /workspace (OS packages, Docker state, open terminals, port forwards) will be lost; /workspace and agent sessions are preserved."}
             </Text>
+            {data && data.outdatedLabels.length > 0 ? (
+              <View style={[cardStyle(c), { gap: 4 }]}>
+                {data.outdatedLabels.slice(0, 8).map((lbl, idx) => (
+                  <Text key={`${lbl}-${idx}`} style={{ color: c.foreground, fontSize: 12 }} numberOfLines={1}>
+                    • {lbl}
+                  </Text>
+                ))}
+                {data.outdatedLabels.length > 8 ? (
+                  <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>
+                    +{data.outdatedLabels.length - 8} more
+                  </Text>
+                ) : null}
+              </View>
+            ) : null}
             <View style={{ flexDirection: "row", gap: 10 }}>
               <PillButton c={c} label="Cancel" variant="secondary" size="md" flex disabled={rebuildAllMut.isPending} onPress={() => setConfirmRebuildAll(false)} />
               <PillButton c={c} label={rebuildAllMut.isPending ? "Starting…" : "Rebuild all"} variant="primary" size="md" flex disabled={rebuildAllMut.isPending} onPress={() => rebuildAllMut.mutate()} />

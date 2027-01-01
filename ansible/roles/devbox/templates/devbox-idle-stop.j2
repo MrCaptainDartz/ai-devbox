@@ -8,7 +8,7 @@ SHARED_GROUP={{ devbox_shared_group | quote }}
 IMPORTS_DIR="$ROOT/_imports"
 LOCK_FILE="$ROOT/.lock"
 SETTINGS_FILE="$ROOT/settings.json"
-DEFAULT_IDLE_MIN={{ (devbox_workspace_idle_stop_minutes | default(30, true)) | int }}
+DEFAULT_IDLE_MIN={{ 30 if (devbox_workspace_idle_stop_minutes is not defined or devbox_workspace_idle_stop_minutes is none or (devbox_workspace_idle_stop_minutes | string | trim) == '') else (devbox_workspace_idle_stop_minutes | int) }}
 IDLE_MIN="$DEFAULT_IDLE_MIN"
 if [ -r "$SETTINGS_FILE" ]; then
   _dyn_idle="$(jq -r 'if (.idleStopMinutes | type) == "number" then (.idleStopMinutes | floor) else empty end' "$SETTINGS_FILE" 2>/dev/null || true)"

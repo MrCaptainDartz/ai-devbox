@@ -1,8 +1,8 @@
-import { type PluginScreenProps, useRpc, useToast } from "@getpaseo/plugin/client";
-import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
+import { type PluginScreenProps, useRpc } from "@getpaseo/plugin/client";
+import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import { Pressable, Text, TextInput, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import { WORKER_MEMORY_PRESETS_GB } from "../shared/config";
 import {
   getSettingsRpc,
@@ -44,7 +44,7 @@ export function DevboxSettingsTab({ theme, host, layout }: PluginScreenProps) {
   const [gitEmail, setGitEmail] = useState("");
   const [idleStr, setIdleStr] = useState("30");
   const [defaultMemGb, setDefaultMemGb] = useState<number>(WORKER_MEMORY_PRESETS_GB[0] ?? 4);
-  const [piThinking, setPiThinking] = useState<PiThinkingLevel>("max");
+  const [piThinking, setPiThinking] = useState<PiThinkingLevel | null>(null);
   const [initializedHost, setInitializedHost] = useState<string | null>(null);
   const [formErr, setFormErr] = useState<string | null>(null);
 
@@ -53,7 +53,7 @@ export function DevboxSettingsTab({ theme, host, layout }: PluginScreenProps) {
     setGitEmail(data.gitUserEmail);
     setIdleStr(String(data.idleStopMinutes));
     setDefaultMemGb(data.defaultMemoryGb);
-    if (data.piDefaultThinkingLevel) setPiThinking(data.piDefaultThinkingLevel);
+    setPiThinking(data.piDefaultThinkingLevel);
     setFormErr(null);
   };
 
@@ -69,7 +69,7 @@ export function DevboxSettingsTab({ theme, host, layout }: PluginScreenProps) {
     onSuccess: (updated) => {
       queryClient.setQueryData(settingsQueryKey(host.id), updated);
       applyFromServer(updated);
-      toast.success("Devbox settings saved");
+      toast.show("Devbox settings saved", { variant: "success" });
     },
     onError: (err) => {
       setFormErr(errMsg(err));
@@ -79,39 +79,47 @@ export function DevboxSettingsTab({ theme, host, layout }: PluginScreenProps) {
 
   const data = settingsQuery.data;
   const parsedIdle = idleStr.trim() === "" ? NaN : Number(idleStr.trim());
-  const dirty = Boolean(
-    data &&
-      (gitName.trim() !== data.gitUserName ||
-        gitEmail.trim() !== data.gitUserEmail ||
-        parsedIdle !== data.idleStopMinutes ||
-        defaultMemGb !== data.defaultMemoryGb ||
-        (data.gatewayEnabled && data.piDefaultThinkingLevel !== null && piThinking !== data.piDefaultThinkingLevel)),
-  );
+  const nameDirty = Boolean(data && gitName.trim() !== data.gitUserName);
+  const emailDirty = Boolean(data && gitEmail.trim() !== data.gitUserEmail);
+  const idleDirty = Boolean(data && parsedIdle !== data.idleStopMinutes);
+  const memDirty = Boolean(data && defaultMemGb !== data.defaultMemoryGb);
+  const piDirty = Boolean(data && data.gatewayEnabled && piThinking !== null && piThinking !== data.piDefaultThinkingLevel);
+  const dirty = nameDirty || emailDirty || idleDirty || memDirty || piDirty;
 
   const onSave = () => {
-    if (!data) return;
+    if (!data || !dirty) return;
     setFormErr(null);
-    const trimmedName = gitName.trim();
-    const trimmedEmail = gitEmail.trim();
-    if (!trimmedName || trimmedName.length > 80) {
-      setFormErr("Git author name must be 1..80 characters.");
-      return;
+    const patch: Parameters<typeof updateSettings>[0] = {};
+    if (nameDirty) {
+      const trimmedName = gitName.trim();
+      if (!trimmedName || trimmedName.length > 80 || trimmedName.startsWith("-")) {
+        setFormErr("Git author name must be 1..80 characters and not start with '-'.");
+        return;
+      }
+      patch.gitUserName = trimmedName;
     }
-    if (!trimmedEmail || !trimmedEmail.includes("@") || /\s/.test(trimmedEmail)) {
-      setFormErr("Git author email must be a valid email address.");
-      return;
+    if (emailDirty) {
+      const trimmedEmail = gitEmail.trim();
+      if (!trimmedEmail || trimmedEmail.length > 120 || trimmedEmail.startsWith("-") || !trimmedEmail.includes("@") || /\s/.test(trimmedEmail)) {
+        setFormErr("Git author email must be a valid email address (max 120 characters).");
+        return;
+      }
+      patch.gitUserEmail = trimmedEmail;
     }
-    if (!Number.isInteger(parsedIdle) || (parsedIdle !== 0 && (parsedIdle < 5 || parsedIdle > 1440))) {
-      setFormErr("Auto-sleep must be 0 (disabled) or between 5 and 1440 minutes.");
-      return;
+    if (idleDirty) {
+      if (!Number.isInteger(parsedIdle) || (parsedIdle !== 0 && (parsedIdle < 5 || parsedIdle > 1440))) {
+        setFormErr("Auto-sleep must be 0 (disabled) or between 5 and 1440 minutes.");
+        return;
+      }
+      patch.idleStopMinutes = parsedIdle;
     }
-    saveMut.mutate({
-      gitUserName: trimmedName,
-      gitUserEmail: trimmedEmail,
-      idleStopMinutes: parsedIdle,
-      defaultMemoryGb: defaultMemGb,
-      ...(data.gatewayEnabled ? { piDefaultThinkingLevel: piThinking } : {}),
-    });
+    if (memDirty) {
+      patch.defaultMemoryGb = defaultMemGb;
+    }
+    if (piDirty && piThinking) {
+      patch.piDefaultThinkingLevel = piThinking;
+    }
+    saveMut.mutate(patch);
   };
 
   const pad = layout.compact ? 14 : 24;
@@ -285,6 +293,11 @@ export function DevboxSettingsTab({ theme, host, layout }: PluginScreenProps) {
                   Default thinking level for new Pi sessions (Sleep & Wake running workspaces to apply).
                 </Text>
               </View>
+              {data.piDefaultThinkingLevel === null && piThinking === null ? (
+                <Text style={{ color: c.statusWarning, fontSize: 12 }}>
+                  Could not read current Pi thinking level from gateway. Select a level to override it.
+                </Text>
+              ) : null}
               <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
                 {PI_THINKING_LEVELS.map((lvl) => {
                   const selected = piThinking === lvl;

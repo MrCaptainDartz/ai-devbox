@@ -4,6 +4,6 @@ export const BOTS_PLUGIN_ROOTS: readonly string[] = {{ ([paseo_bots_root, paseo_
 {% set _host_mem_gb = ((ansible_facts['memtotal_mb'] | default(8192) | int) + 512) // 1024 %}
 {% set _max_mem_gb = [_host_mem_gb - 2, 2] | max %}
 {% set _default_mem_gb = [[((devbox_workspace_memory_mb | default(4096, true) | int) + 512) // 1024, 2] | max, _max_mem_gb] | min %}
-{% set _mem_presets = ([_default_mem_gb] + ((devbox_workspace_memory_presets_gb | default([4, 8, 12, 16, 32])) | select('gt', _default_mem_gb) | select('le', _max_mem_gb) | list)) | sort %}
+{% set _mem_presets = ([_default_mem_gb] + ((devbox_workspace_memory_presets_gb | default([4, 8, 12, 16, 32])) | select('le', _max_mem_gb) | list)) | unique | sort %}
 export const WORKER_MEMORY_DEFAULT_GB = {{ _default_mem_gb }};
 export const WORKER_MEMORY_PRESETS_GB: readonly number[] = {{ _mem_presets | to_json }};

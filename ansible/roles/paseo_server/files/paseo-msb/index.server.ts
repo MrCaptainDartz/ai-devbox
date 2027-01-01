@@ -1443,7 +1443,7 @@ async function createWorkerWorkspace(
     ...(input.title ? { title: input.title } : {}),
     metadata: {
       "paseo-msb.profile": "worker",
-      ...(input.memoryGb && input.memoryGb !== WORKER_MEMORY_DEFAULT_GB ? { "paseo-msb.memoryGb": input.memoryGb } : {}),
+      ...(input.memoryGb !== undefined ? { "paseo-msb.memoryGb": input.memoryGb } : {}),
       ...(input.internet && input.internet !== "allow" ? { "paseo-msb.internet": input.internet } : {}),
       ...(input.forgeAccess === false ? { "paseo-msb.forgeAccess": false } : {}),
       ...(lanAllow.length ? { "paseo-msb.lanAllow": lanAllow } : {}),
@@ -2131,6 +2131,42 @@ export default function contribute(server: PluginServerContext) {
       gatewayEnabled: RUNTIME_CONFIG.gatewayEnabled,
       ollamaEnabled: RUNTIME_CONFIG.ollamaUsageEnabled,
       runHelper,
+      getSandboxMode: (instance) => Object.values(readState()).find((s) => s.instance === instance)?.mode,
+      isInstanceRebuilding: (instance) => rebuildJobs.get(instance)?.status === "running",
+      runInstanceRebuild: async (instance) => {
+        if (rebuildJobs.get(instance)?.status === "running") throw new Error("Workspace is already rebuilding.");
+        const startedAt = new Date().toISOString();
+        rebuildJobs.set(instance, { status: "running", startedAt });
+        stopPortForwardsForInstance(instance);
+        try {
+          await runHelper(["rebuild", instance], 180_000);
+          if (isDisposed()) return;
+          const state = await refreshSandboxState(true);
+          const updated = Object.values(state).find((s) => s.instance === instance);
+          if (updated) {
+            const wsList = await server.paseo.workspaces.list().catch(() => null) as { workspaces?: Array<{ id?: string; cwd?: string; directory?: string; workspaceDirectory?: string; metadata?: Record<string, unknown> }>; entries?: Array<{ id?: string; cwd?: string; directory?: string; workspaceDirectory?: string; metadata?: Record<string, unknown> }> } | null;
+            const items = Array.isArray(wsList) ? wsList : wsList?.workspaces ?? wsList?.entries ?? [];
+            const match = items.find((w) => {
+              const mInst = (w?.metadata?.["paseo-msb"] as { instance?: unknown } | undefined)?.instance;
+              if (mInst === instance) return true;
+              const d = w?.workspaceDirectory ?? w?.directory ?? w?.cwd ?? "";
+              return d === updated.projectRoot || d.split("/").slice(-2).includes(instance);
+            });
+            if (match?.id) {
+              await server.paseo.workspaces.ref(match.id).setMetadata({ "paseo-msb": sandboxMeta(updated) }).catch(() => {});
+            }
+          }
+          if (!isDisposed() && rebuildJobs.get(instance)?.startedAt === startedAt) {
+            rebuildJobs.set(instance, { status: "succeeded", startedAt, finishedAt: new Date().toISOString() });
+          }
+        } catch (err) {
+          if (!isDisposed()) await refreshSandboxState(true).catch(() => {});
+          if (!isDisposed() && rebuildJobs.get(instance)?.startedAt === startedAt) {
+            rebuildJobs.set(instance, { status: "failed", startedAt, finishedAt: new Date().toISOString(), error: errMsg(err) });
+          }
+          throw err;
+        }
+      },
       onInstanceStopped: (instance) => stopPortForwardsForInstance(instance),
       onSandboxesChanged: async () => { await refreshSandboxState(true); },
       isDisposed,

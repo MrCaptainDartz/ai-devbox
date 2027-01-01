@@ -19,7 +19,7 @@ SETTINGS_FILE="$ROOT/settings.json"
 SETTINGS_LOCK="$ROOT/.settings.lock"
 DEFAULT_GIT_USER_NAME={{ (devbox_git_user_name | default('Devbox Agent', true)) | quote }}
 DEFAULT_GIT_USER_EMAIL={{ (devbox_git_user_email | default('devbox-agent@local', true)) | quote }}
-DEFAULT_IDLE_STOP_MIN={{ (devbox_workspace_idle_stop_minutes | default(30, true)) | int }}
+DEFAULT_IDLE_STOP_MIN={{ 30 if (devbox_workspace_idle_stop_minutes is not defined or devbox_workspace_idle_stop_minutes is none or (devbox_workspace_idle_stop_minutes | string | trim) == '') else (devbox_workspace_idle_stop_minutes | int) }}
 SSH_HOST={{ devbox_workspace_ssh_host | quote }}
 BASE={{ devbox_workspace_ssh_port_base }}
 SPAN={{ devbox_workspace_ssh_port_span }}
@@ -142,7 +142,8 @@ usage: devbox-workspace create [--mode <worker|full|bot>] [--memory-gb <GB>] [--
        devbox-workspace forge list [--json] | forge add [--gen-key] <name> < json | forge rm <name> | forge token <name> < token | forge rm-token <name> | forge ssh-key <name> < key | forge gen-ssh-key <name> | forge scan-host-key <host> [port]
        devbox-workspace agy-auth status | agy-auth sync < json | agy-auth rm
        devbox-workspace import --forge <name> --repo <owner/name> | cleanup-import <slug>
-       devbox-workspace ls [--json] | prune [--apply] | doctor | diag | exec <instance> -- <cmd...>
+       devbox-workspace settings get | settings set < json
+       devbox-workspace ls [--json] | prune [--apply] | purge-archives | doctor | diag | exec <instance> -- <cmd...>
 USAGE
   exit 2
 }
@@ -861,9 +862,9 @@ resolve_memory_mb() {
 }
 
 post_boot_guest() {
-  local instance="$1" mode="$2" guest_root="$3"
+  local instance="$1" mode="$2" guest_root="$3" warmup="${4:-warmup}"
   local post_cmd='rmdir /workspace 2>/dev/null || true; ln -sfn "$1" /workspace'
-  if [ "$mode" = "worker" ] || [ "$mode" = "full" ]; then
+  if [ "$warmup" = "warmup" ] && { [ "$mode" = "worker" ] || [ "$mode" = "full" ]; }; then
     post_cmd="$post_cmd; nohup sh -c 'sleep 15 && exec /usr/local/bin/devbox-warmup' >/var/log/devbox-warmup.log 2>&1 </dev/null &"
   fi
   "$MSB" exec "$instance" -- sh -c "$post_cmd" _ "$guest_root" </dev/null >&2 8>&- || say "warning: post-boot setup failed in $instance"
@@ -1209,9 +1210,9 @@ cmd_create() {
     local git_name git_email
     git_name="$(read_setting '.gitUserName | select(type == "string")' "$DEFAULT_GIT_USER_NAME")"
     git_email="$(read_setting '.gitUserEmail | select(type == "string")' "$DEFAULT_GIT_USER_EMAIL")"
-    safe_git -C "$clone" config core.hooksPath /nonexistent-hooks
-    safe_git -C "$clone" config user.name "$git_name"
-    safe_git -C "$clone" config user.email "$git_email"
+    safe_git -C "$clone" config -- core.hooksPath /nonexistent-hooks
+    safe_git -C "$clone" config -- user.name "$git_name"
+    safe_git -C "$clone" config -- user.email "$git_email"
   fi
 
   local -a img_meta=()
@@ -1461,7 +1462,7 @@ cmd_rebuild() {
   provision_msb_vm "$instance" "$mode" "$forge" "$dir" "$clone" "$guest_root" "$sessions_host" "$sessions" "$mem_mb" "$bot_name_arg" "$key_file" "$internet" "$forge_access" "$secrets_csv" "${lan_allow[@]}"
   MADE_SANDBOX="$instance"
 
-  post_boot_guest "$instance" "$mode" "$guest_root"
+  post_boot_guest "$instance" "$mode" "$guest_root" no-warmup
   if [ "$have_backup" = 1 ]; then
     restore_guest_sessions "$instance" "$backup_tar" && restore_ok=1 || true
   fi
@@ -1484,8 +1485,6 @@ cmd_rebuild() {
      + (if $forge_access == "deny" then {forgeAccess: false} else {} end)
      + ({botName: $bot_name, imageKey: $img_key, imageDigest: $img_digest, imageBuilt: $img_built} | with_entries(select(.value != "")))'
 
-  # Leave rebuilt microVMs sleeping so manual or batch rebuilds never pile up host RAM; next use wakes automatically.
-  _stop_vm "$instance" || true
   touch "$dir/.devbox/last_active" 2>/dev/null || true
   ROLLBACK=0
   RESTORE_INST=""
@@ -1493,6 +1492,11 @@ cmd_rebuild() {
   REBUILD_BACKUP_TMP=""
   [ "$restore_ok" = 1 ] && rm -f "$backup_tar"
   _prune_image_cache
+  # Leave rebuilt microVMs sleeping so manual or batch rebuilds never pile up host RAM; next use wakes automatically.
+  if ! _stop_vm "$instance"; then
+    exec 8>&-
+    die "rebuilt $instance but failed to stop microVM" 3
+  fi
   exec 8>&-
   json_connection "$dir"
 }
@@ -1929,7 +1933,7 @@ print(json.dumps({k: v for k, v in d.items() if isinstance(v, dict) and os.path.
               configOutdated: (
                 ((.specHash // "") != $cur_spec)
                 or (((.secrets // []) | length > 0) and ((.secretSpecs // {}) != $live_sec_specs))
-                or ($meta_fspec != null and ((.forge // "none") != "none") and ((.forge // "public") != "public") and ($meta_fspec != ($forge_idx[.forge] // null)))
+                or ($meta_fspec != null and ((.forge // "none") != "none") and ((.forge // "public") != "public") and ((.forgeAccess // true) != false) and ($meta_fspec != ($forge_idx[.forge] // null)))
               ),
               nightlyOutdated: (($cur_digest != "") and ((.imageDigest // "") != $cur_digest)),
               latestImageDigest: $cur_digest,
@@ -1941,24 +1945,34 @@ print(json.dumps({k: v for k, v in d.items() if isinstance(v, dict) and os.path.
   fi
 }
 
-cmd_prune() {
-  local apply="${1:-}" found
-  if [ "$apply" = "--apply" ]; then
-    mkdir -p "$ROOT"; exec 8>"$LOCK_FILE"; flock 8
-  fi
-  while IFS=$'\t' read -r instance _repo; do
-    [ -n "${instance:-}" ] || continue
-    [ -d "$IMPORTS_DIR/$instance" ] && continue
-    found="$(find_instance "$instance")"
+_prune_stale_relays() {
+  local apply="${1:-0}" inst found removed=0
+  while IFS=$'\t' read -r inst _repo; do
+    [ -n "${inst:-}" ] || continue
+    [ -d "$IMPORTS_DIR/$inst" ] && continue
+    found="$(find_instance "$inst")"
     if [ -z "$found" ] || [ "$(meta_get '.archived // false' "$found" 2>/dev/null || echo false)" = "true" ]; then
-      say "stale relay session: $instance"
-      [ "$apply" = "--apply" ] && sudo -n "$RELAY_KEY_HELPER" rm "$instance" >&2 8>&-
+      if [ "$apply" = "1" ]; then
+        if sudo -n "$RELAY_KEY_HELPER" rm "$inst" >&2 8>&-; then
+          removed=$((removed + 1))
+        fi
+      else
+        say "stale relay session: $inst"
+      fi
     fi
   done < <(sudo -n "$RELAY_KEY_HELPER" list 2>/dev/null 8>&- || true)
+  printf '%d' "$removed"
+}
+
+cmd_prune() {
+  local apply="${1:-}"
   if [ "$apply" = "--apply" ]; then
+    mkdir -p "$ROOT"; exec 8>"$LOCK_FILE"; flock 8
+    _prune_stale_relays 1 >/dev/null
     _prune_image_cache
     exec 8>&-
   else
+    _prune_stale_relays 0 >/dev/null
     say "dry run: pass --apply to remove (also prunes unreferenced msb image cache)"
   fi
 }
@@ -1973,28 +1987,20 @@ cmd_purge_archives() {
       jq -r 'select((.archived // false) == true and (.creating // false) == false) | .instance // empty' "${metas[@]}" 2>/dev/null || true
     )
   fi
-  local purged=0 stale=0 inst found
+  local purged=0 failed=0 stale=0 inst
   for inst in ${archived_insts[@]+"${archived_insts[@]}"}; do
     [ -n "$inst" ] || continue
     if _destroy_unlocked "$inst"; then
       purged=$((purged + 1))
     else
+      failed=$((failed + 1))
       say "warning: failed to purge archived sandbox $inst"
     fi
   done
-  while IFS=$'\t' read -r inst _repo; do
-    [ -n "${inst:-}" ] || continue
-    [ -d "$IMPORTS_DIR/$inst" ] && continue
-    found="$(find_instance "$inst")"
-    if [ -z "$found" ] || [ "$(meta_get '.archived // false' "$found" 2>/dev/null || echo false)" = "true" ]; then
-      if sudo -n "$RELAY_KEY_HELPER" rm "$inst" >&2 8>&-; then
-        stale=$((stale + 1))
-      fi
-    fi
-  done < <(sudo -n "$RELAY_KEY_HELPER" list 2>/dev/null 8>&- || true)
+  stale="$(_prune_stale_relays 1)"
   _prune_image_cache
   exec 8>&-
-  printf '{"purgedArchives":%d,"staleRelaySessions":%d}\n' "$purged" "$stale"
+  printf '{"purgedArchives":%d,"failedArchives":%d,"staleRelaySessions":%d}\n' "$purged" "$failed" "$stale"
 }
 
 cmd_secret() {
@@ -2897,6 +2903,12 @@ try:
 except Exception:
     pass
 
+def safe_port(val) -> int:
+    try:
+        return int(val) if val is not None and not isinstance(val, bool) else 443
+    except (TypeError, ValueError):
+        return 443
+
 live_secrets = {}
 try:
     if os.path.isfile(sec_idx_path):
@@ -2906,7 +2918,7 @@ try:
             for k, v in raw_sec.items():
                 vp = os.path.join(sec_val_dir, f"{k}.secret")
                 if isinstance(v, dict) and os.path.isfile(vp) and os.path.getsize(vp) > 0:
-                    live_secrets[k] = {"env": v.get("env"), "hosts": list(v.get("hosts") or []), "port": int(v.get("port", 443))}
+                    live_secrets[k] = {"env": v.get("env"), "hosts": list(v.get("hosts") or []), "port": safe_port(v.get("port"))}
 except Exception:
     pass
 
@@ -2927,13 +2939,18 @@ def is_meta_outdated(m: dict) -> bool:
         return True
     if cur_key and (m.get("imageKey") or "") != cur_key:
         return True
-    for s in (m.get("secrets") or []):
-        ls = live_secrets.get(s)
-        ms = (m.get("secretSpecs") or {}).get(s)
-        if not ls or not isinstance(ms, dict):
+    secs = [s for s in (m.get("secrets") or []) if isinstance(s, str)]
+    if secs:
+        ms_map = m.get("secretSpecs") if isinstance(m.get("secretSpecs"), dict) else {}
+        if set(ms_map.keys()) != set(secs):
             return True
-        if ls != {"env": ms.get("env"), "hosts": list(ms.get("hosts") or []), "port": int(ms.get("port", 443))}:
-            return True
+        for s in secs:
+            ls = live_secrets.get(s)
+            ms = ms_map.get(s)
+            if not ls or not isinstance(ms, dict):
+                return True
+            if ls != {"env": ms.get("env"), "hosts": list(ms.get("hosts") or []), "port": safe_port(ms.get("port"))}:
+                return True
     fg = m.get("forge") or ""
     if fg not in ("", "public", "none") and m.get("forgeAccess", True) is not False:
         mf = m.get("forgeSpec")
@@ -3152,8 +3169,8 @@ if "gitUserName" in patch:
     if not isinstance(v, str):
         die("gitUserName must be a string")
     v = v.strip()
-    if not v or len(v) > 80 or any(ord(c) < 0x20 or ord(c) == 0x7f for c in v):
-        die("gitUserName must be 1..80 printable characters")
+    if not v or len(v) > 80 or v.startswith("-") or any(ord(c) < 0x20 or ord(c) == 0x7f for c in v):
+        die("gitUserName must be 1..80 printable characters and not start with '-'")
     nxt["gitUserName"] = v
 
 if "gitUserEmail" in patch:
@@ -3161,7 +3178,7 @@ if "gitUserEmail" in patch:
     if not isinstance(v, str):
         die("gitUserEmail must be a string")
     v = v.strip()
-    if not v or len(v) > 120 or "@" not in v or re.search(r"[\s\x00-\x1f\x7f]", v):
+    if not v or len(v) > 120 or v.startswith("-") or "@" not in v or re.search(r"[\s\x00-\x1f\x7f]", v):
         die("gitUserEmail must be a valid email address without whitespace")
     nxt["gitUserEmail"] = v
 

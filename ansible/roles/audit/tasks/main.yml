@@ -759,6 +759,14 @@
         meta="$(stat -c '%U:%G %a' "$igf")"
         [ "$meta" = "root:${iguser} 640" ] || { echo "bad file perms on $igf: $meta" >&2; exit 1; }
       done
+      if [ -f "$igcfg/settings.json" ]; then
+        meta="$(stat -c '%U:%G %a' "$igcfg/settings.json")"
+        [ "$meta" = "root:${iguser} 640" ] || { echo "bad file perms on $igcfg/settings.json: $meta" >&2; exit 1; }
+      fi
+      meta="$(stat -c '%U:%G %a' /usr/local/sbin/devbox-host-ctl)"
+      [ "$meta" = "root:root 755" ] || { echo "bad file perms on /usr/local/sbin/devbox-host-ctl: $meta" >&2; exit 1; }
+      meta="$(stat -c '%U:%G %a' /etc/sudoers.d/devbox-host-ctl)"
+      [ "$meta" = "root:root 440" ] || { echo "bad file perms on /etc/sudoers.d/devbox-host-ctl: $meta" >&2; exit 1; }
       meta="$(stat -c '%U:%G %a' "$igcfg/gateway.env")"
       [ "$meta" = "root:${iguser} 600" ] || { echo "bad file perms on $igcfg/gateway.env: $meta" >&2; exit 1; }
       while IFS= read -r -d '' kf; do

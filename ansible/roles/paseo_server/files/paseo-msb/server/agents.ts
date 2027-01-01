@@ -69,7 +69,7 @@ async function execJson<T>(cmd: string, args: string[], opts: { env?: NodeJS.Pro
   }
 }
 
-function spawnWithStdinJson<T>(cmd: string, args: string[], stdinText: string, timeoutMs = 60_000): Promise<T> {
+export function spawnWithStdinJson<T>(cmd: string, args: string[], stdinText: string, timeoutMs = 60_000): Promise<T> {
   return new Promise((resolveOut, rejectOut) => {
     const child = spawn(cmd, args, { stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "", stderr = "", settled = false;
@@ -111,7 +111,7 @@ function cleanAgyEnv(home: string): NodeJS.ProcessEnv {
   return env;
 }
 
-function atomicWrite(path: string, content: string): void {
+export function atomicWrite(path: string, content: string): void {
   const tmp = `${path}.tmp.${process.pid}.${Date.now()}`;
   try {
     writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600 });

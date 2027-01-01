@@ -3,6 +3,7 @@ import { readFileSync, statfsSync, statSync } from "node:fs";
 import { cpus as osCpus, loadavg, uptime as osUptime } from "node:os";
 import { promisify } from "node:util";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { z } from "zod";
 import {
   getHealthRpc,
   helperDiagSchema,
@@ -13,6 +14,7 @@ import {
   sleepWorkspaceRpc,
   type DiskUsage,
   type HealthSnapshot,
+  type PurgeArchivesState,
   type RebuildAllState,
   type ServiceHealth,
 } from "../shared/health";
@@ -20,11 +22,20 @@ import {
 const execFileAsync = promisify(execFile);
 const HOST_CTL_BIN = "/usr/local/sbin/devbox-host-ctl";
 
+const purgeResultSchema = z.object({
+  purgedArchives: z.number().int().nonnegative().default(0),
+  failedArchives: z.number().int().nonnegative().default(0),
+  staleRelaySessions: z.number().int().nonnegative().default(0),
+});
+
 export interface HealthOptions {
   enabledAgents: readonly string[];
   gatewayEnabled: boolean;
   ollamaEnabled: boolean;
   runHelper: (args: string[], timeoutMs?: number) => Promise<string>;
+  getSandboxMode: (instance: string) => string | undefined;
+  isInstanceRebuilding: (instance: string) => boolean;
+  runInstanceRebuild: (instance: string) => Promise<void>;
   onInstanceStopped: (instance: string) => void;
   onSandboxesChanged: () => Promise<void>;
   isDisposed: () => boolean;
@@ -190,8 +201,18 @@ async function runHostCtl(action: "refresh-image" | "reboot"): Promise<void> {
   }
 }
 
+function parseDiagJson(raw: string) {
+  try {
+    return helperDiagSchema.safeParse(JSON.parse(raw));
+  } catch {
+    return { success: false as const };
+  }
+}
+
 export function registerHealth(server: PluginServerContext, opts: HealthOptions): () => void {
   let rebuildAll: RebuildAllState = { status: "idle", total: 0, completed: 0, failed: [] };
+  let rebuildAllLaunching = false;
+  let purgeArchivesState: PurgeArchivesState = { status: "idle", purgedArchives: 0, failedArchives: 0, staleRelaySessions: 0 };
 
   const disposers = [
     server.handle(getHealthRpc, async (_input, ctx) => {
@@ -202,7 +223,7 @@ export function registerHealth(server: PluginServerContext, opts: HealthOptions)
         fetchWorkspaceList(ctx.paseo),
         opts.runHelper(["diag"], 15_000)
           .then((out) => {
-            const parsed = helperDiagSchema.safeParse(JSON.parse(out));
+            const parsed = parseDiagJson(out);
             return parsed.success
               ? { ok: true as const, data: parsed.data }
               : { ok: false as const, error: "Invalid diagnostics payload from devbox-workspace." };
@@ -219,18 +240,22 @@ export function registerHealth(server: PluginServerContext, opts: HealthOptions)
           services,
           msbDisk: null,
           workspaces: null,
+          outdatedLabels: [],
           topRam: [],
           topDisk: [],
           secretViolations24h: null,
           sockets: null,
           rebuildAll,
+          purgeArchives: purgeArchivesState,
           diagError: diagRes.error,
         };
       }
 
       const d = diagRes.data;
       if (typeof d.minFreeMemMb === "number") host.memMinFreeMb = d.minFreeMemMb;
+      const outdatedIds = d.outdatedInstances ?? [];
       const instances = new Set<string>([
+        ...outdatedIds,
         ...(d.topRam ?? []).map((w) => w.instance),
         ...(d.topDisk ?? []).map((w) => w.instance),
       ]);
@@ -245,60 +270,128 @@ export function registerHealth(server: PluginServerContext, opts: HealthOptions)
         services,
         msbDisk: d.msbDisk ?? null,
         workspaces: d.workspaces ?? null,
+        outdatedLabels: outdatedIds.map((id) => wsNames.get(id) ?? id),
         topRam: (d.topRam ?? []).map((w) => ({ ...w, label: labelFor(w.instance, w.label) })),
         topDisk: (d.topDisk ?? []).map((w) => ({ ...w, label: labelFor(w.instance, w.label) })),
         secretViolations24h: d.secretViolations24h ?? null,
         sockets: d.sockets ?? null,
         rebuildAll,
+        purgeArchives: purgeArchivesState,
       };
     }),
 
     server.handle(sleepWorkspaceRpc, async ({ instance }) => {
-      opts.onInstanceStopped(instance);
+      if (opts.getSandboxMode(instance) === "bot") {
+        throw new Error("Bot workspaces cannot be put to sleep from Health.");
+      }
+      if (opts.isInstanceRebuilding(instance)) {
+        throw new Error("Workspace is currently rebuilding.");
+      }
       await opts.runHelper(["stop", instance], 25_000);
+      opts.onInstanceStopped(instance);
       await opts.onSandboxesChanged();
       return { ok: true as const };
     }),
 
     server.handle(purgeArchivesRpc, async () => {
-      const out = await opts.runHelper(["purge-archives"], 120_000);
-      const parsed = JSON.parse(out.trim()) as { purgedArchives?: number; staleRelaySessions?: number };
-      await opts.onSandboxesChanged();
-      return {
-        purgedArchives: Math.max(0, Math.floor(Number(parsed.purgedArchives) || 0)),
-        staleRelaySessions: Math.max(0, Math.floor(Number(parsed.staleRelaySessions) || 0)),
-      };
+      if (purgeArchivesState.status === "running") return purgeArchivesState;
+      const startedAt = new Date().toISOString();
+      purgeArchivesState = { status: "running", purgedArchives: 0, failedArchives: 0, staleRelaySessions: 0, startedAt };
+
+      void (async () => {
+        try {
+          const out = await opts.runHelper(["purge-archives"], 180_000);
+          if (opts.isDisposed()) return;
+          const parsed = purgeResultSchema.safeParse(JSON.parse(out.trim()));
+          if (!parsed.success) throw new Error("Unexpected response format from devbox-workspace purge-archives.");
+          await opts.onSandboxesChanged().catch(() => {});
+          purgeArchivesState = {
+            status: parsed.data.failedArchives > 0 ? "failed" : "succeeded",
+            ...parsed.data,
+            startedAt,
+            finishedAt: new Date().toISOString(),
+            ...(parsed.data.failedArchives > 0
+              ? {
+                  error:
+                    parsed.data.purgedArchives > 0
+                      ? `Purged ${parsed.data.purgedArchives} archive(s), ${parsed.data.failedArchives} failed.`
+                      : `${parsed.data.failedArchives} archive(s) failed to purge.`,
+                }
+              : {}),
+          };
+        } catch (err) {
+          if (opts.isDisposed()) return;
+          await opts.onSandboxesChanged().catch(() => {});
+          purgeArchivesState = {
+            status: "failed",
+            purgedArchives: 0,
+            failedArchives: 0,
+            staleRelaySessions: 0,
+            startedAt,
+            finishedAt: new Date().toISOString(),
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      })();
+
+      return purgeArchivesState;
     }),
 
-    server.handle(rebuildOutdatedRpc, async () => {
-      if (rebuildAll.status === "running") return rebuildAll;
-      const raw = await opts.runHelper(["diag"], 15_000);
-      const parsed = helperDiagSchema.safeParse(JSON.parse(raw));
-      const targets = parsed.success ? (parsed.data.outdatedInstances ?? []) : [];
+    server.handle(rebuildOutdatedRpc, async (_input, ctx) => {
+      if (rebuildAll.status === "running" || rebuildAllLaunching) return rebuildAll;
+      rebuildAllLaunching = true;
+      let targets: string[] = [];
+      let wsNames = new Map<string, string>();
+      try {
+        const [raw, workspaces] = await Promise.all([
+          opts.runHelper(["diag"], 15_000),
+          fetchWorkspaceList(ctx.paseo),
+        ]);
+        const parsed = parseDiagJson(raw);
+        if (!parsed.success) throw new Error("Could not read outdated workspaces from devbox-workspace diag.");
+        targets = (parsed.data.outdatedInstances ?? []).filter((inst) => !opts.isInstanceRebuilding(inst));
+        wsNames = buildWorkspaceNameMap(workspaces, new Set(targets));
+      } finally {
+        rebuildAllLaunching = false;
+      }
+
       if (targets.length === 0) {
         rebuildAll = { status: "idle", total: 0, completed: 0, failed: [] };
         return rebuildAll;
       }
 
       const startedAt = new Date().toISOString();
-      rebuildAll = { status: "running", total: targets.length, completed: 0, current: targets[0], failed: [], startedAt };
+      const labelOf = (inst: string) => wsNames.get(inst) ?? inst;
+      rebuildAll = {
+        status: "running",
+        total: targets.length,
+        completed: 0,
+        current: targets[0],
+        currentLabel: labelOf(targets[0]),
+        failed: [],
+        startedAt,
+      };
 
       void (async () => {
-        const failed: Array<{ instance: string; error: string }> = [];
+        const failed: Array<{ instance: string; label: string; error: string }> = [];
         let completed = 0;
         for (const inst of targets) {
           if (opts.isDisposed()) return;
-          rebuildAll = { status: "running", total: targets.length, completed, current: inst, failed: [...failed], startedAt };
-          opts.onInstanceStopped(inst);
+          rebuildAll = {
+            status: "running",
+            total: targets.length,
+            completed,
+            current: inst,
+            currentLabel: labelOf(inst),
+            failed: [...failed],
+            startedAt,
+          };
           try {
-            await opts.runHelper(["rebuild", inst], 180_000);
+            await opts.runInstanceRebuild(inst);
           } catch (err) {
-            failed.push({ instance: inst, error: err instanceof Error ? err.message : String(err) });
+            failed.push({ instance: inst, label: labelOf(inst), error: err instanceof Error ? err.message : String(err) });
           }
           completed += 1;
-          if (!opts.isDisposed()) {
-            await opts.onSandboxesChanged().catch(() => {});
-          }
         }
         if (opts.isDisposed()) return;
         rebuildAll = {

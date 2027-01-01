@@ -1086,13 +1086,7 @@ function extractWorkspaceDir(raw: unknown, workspaceId: string): string | null {
 
 async function findWorkspaceDir(paseo: { workspaces: { list: () => Promise<unknown> } }, workspaceId: string): Promise<string | null> {
   try {
-    const dir = extractWorkspaceDir(await paseo.workspaces.list(), workspaceId);
-    if (dir) return dir;
-  } catch {}
-  // Server plugin SDK omits CLIENT_CAPS.projectlessWorkspaces, so fall back to the CLI for scratch workspaces.
-  try {
-    const { stdout } = await execFileAsync(PASEO_BIN, ["workspace", "ls", "--background", "--json"], { timeout: 10_000 });
-    return extractWorkspaceDir(JSON.parse(stdout || "[]"), workspaceId);
+    return extractWorkspaceDir(await paseo.workspaces.list(), workspaceId);
   } catch {
     return null;
   }

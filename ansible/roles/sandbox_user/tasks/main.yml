@@ -80,7 +80,8 @@
         {{ sandbox_user_helper }} ls --json, \
         {{ sandbox_user_helper }} prune, \
         {{ sandbox_user_helper }} prune --apply, \
-        {{ sandbox_user_helper }} doctor
+        {{ sandbox_user_helper }} doctor, \
+        {{ sandbox_user_helper }} diag
     dest: /etc/sudoers.d/devbox-workspace
     owner: root
     group: root

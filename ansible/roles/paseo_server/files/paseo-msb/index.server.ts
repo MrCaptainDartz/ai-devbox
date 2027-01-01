@@ -10,6 +10,7 @@ import { defineAgentTool, type PluginLaunchWrap, type PluginServerContext } from
 import { z } from "zod";
 import { readLivePiModelAliases, registerAgentsAndGateway } from "./server/agents";
 import { RUNTIME_CONFIG } from "./server/config";
+import { registerHealth } from "./server/health";
 import { registerOllamaUsageSource } from "./server/ollama-usage";
 import { WORKER_MEMORY_DEFAULT_GB, WORKER_MEMORY_PRESETS_GB } from "./shared/config";
 import { branchNameFromRef, sanitizeBranchName } from "./shared/git";
@@ -2123,6 +2124,12 @@ export default function contribute(server: PluginServerContext) {
       gatewayHelperBin: RUNTIME_CONFIG.gatewayHelperBin,
       runHelper,
       runHelperWithStdin,
+    }),
+    registerHealth(server, {
+      enabledAgents: ENABLED_AGENTS,
+      gatewayEnabled: RUNTIME_CONFIG.gatewayEnabled,
+      ollamaEnabled: RUNTIME_CONFIG.ollamaUsageEnabled,
+      runHelper,
     }),
   );
 

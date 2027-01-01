@@ -33,7 +33,6 @@
     mode: '0640'
   vars:
     pi_web_search_ollama_base_url: "http://host.microsandbox.internal:{{ inference_gateway_port | default(4000) }}"
-  when: "'pi' in (devbox_agents | default(['pi']))"
 
 - name: Create secrets store directories owned exclusively by the sandbox account
   ansible.builtin.file:
@@ -42,7 +41,11 @@
     owner: "{{ devbox_msb_dev_name }}"
     group: "{{ devbox_msb_dev_name }}"
     mode: '0700'
-  loop: "{{ [devbox_secrets_dir, devbox_secrets_dir ~ '/values', devbox_secrets_dir ~ '/forges'] + ([devbox_agy_auth_dir] if ('antigravity' in (devbox_agents | default(['pi']))) else []) }}"
+  loop:
+    - "{{ devbox_secrets_dir }}"
+    - "{{ devbox_secrets_dir }}/values"
+    - "{{ devbox_secrets_dir }}/forges"
+    - "{{ devbox_agy_auth_dir }}"
 
 - name: Deploy one-time Antigravity login and credential sync helper
   ansible.builtin.template:
@@ -51,7 +54,6 @@
     owner: root
     group: root
     mode: '0755'
-  when: "'antigravity' in (devbox_agents | default(['pi']))"
 
 # Emit exact interactive SSH login command in output/ until Antigravity credentials are synced.
 - name: Check whether Antigravity credentials are already synced
@@ -60,12 +62,9 @@
     patterns: "antigravity-oauth-token*"
     file_type: file
   register: devbox_agy_creds_found
-  when: "'antigravity' in (devbox_agents | default(['pi']))"
 
 - name: Export Antigravity login command when credentials are missing
-  when:
-    - "'antigravity' in (devbox_agents | default(['pi']))"
-    - (devbox_agy_creds_found.matched | default(0)) == 0
+  when: (devbox_agy_creds_found.matched | default(0)) == 0
   block:
     - name: Ensure local output directory exists for Antigravity login command
       ansible.builtin.file:
@@ -495,14 +494,12 @@
   environment:
     XDG_RUNTIME_DIR: "/run/user/{{ devbox_dev_uid.stdout }}"
 
-- name: Enable or disable the Bot Pi native tool bridge service
-  vars:
-    pi_bridge_needed: "{{ 'pi' in (devbox_agents | default(['pi'])) }}"
+- name: Enable and start the Bot Pi native tool bridge service
   ansible.builtin.systemd_service:
     name: devbox-pi-bridge.service
     scope: user
-    enabled: "{{ pi_bridge_needed | bool }}"
-    state: "{{ 'restarted' if ((pi_bridge_needed | bool) and ((devbox_pi_bridge_script.changed | default(false)) or (devbox_pi_bridge_unit.changed | default(false)))) else ('started' if (pi_bridge_needed | bool) else 'stopped') }}"
+    enabled: true
+    state: "{{ 'restarted' if ((devbox_pi_bridge_script.changed | default(false)) or (devbox_pi_bridge_unit.changed | default(false))) else 'started' }}"
   become: true
   become_user: "{{ devbox_msb_dev_name }}"
   environment:

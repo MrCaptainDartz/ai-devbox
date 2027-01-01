@@ -64,8 +64,6 @@ paseo_bots_mount_dir: "/home/{{ sandbox_user_name | default('devbox') }}/bots"
 paseo_bots_root: "{{ paseo_server_user_home | default('/home/' ~ dev_name) }}/.paseo/plugin-data/paseo-bots/shared/Bots"
 paseo_bots_skills_mount_dir: "/home/{{ sandbox_user_name | default('devbox') }}/bots_skills"
 paseo_bots_skills_root: "{{ paseo_server_user_home | default('/home/' ~ dev_name) }}/.paseo/plugin-data/paseo-bots/library/skills"
-devbox_agents:
-  - pi
 devbox_agy_auth_dir: "{{ devbox_secrets_dir }}/agy-auth"
 devbox_agy_login_cmd_file: "{{ playbook_dir }}/output/devbox-agy-login.txt"
 devbox_git_user_name: "Devbox Agent"

@@ -106,14 +106,6 @@
     state: started
     enabled: true
 
-- name: Install additional custom system packages
-  ansible.builtin.apt:
-    name: "{{ essential_packages_extra }}"
-    state: present
-    update_cache: true
-    cache_valid_time: 3600
-  when: essential_packages_extra is defined and (essential_packages_extra | length > 0)
-
 # Extra internal root CAs (forges, self-signed HTTPS proxies) installed with managed prefix so removals are purged.
 - name: Manage extra internal root CAs in the host trust store
   tags: [ca, devbox, inference]

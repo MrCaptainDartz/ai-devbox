@@ -31,14 +31,12 @@ DEFAULT_TPM = {{ inference_gateway_default_tpm | default(2000000) | int }}
 DEBUG_LOGGING = {{ (inference_gateway_debug_logging | default(false)) | bool | ternary('True', 'False') }}
 LOG_PROMPTS = {{ (inference_gateway_log_prompts | default(false)) | bool | ternary('True', 'False') }}
 SANDBOX_USER = {{ sandbox_user_name | default('devbox') | to_json }}
-PI_ENABLED = {{ ('pi' in (devbox_agents | default(['pi']))) | bool | ternary('True', 'False') }}
+PI_ENABLED = True
 PI_MODELS_FILE = "/etc/devbox/pi-models.json"
 PI_SETTINGS_FILE = "/etc/devbox/pi-settings.json"
 PI_SETTINGS_PACKAGES = {{ workspace_image_pi_packages | default(['npm:@juicesharp/rpiv-todo', 'npm:pi-web-access', 'npm:@aliou/pi-processes']) | to_json }}
-BASE_RESERVE = {{ pi_compaction_reserve_tokens | default(62144) | int }}
-BASE_KEEP = {{ pi_compaction_keep_recent_tokens | default(25000) | int }}
-LARGE_RESERVE = {{ pi_compaction_large_reserve_tokens | default(598576) | int }}
-LARGE_KEEP = {{ pi_compaction_large_keep_recent_tokens | default(50000) | int }}
+BASE_RESERVE, BASE_KEEP = 62144, 25000
+LARGE_RESERVE, LARGE_KEEP = 598576, 50000
 
 ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,191}$")
@@ -281,8 +279,20 @@ def normalize_entry(payload: dict, allow_lan_bypass: bool = False) -> dict:
     if not isinstance(payload, dict):
         die("expected JSON object", 2)
     alias = validate_alias(str(payload.get("alias") or ""))
-    model = validate_model(str(payload.get("model") or ""))
-    is_cloud = "cloud" in alias
+    source = payload.get("source")
+    raw_model = str(payload.get("model") or "").strip()
+    if source is not None:
+        if source not in ("ollama", "external"):
+            die("'source' must be 'ollama' or 'external'", 2)
+        if source == "ollama":
+            if payload.get("apiBase") or payload.get("api_base"):
+                die("'api_base' is not allowed when source is 'ollama'", 2)
+            if raw_model and not raw_model.startswith(("ollama_chat/", "ollama/")):
+                if "/" in raw_model:
+                    die("Ollama model must not include a non-Ollama provider prefix", 2)
+                raw_model = f"ollama_chat/{raw_model}"
+    model = validate_model(raw_model)
+    is_cloud = "cloud" in alias or model.endswith((":cloud", "-cloud"))
     raw_name = re.sub(r"[\x00-\x1f\x7f]+", " ", str(payload.get("name") or "")).strip()
     if len(raw_name) > 80:
         die("display name exceeds 80 characters", 2)
@@ -295,7 +305,13 @@ def normalize_entry(payload: dict, allow_lan_bypass: bool = False) -> dict:
     reasoning = payload.get("reasoning", True)
     if not isinstance(reasoning, bool):
         die("'reasoning' must be a boolean", 2)
-    inp = validate_input_list(payload.get("input"), ["text", "image"] if is_cloud else ["text"])
+    raw_vision = payload.get("vision")
+    if raw_vision is not None:
+        if not isinstance(raw_vision, bool):
+            die("'vision' must be a boolean", 2)
+        inp = ["text", "image"] if raw_vision else ["text"]
+    else:
+        inp = validate_input_list(payload.get("input"), ["text", "image"] if is_cloud else ["text"])
     tmap = payload.get("thinkingMap", payload.get("thinking_map"))
     if tmap is None:
         thinking_map = dict(DEFAULT_THINKING_MAP)

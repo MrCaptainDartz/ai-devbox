@@ -6,8 +6,8 @@
   'enableInstallTelemetry': false,
   'quietStartup': 'header',
   'compaction': {
-    'reserveTokens': (pi_compaction_reserve_tokens | default(62144)) | int,
-    'keepRecentTokens': (pi_compaction_keep_recent_tokens | default(25000)) | int
+    'reserveTokens': 62144,
+    'keepRecentTokens': 25000
   },
   'packages': pi_settings_packages | default([])
 } %}

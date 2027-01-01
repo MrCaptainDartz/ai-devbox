@@ -1,33 +1,47 @@
 ---
-# Copy to all.yml and fill in deployment-specific values (inventory, forge, models).
+# Copy to all.yml and fill in deployment-specific values.
+#
+# Philosophy:
+#   - Section 1 (Infrastructure & Security) is managed by Ansible (nftables, CAs, SSH keys, pinned versions, quotas).
+#   - Section 2 (Optional Kickstart) pre-seeds Day-2 resources via upsert (inserts/updates declared entries without
+#     deleting items created from the Paseo Devbox UI). Leave lists empty to manage everything directly in Paseo.
 
-# Orchestrator account (Paseo daemon + plugin); holds no secrets and no /dev/kvm access.
+# ==============================================================================
+# 1. Infrastructure & Security (managed via Ansible)
+# ==============================================================================
+
+# Accounts (paseo orchestrates without /dev/kvm or secrets; devbox owns microVMs and /var/lib/devbox/secrets/).
 dev_name: "paseo"
-# Sandbox account (msb microVMs, /dev/kvm, /var/lib/devbox/secrets/).
 sandbox_user_name: "devbox"
 dev_ssh_keys: []
 ssh_allow_tcp_forwarding: false
+system_timezone_value: "Europe/Paris"
+system_reboot_on_kernel_update: true
 
+# Extra root CA files on the control node added to the VM system trust store (forges, HTTPS proxies).
+system_ca_certs: []
+
+# Firewall & access policies (never editable from Paseo UI).
 dev_egress_filter_enabled: true
-dev_egress_loopback_extra_ports: []
-
-paseo_server_port: 6767
-# Optional CIDRs allowed to reach Paseo directly over VPN/LAN (e.g. mobile over WireGuard); empty = SSH-only loopback.
+devbox_workspace_lan_enabled: true
+# Optional IPv4 CIDRs allowed to reach Paseo directly over VPN/LAN (empty = SSH loopback only).
 paseo_server_direct_cidrs: []
-# Initial install pins (Paseo daemon and paseo-bots can also self-update from the Paseo UI afterwards).
+# Optional IPv4 CIDRs for direct HTTPS port forwarding (prefer /32 on shared LANs).
+devbox_workspace_forward_direct_cidrs: []
+# devbox_workspace_forward_tls_ip: "10.20.53.3"  # override if reachable LAN IP differs from default_ipv4
+# Optional extra internal LAN api_base URLs whitelisted in nftables and selectable from Paseo UI.
+inference_gateway_allowed_lan_bases: []
+
+# Paseo & bot systems (initial install pins; Paseo and paseo-bots also self-update from the Paseo UI).
 paseo_server_version: "0.23.3"
 paseo_server_node_version: "24.24.0"
 paseo_server_node_sha256: "e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17"
-# Bot systems (each independently toggleable; all bots run in isolated Bot microVMs):
-# - paseo_native_bot_enabled: built-in /home/<dev>/bot project in Paseo.
-# - paseo_bots_plugin_enabled: @oliexe/paseo-bots plugin (relay pinned to a fixed loopback port).
+paseo_server_hostnames:
+  - "devbox.local"
 paseo_native_bot_enabled: true
-paseo_pi_bridge_port: 6768
-paseo_vibe_keyring_port: 6770
 paseo_bots_plugin_enabled: false
 paseo_bots_version: "0.16.0"
-paseo_bots_relay_port: 6769
-# Optional extra Paseo plugins (unsandboxed on host, installed once when absent; UI self-updates preserved; only sandbox-neutral plugins).
+# Optional extra Paseo plugins (unsandboxed on host, installed once when absent; UI self-updates preserved).
 paseo_extra_plugins: []
 #  - id: mermaid
 #    source: "npm:paseo-plugin-mermaid@0.6.0"
@@ -39,22 +53,20 @@ paseo_extra_plugins: []
 #  - id: filedrop
 #    source: "git:longphamdev/filedrop-plugin"
 #    ref: "c78bd63859159e5166248877f0294a86072a3185"  # v1.0.3 (audited commit)
-paseo_server_hostnames:
-  - "devbox.local"
 
+# Runtime & gateway pins (Pi, Antigravity, and Mistral Vibe are all installed by default).
 devbox_msb_version: "0.8.7"
-# Coding agents installed on the host + workspace image (supported: pi, antigravity, mistral-vibe).
-devbox_agents:
-  - pi
-  - antigravity
-#  - mistral-vibe
-devbox_workspace_lan_enabled: true
-devbox_workspace_idle_stop_minutes: 30
-# Optional resource & capacity overrides (defaults shown):
+ollama_enabled: true
+inference_gateway_enabled: true
+inference_gateway_version: "1.115.1"
+inference_gateway_debug_logging: false
+inference_gateway_log_prompts: false
+git_broker_enabled: true
+
+# Optional host resource & sizing overrides (defaults shown; internal ports live in roles/*/defaults/main.yml):
 # devbox_workspace_cpus: 4          # default: max(2, host vCPUs - 2)
 # devbox_workspace_bot_cpus: 2
-# devbox_workspace_memory_mb: 4096  # default RAM per Worker (clamped to host RAM - 2 GiB)
-# devbox_workspace_memory_presets_gb: [4, 8, 12, 16, 32]  # selectable UI/tool presets (filtered to <= host RAM - 2 GiB)
+# devbox_workspace_memory_presets_gb: [4, 8, 12, 16, 32]
 # devbox_workspace_bot_memory_mb: 2048
 # devbox_workspace_root_disk_gb: 32
 # devbox_workspace_docker_disk_gb: 32
@@ -62,65 +74,45 @@ devbox_workspace_idle_stop_minutes: 30
 # devbox_workspace_min_free_mem_mb: 3072
 # devbox_workspace_max_archived: 40
 # devbox_workspace_min_archived: 4
-devbox_git_user_name: "Devbox Agent"
-devbox_git_user_email: "devbox-agent@local"
-# Extra root CA files on the control node added to the VM system trust store (forges, HTTPS proxies).
-system_ca_certs: []
-# Nightly rebuild of devbox/workspace:1 to pull latest Pi & extensions:
 # workspace_image_refresh_enabled: true
 # workspace_image_refresh_calendar: "*-*-* 04:00:00"
-# Workspace SSH is loopback-only; forwarded ports stay loopback-only unless devbox_workspace_forward_direct_cidrs is set.
-devbox_workspace_ssh_host: "127.0.0.1"
-devbox_workspace_ssh_port_base: 2300
-devbox_workspace_ssh_port_span: 100
-devbox_workspace_forward_port_base: 2400
-devbox_workspace_forward_port_span: 100
-# Optional IPv4 CIDRs for direct HTTPS port forwarding (no auth beyond CIDR — prefer /32 on shared LANs; apply with --tags firewall,paseo,devbox).
-devbox_workspace_forward_direct_cidrs: []
-# devbox_workspace_forward_tls_ip: "10.20.53.3"  # override if reachable LAN IP differs from default_ipv4
 
-system_timezone_value: "Europe/Paris"
-essential_packages_extra: []
-system_reboot_on_kernel_update: true
+# ==============================================================================
+# 2. Optional Kickstart (upsert-only; manage day-to-day in Paseo -> Devbox)
+# ==============================================================================
 
-# Local Ollama daemon for Ollama Cloud models (no local pull required; sign in from Paseo Devbox -> Agents).
-ollama_enabled: true
+# Initial workspace defaults (commented = keep UI settings; uncomment to upsert on Ansible run):
+devbox_git_user_name: "Devbox Agent"
+devbox_git_user_email: "devbox-agent@local"
+devbox_workspace_idle_stop_minutes: 30
+# devbox_workspace_memory_mb: 4096
 
-inference_gateway_enabled: true
-inference_gateway_version: "1.115.1"
-inference_gateway_port: 4000
-inference_gateway_upstream_url: "http://127.0.0.1:11434"
-# Optional kickstart gateway models (upsert-only on Ansible run; can be [] and managed directly
-# from Paseo's Devbox -> Agents UI without touching UI-added models).
-# Optional per-model fields: name, api_base, api_key, context_window, max_tokens, reasoning, input,
-# thinking_map, compaction_reserve_tokens, compaction_keep_recent_tokens, rpm, tpm.
-# Pi compaction defaults: 62144/25000 (<= 256k), 131072/25000 (257k..399k), 262144/40000 (400k..799k), 598576/50000 (>= 800k);
-# override globally via pi_compaction_[large_]{reserve,keep_recent}_tokens.
+# Optional kickstart Gateway / Pi models (matches Paseo Devbox -> Agents form).
+# - source: "ollama" (Ollama Cloud model name) or "external" (provider/model + optional api_base / api_key).
+# - Optional fields: name, context_window, reasoning, vision, compaction_reserve_tokens, compaction_keep_recent_tokens.
 inference_gateway_models:
   - alias: fast-cloud
-    model: "ollama_chat/deepseek-v4.1-flash:1214-cloud"
+    source: ollama
+    model: "deepseek-v4.1-flash:1214-cloud"
   - alias: deep-cloud
-    model: "ollama_chat/ergo:cloud"
-    input: ["text"]
-# Optional extra internal LAN api_base URLs whitelisted in nftables and selectable from Paseo UI.
-inference_gateway_allowed_lan_bases: []
-inference_gateway_debug_logging: false
-inference_gateway_log_prompts: false
+    source: ollama
+    model: "ergo:cloud"
+    vision: false
+#  - alias: cyber-local
+#    source: external
+#    model: "litellm_proxy/my-model"
+#    api_base: "http://10.x.x.x:4000"
+#    api_key: "sk-..."
+#    context_window: 262144
+#    reasoning: true
+#    vision: true
 
-# Optional Git forges kickstart (upsert-only on Ansible run; can be [] and managed directly from
-# Paseo's Devbox -> Forges UI without touching UI-created forges — removing an entry here does not
-# delete it on the host, and a kickstart entry deleted in the UI is re-seeded on the next Ansible run).
-# Entries: { name, host, port (default 22), ssh_user (default git), host_key, key_src (optional),
-#            api_token_src (optional), lfs_base (optional), api_hosts (optional) }.
-# api_hosts extends the same token to API hostnames of the same provider/account
-# (e.g. [api.github.com] on the github.com entry). It does not restrict token permissions.
-git_broker_enabled: true
-git_broker_ssh_port: 2222
+# Optional Git forges kickstart (manageable in Paseo Devbox -> Forges).
+# Entries: { name, host, port (22), ssh_user (git), host_key, key_src?, api_token_src?, lfs_base?, api_hosts? }.
 git_broker_forges: []
 
-# Optional custom API secrets kickstart (msb --secret; pre-populated/overwritten on Ansible run,
-# and also addable, rotatable, or deletable from the Paseo Secrets UI).
-# Entries: { name, env, hosts, port (default 443), value_src, description }.
+# Optional custom API secrets kickstart (manageable in Paseo Devbox -> Secrets).
+# Entries: { name, env, hosts, port (443), value_src, description }.
 devbox_workspace_secrets: []
 #  - name: proxmox-ro
 #    env: PROXMOX_API_TOKEN

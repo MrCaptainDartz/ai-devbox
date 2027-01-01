@@ -21,7 +21,7 @@ export const RUNTIME_CONFIG = {
   forwardTlsHost: {{ (paseo_forward_tls_ip | default('', true)) | to_json }},
   forwardTlsCertFile: {{ (paseo_server_config_dir ~ '/forward-tls.crt') | to_json }},
   forwardTlsKeyFile: {{ (paseo_server_config_dir ~ '/forward-tls.key') | to_json }},
-  agents: {{ (devbox_agents | default(['pi'])) | to_json }},
+  agents: ["pi", "antigravity", "mistral-vibe"],
   agyBin: {{ paseo_server_agy_bin | default('/usr/local/bin/agy') | to_json }},
   vibeAuthBin: "/usr/local/bin/devbox-vibe-auth",
   models: {{ (inference_gateway_models | default([], true) | map(attribute='alias') | list) | to_json }},

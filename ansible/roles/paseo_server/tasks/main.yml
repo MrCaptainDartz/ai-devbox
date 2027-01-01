@@ -112,7 +112,6 @@
   register: paseo_pi_installed_version
   changed_when: false
   failed_when: false
-  when: "'pi' in (devbox_agents | default(['pi']))"
 
 - name: Install @earendil-works/pi-coding-agent on host
   ansible.builtin.command:
@@ -123,7 +122,6 @@
     PATH: "{{ paseo_server_node_root }}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
   register: paseo_pi_install
   when:
-    - "'pi' in (devbox_agents | default(['pi']))"
     - (paseo_pi_installed_version.rc | default(1) != 0) or (paseo_server_pi_version != 'latest' and paseo_server_pi_version not in (paseo_pi_installed_version.stdout | default('')))
   notify: Restart Paseo server
 
@@ -149,7 +147,6 @@
     dest: /usr/local/bin/pi
     state: link
     force: true
-  when: "'pi' in (devbox_agents | default(['pi']))"
 
 - name: Deploy official Antigravity CLI installer/updater on host
   ansible.builtin.copy:
@@ -158,7 +155,6 @@
     owner: root
     group: root
     mode: '0755'
-  when: "'antigravity' in (devbox_agents | default(['pi']))"
 
 # Installed once when missing; nightly devbox-image-refresh handles rolling upgrades in lockstep with the image.
 - name: Install official Antigravity CLI on host when missing
@@ -167,7 +163,6 @@
     creates: "{{ paseo_server_agy_bin }}"
   register: paseo_agy_install
   changed_when: "'UPDATED' in (paseo_agy_install.stdout | default(''))"
-  when: "'antigravity' in (devbox_agents | default(['pi']))"
   notify: Restart Paseo server
 
 - name: Deploy Mistral Vibe CLI installer/updater on host
@@ -177,7 +172,6 @@
     owner: root
     group: root
     mode: '0755'
-  when: "'mistral-vibe' in (devbox_agents | default(['pi']))"
 
 - name: Install Mistral Vibe CLI on host when missing
   ansible.builtin.command:
@@ -185,7 +179,6 @@
     creates: "{{ paseo_server_vibe_bin }}"
   register: paseo_vibe_install
   changed_when: "'UPDATED' in (paseo_vibe_install.stdout | default(''))"
-  when: "'mistral-vibe' in (devbox_agents | default(['pi']))"
   notify: Restart Paseo server
 
 - name: Ensure local output directory exists
@@ -526,7 +519,6 @@
   loop:
     - "{{ paseo_server_user_home }}/.pi"
     - "{{ paseo_server_user_home }}/.pi/agent"
-  when: "'pi' in (devbox_agents | default(['pi']))"
 
 - name: Create host Antigravity config directories
   ansible.builtin.file:
@@ -538,7 +530,6 @@
   loop:
     - "{{ paseo_server_user_home }}/.gemini"
     - "{{ paseo_server_user_home }}/.gemini/antigravity-cli"
-  when: "'antigravity' in (devbox_agents | default(['pi']))"
 
 - name: Create host Mistral Vibe config directory
   ansible.builtin.file:
@@ -547,7 +538,6 @@
     owner: "{{ paseo_server_user }}"
     group: "{{ paseo_server_user }}"
     mode: '0700'
-  when: "'mistral-vibe' in (devbox_agents | default(['pi']))"
 
 - name: Disable Mistral Vibe telemetry in host config.toml
   ansible.builtin.lineinfile:
@@ -559,7 +549,6 @@
     owner: "{{ paseo_server_user }}"
     group: "{{ paseo_server_user }}"
     mode: '0600'
-  when: "'mistral-vibe' in (devbox_agents | default(['pi']))"
 
 - name: Sync host-side Pi models and settings catalogs from dynamic gateway registry
   ansible.builtin.shell:
@@ -600,9 +589,7 @@
       ' {{ (paseo_server_user_home ~ '/.pi/agent') | quote }} {{ paseo_server_user | quote }}
   register: paseo_pi_catalog_sync
   changed_when: "'CHANGED' in (paseo_pi_catalog_sync.stdout | default(''))"
-  when:
-    - "'pi' in (devbox_agents | default(['pi']))"
-    - inference_gateway_enabled | default(true)
+  when: inference_gateway_enabled | default(true)
   notify: Reload Paseo config
 
 # Deep-merge Ansible-managed keys into config.json (Ansible wins; UI settings preserved).
@@ -619,12 +606,7 @@
       {{ lookup('ansible.builtin.template', 'paseo-config.json.j2') }}
       JSON
       if [ -s "$cfg" ] && jq -e 'type == "object"' "$cfg" >/dev/null 2>&1; then
-        {% set _disabled_agents = ['pi', 'antigravity', 'mistral-vibe'] | difference(devbox_agents | default(['pi'])) %}
-        {% if _disabled_agents | length > 0 %}
-        jq -s '(.[0] | del(.agents.providers[{{ _disabled_agents | map("to_json") | join(",") }}])) * .[1]' "$cfg" "$managed" > "$merged"
-        {% else %}
         jq -s '.[0] * .[1]' "$cfg" "$managed" > "$merged"
-        {% endif %}
       else
         jq '.' "$managed" > "$merged"
       fi
@@ -895,7 +877,6 @@
   when: ollama_enabled | default(true)
 
 - name: Configure Mistral Vibe host login helper
-  when: "'mistral-vibe' in (devbox_agents | default(['pi']))"
   block:
     - name: Deploy one-time Mistral Vibe host login helper
       ansible.builtin.template:
@@ -955,7 +936,6 @@
             msg: "Mistral Vibe sign-in pending — sign in from Paseo (Devbox → Agents) or run the command saved in {{ devbox_vibe_login_cmd_file }}"
 
 - name: Configure Mistral Vibe loopback keyring service for microVMs
-  when: "'mistral-vibe' in (devbox_agents | default(['pi']))"
   block:
     # Loopback bearer token (0600 paseo:paseo) blocking unauthenticated host accounts on port 6770.
     - name: Generate Mistral Vibe keyring bearer token when absent or empty

@@ -14,8 +14,6 @@ paseo_server_bin: "{{ paseo_server_npm_prefix }}/bin/paseo"
 paseo_server_download_dir: /var/cache/paseo-server
 paseo_server_version: "0.23.3"
 paseo_server_pi_version: "latest"
-devbox_agents:
-  - pi
 paseo_server_agy_bin: /usr/local/bin/agy
 paseo_server_vibe_bin: /usr/local/bin/vibe
 

@@ -557,19 +557,17 @@
         blocked 1.1.1.1 80 || fail "reached 1.1.1.1:80 (internet=$internet)"
         if [ "$internet" = "deny" ]; then
           blocked 1.1.1.1 443 || fail "reached 1.1.1.1:443 (internet=deny)"
-          {% if 'mistral-vibe' in (devbox_agents | default(['pi'])) %}
           blocked "$h" {{ paseo_vibe_keyring_port | default(6770) | int }} || fail "reached vibe keyring port (internet=deny)"
-          {% endif %}
         else
           ! curl -ksS -m 4 -o /dev/null https://1.1.1.1/ >/dev/null 2>&1 || fail "reached https://1.1.1.1 (internet=inference)"
           {% set _audit_agy_hosts = (devbox_workspace_inference_agy_hosts | default([], true)) if (devbox_workspace_inference_agy_hosts is defined) else ['cloudcode-pa.googleapis.com'] %}
           {% set _audit_vibe_hosts = (devbox_workspace_inference_vibe_hosts | default([], true)) if (devbox_workspace_inference_vibe_hosts is defined) else ['api.mistral.ai'] %}
-          {% if 'antigravity' in (devbox_agents | default(['pi'])) and (_audit_agy_hosts | length > 0) %}
+          {% if _audit_agy_hosts | length > 0 %}
           _probe_host={{ (_audit_agy_hosts[0] | lower) | quote }}
           timeout 4 getent hosts "$_probe_host" >/dev/null 2>&1 || fail "failed to resolve allowed inference host $_probe_host"
           _probe_code="$(curl -s -m 6 -o /dev/null -w '%{http_code}' "https://${_probe_host}/" || true)"
           [ -n "$_probe_code" ] && [ "$_probe_code" != "000" ] || fail "TLS failed for allowed inference host $_probe_host"
-          {% elif 'mistral-vibe' in (devbox_agents | default(['pi'])) and (_audit_vibe_hosts | length > 0) %}
+          {% elif _audit_vibe_hosts | length > 0 %}
           _probe_host={{ (_audit_vibe_hosts[0] | lower) | quote }}
           timeout 4 getent hosts "$_probe_host" >/dev/null 2>&1 || fail "failed to resolve allowed inference host $_probe_host"
           _probe_code="$(curl -s -m 6 -o /dev/null -w '%{http_code}' "https://${_probe_host}/" || true)"
@@ -741,7 +739,7 @@
       set -euo pipefail
       sdir={{ (devbox_secrets_dir | default('/var/lib/devbox/secrets')) | quote }}
       owner={{ audit_sandbox_user | quote }}
-      for d in "$sdir" "$sdir/values" "$sdir/forges"{% if 'antigravity' in (devbox_agents | default(['pi'])) %} "$sdir/agy-auth"{% endif %}; do
+      for d in "$sdir" "$sdir/values" "$sdir/forges" "$sdir/agy-auth"; do
         [ -d "$d" ] || { echo "missing secrets dir $d" >&2; exit 1; }
         meta="$(stat -c '%U:%G %a' "$d")"
         [ "$meta" = "${owner}:${owner} 700" ] || { echo "bad dir perms on $d: $meta" >&2; exit 1; }
@@ -820,12 +818,10 @@
           secret set "$audit_host" --env AUDIT_TEST_KEY --hosts "$bad_host" >/dev/null 2>&1 || rc=$?
         [ "$rc" -eq 2 ] || { echo "expected rc=2 for forbidden host $bad_host, got $rc" >&2; exit 1; }
       done
-      {% if 'antigravity' in (devbox_agents | default(['pi'])) %}
       rc=0
       printf '{"tokens":{"../evil":"YQ=="}}\n' | sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} \
         agy-auth sync >/dev/null 2>&1 || rc=$?
       [ "$rc" -eq 2 ] || { echo "expected rc=2 for agy-auth sync path traversal, got $rc" >&2; exit 1; }
-      {% endif %}
       {% if ollama_enabled | default(true) %}
       oll_out="$(sudo -n -u {{ ollama_user | default('ollama') | quote }} {{ ollama_helper | default('/usr/local/sbin/devbox-ollama') | quote }} status)"
       printf '%s\n' "$oll_out" | jq -e 'has("signedIn")' >/dev/null
@@ -1081,22 +1077,19 @@
     fail_msg: "Paseo plugin '{{ item }}' is not running: {{ audit_paseo_plugins.stdout | default(audit_paseo_plugins.stderr | default('')) | truncate(300) }}."
   loop: "{{ (['paseo-bots'] if (paseo_bots_plugin_enabled | default(false)) else []) + (paseo_extra_plugins | default([], true) | map(attribute='id') | list) }}"
 
-- name: Verify devbox-pi-bridge listens on loopback when Pi is enabled
+- name: Verify devbox-pi-bridge listens on loopback
   ansible.builtin.command:
     cmd: "ss -H -ltn 'src = 127.0.0.1 and sport = :{{ paseo_pi_bridge_port | default(6768) | int }}'"
   register: audit_pi_bridge_listen
   changed_when: false
-  when: "'pi' in (devbox_agents | default(['pi']))"
 
 - name: Assert devbox-pi-bridge is listening on loopback
   ansible.builtin.assert:
     that:
       - audit_pi_bridge_listen.stdout | trim | length > 0
     fail_msg: "devbox-pi-bridge is not listening on 127.0.0.1:{{ paseo_pi_bridge_port | default(6768) }}."
-  when: "'pi' in (devbox_agents | default(['pi']))"
 
 - name: Verify devbox-vibe-keyring listens on loopback and enforces Bearer authentication
-  when: "'mistral-vibe' in (devbox_agents | default(['pi']))"
   block:
     - name: Probe devbox-vibe-keyring listener, auth enforcement, and token file permissions
       ansible.builtin.shell:

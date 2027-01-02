@@ -84,7 +84,12 @@
         {{ sandbox_user_helper }} doctor, \
         {{ sandbox_user_helper }} diag, \
         {{ sandbox_user_helper }} settings get, \
-        {{ sandbox_user_helper }} settings set
+        {{ sandbox_user_helper }} settings set, \
+        {{ sandbox_user_helper }} skill list, \
+        {{ sandbox_user_helper }} skill get, \
+        {{ sandbox_user_helper }} skill set, \
+        {{ sandbox_user_helper }} skill import, \
+        {{ sandbox_user_helper }} skill rm
     dest: /etc/sudoers.d/devbox-workspace
     owner: root
     group: root

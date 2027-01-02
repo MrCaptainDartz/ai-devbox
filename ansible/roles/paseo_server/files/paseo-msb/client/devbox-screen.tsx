@@ -8,15 +8,17 @@ import { DevboxHealthTab } from "./devbox-health";
 import { DevboxProjectsTab } from "./devbox-projects";
 import { DevboxSecretsTab } from "./devbox-secrets";
 import { DevboxSettingsTab } from "./devbox-settings";
+import { DevboxSkillsTab } from "./devbox-skills";
 import { PillButton } from "./ui";
 
-type DevboxTab = "projects" | "forges" | "secrets" | "agents" | "health" | "settings";
+type DevboxTab = "projects" | "forges" | "secrets" | "agents" | "skills" | "health" | "settings";
 
 const DEVBOX_TABS: readonly { id: DevboxTab; label: string; icon: string }[] = [
   { id: "projects", label: "Projects", icon: "FolderGit2" },
   { id: "forges", label: "Forges", icon: "GitBranch" },
   { id: "secrets", label: "Secrets", icon: "KeyRound" },
   { id: "agents", label: "Agents", icon: "Bot" },
+  { id: "skills", label: "Skills", icon: "BookOpen" },
   { id: "health", label: "Health", icon: "Activity" },
   { id: "settings", label: "Settings", icon: "Settings" },
 ];
@@ -100,19 +102,23 @@ export function DevboxScreen(props: PluginScreenProps) {
         })}
       </ScrollView>
 
-      {activeTab === "projects" ? (
-        <DevboxProjectsTab theme={theme} host={host} layout={layout} />
-      ) : activeTab === "forges" ? (
-        <DevboxForgesTab theme={theme} host={host} layout={layout} />
-      ) : activeTab === "secrets" ? (
-        <DevboxSecretsTab theme={theme} host={host} layout={layout} />
-      ) : activeTab === "agents" ? (
-        <DevboxAgentsTab theme={theme} host={host} layout={layout} />
-      ) : activeTab === "health" ? (
-        <DevboxHealthTab theme={theme} host={host} layout={layout} />
-      ) : (
-        <DevboxSettingsTab {...props} onDirtyChange={setSettingsDirty} />
-      )}
+      <View key={host.id} style={{ flex: 1 }}>
+        {activeTab === "projects" ? (
+          <DevboxProjectsTab theme={theme} host={host} layout={layout} />
+        ) : activeTab === "forges" ? (
+          <DevboxForgesTab theme={theme} host={host} layout={layout} />
+        ) : activeTab === "secrets" ? (
+          <DevboxSecretsTab theme={theme} host={host} layout={layout} />
+        ) : activeTab === "agents" ? (
+          <DevboxAgentsTab theme={theme} host={host} layout={layout} />
+        ) : activeTab === "skills" ? (
+          <DevboxSkillsTab theme={theme} host={host} layout={layout} />
+        ) : activeTab === "health" ? (
+          <DevboxHealthTab theme={theme} host={host} layout={layout} />
+        ) : (
+          <DevboxSettingsTab {...props} onDirtyChange={setSettingsDirty} />
+        )}
+      </View>
 
       <Modal
         title="Unsaved changes"

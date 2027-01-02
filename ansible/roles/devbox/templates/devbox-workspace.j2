@@ -17,6 +17,8 @@ IMPORTS_DIR="$ROOT/_imports"
 LOCK_FILE="$ROOT/.lock"
 SETTINGS_FILE="$ROOT/settings.json"
 SETTINGS_LOCK="$ROOT/.settings.lock"
+SKILLS_DIR={{ devbox_skills_dir | default('/home/' ~ devbox_msb_dev_name ~ '/skills') | quote }}
+SKILLS_LOCK="$ROOT/.skills.lock"
 DEFAULT_GIT_USER_NAME={{ (devbox_git_user_name | default('Devbox Agent', true)) | quote }}
 DEFAULT_GIT_USER_EMAIL={{ (devbox_git_user_email | default('devbox-agent@local', true)) | quote }}
 DEFAULT_IDLE_STOP_MIN={{ 30 if (devbox_workspace_idle_stop_minutes is not defined or devbox_workspace_idle_stop_minutes is none or (devbox_workspace_idle_stop_minutes | string | trim) == '') else (devbox_workspace_idle_stop_minutes | int) }}
@@ -144,6 +146,7 @@ usage: devbox-workspace create [--mode <worker|full|bot>] [--memory-gb <GB>] [--
        devbox-workspace agy-auth status | agy-auth sync < json | agy-auth rm
        devbox-workspace import --forge <name> --repo <owner/name> | cleanup-import <slug>
        devbox-workspace settings get | settings set < json
+       devbox-workspace skill list | skill get < json | skill set < json | skill import < json | skill rm < json
        devbox-workspace ls [--json] | prune [--apply] | purge-archives | doctor | diag | exec <instance> -- <cmd...>
 USAGE
   exit 2
@@ -597,6 +600,7 @@ provision_msb_vm() {
     mem_mb="$BOT_MEMORY_MB"
   else
     docker_args=(--mount-owned "/var/lib/docker:kind=disk,size=${DOCKER_GB}G")
+    [ -d "$SKILLS_DIR" ] && msb_mounts+=(--mount-dir "$SKILLS_DIR:/root/.agents/skills:ro,uid=0,gid=0")
     if [ "$forge" != "none" ] && [ "$forge" != "public" ]; then
       local fhost fapi_hosts secret_hosts api_host pip
       fhost="$(forge_detail "$forge" host || true)"
@@ -865,6 +869,10 @@ resolve_memory_mb() {
 post_boot_guest() {
   local instance="$1" mode="$2" guest_root="$3" warmup="${4:-warmup}"
   local post_cmd='rmdir /workspace 2>/dev/null || true; ln -sfn "$1" /workspace'
+  if [ "$mode" = "worker" ] || [ "$mode" = "full" ]; then
+    # Antigravity reads global skills from ~/.gemini/config/skills; Pi and Vibe read ~/.agents/skills.
+    post_cmd="$post_cmd; if [ -d /root/.agents/skills ] && { [ ! -e /root/.gemini/config/skills ] || [ -L /root/.gemini/config/skills ]; }; then mkdir -p /root/.gemini/config && ln -sfn /root/.agents/skills /root/.gemini/config/skills; fi"
+  fi
   if [ "$warmup" = "warmup" ] && { [ "$mode" = "worker" ] || [ "$mode" = "full" ]; }; then
     post_cmd="$post_cmd; nohup sh -c 'sleep 15 && exec /usr/local/bin/devbox-warmup' >/var/log/devbox-warmup.log 2>&1 </dev/null &"
   fi
@@ -1942,7 +1950,7 @@ cmd_resume() {
   fi
   systemctl --user "$ssh_action" "devbox-workspace@$instance" >&2 8>&- || die "SSH endpoint failed to start for $instance" 3
   if [ "$rmode" = "worker" ] || [ "$rmode" = "full" ]; then
-    run_msb_with_secrets "$resume_forge" "$rsecrets_csv" "$MSB" exec "$instance" -- sh -c 'nohup sh -c "sleep 15 && exec /usr/local/bin/devbox-warmup" >/var/log/devbox-warmup.log 2>&1 </dev/null &' </dev/null >&2 8>&- || true
+    run_msb_with_secrets "$resume_forge" "$rsecrets_csv" "$MSB" exec "$instance" -- sh -c 'if [ -d /root/.agents/skills ] && { [ ! -e /root/.gemini/config/skills ] || [ -L /root/.gemini/config/skills ]; }; then mkdir -p /root/.gemini/config && ln -sfn /root/.agents/skills /root/.gemini/config/skills; fi; nohup sh -c "sleep 15 && exec /usr/local/bin/devbox-warmup" >/var/log/devbox-warmup.log 2>&1 </dev/null &' </dev/null >&2 8>&- || true
   fi
   [ "$rinternet" = "deny" ] || sync_agy_auth "$instance" "$rroot"
   wait_ssh_ready "$instance" "$rport" 8>&- || die "SSH endpoint did not become ready for $instance" 3
@@ -3299,6 +3307,749 @@ PY
   [ "$rc" -eq 0 ] || exit "$rc"
 }
 
+run_skill_py() {
+  local action="$1"; shift
+  local py_script
+  read -r -d '' py_script <<'PY' || true
+import datetime, json, os, re, shutil, stat, subprocess, sys, tempfile
+
+action, skills_dir = sys.argv[1:3]
+extra_args = sys.argv[3:]
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+PART_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+MAX_SKILLS = 50
+MAX_IMPORT_SKILLS = 10
+MAX_FILES = 40
+MAX_FILE_BYTES = 256 * 1024
+MAX_SKILL_BYTES = 1024 * 1024
+MAX_STDIN_BYTES = 24 * 1024 * 1024
+
+
+def die(msg: str, code: int = 2) -> None:
+    sys.stderr.write(f"devbox-workspace: {msg}\n")
+    sys.exit(code)
+
+
+def read_stdin_json(limit: int = MAX_STDIN_BYTES) -> dict:
+    raw = sys.stdin.buffer.read(limit + 1)
+    if len(raw) > limit:
+        die(f"skill payload exceeds {limit} bytes")
+    try:
+        data = json.loads(raw.decode("utf-8", errors="strict"))
+    except Exception as exc:
+        die(f"invalid JSON payload: {exc}")
+    if not isinstance(data, dict):
+        die("skill payload must be a JSON object")
+    return data
+
+
+def validate_name(raw) -> str:
+    if not isinstance(raw, str) or not NAME_RE.fullmatch(raw):
+        die("skill name must match [a-z0-9][a-z0-9-]{0,63}")
+    return raw
+
+
+def slugify(raw: str) -> str:
+    slug = re.sub(r"[^a-z0-9-]+", "-", raw.strip().lower()).strip("-")[:64]
+    if not NAME_RE.fullmatch(slug):
+        die(f"could not derive a valid skill name from '{raw}'; specify a custom name")
+    return slug
+
+
+def validate_rel_path(raw) -> str:
+    if not isinstance(raw, str) or not raw or len(raw) > 200 or "\\" in raw:
+        die(f"invalid relative path {raw!r}")
+    if raw.startswith("/") or raw.endswith("/") or any(ord(c) < 0x20 or ord(c) == 0x7f for c in raw):
+        die(f"invalid relative path {raw!r}")
+    parts = raw.split("/")
+    if len(parts) > 5:
+        die(f"file path too deep: {raw!r}")
+    for part in parts:
+        if not part or part in (".", "..") or part.startswith(".") or not PART_RE.fullmatch(part):
+            die(f"invalid path segment in {raw!r}")
+    return "/".join(parts)
+
+
+def is_safe_rel(rel: str) -> bool:
+    if not rel or len(rel) > 200 or "\\" in rel or rel.startswith("/") or rel.endswith("/"):
+        return False
+    parts = rel.split("/")
+    if len(parts) > 5:
+        return False
+    return all(p and p not in (".", "..") and not p.startswith(".") and PART_RE.fullmatch(p) for p in parts)
+
+
+def read_regular_text(path: str, max_bytes: int = MAX_FILE_BYTES) -> str:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError(f"cannot open {os.path.basename(path)}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{os.path.basename(path)} is not a regular file")
+        if st.st_size > max_bytes:
+            raise ValueError(f"{os.path.basename(path)} exceeds {max_bytes} bytes")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(max_bytes + 1)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+    if len(raw) > max_bytes:
+        raise ValueError(f"{os.path.basename(path)} exceeds {max_bytes} bytes")
+    return raw.decode("utf-8", errors="replace")
+
+
+def set_frontmatter_name(text: str, name: str) -> str:
+    trailing_nl = text.endswith("\n")
+    lines = text.splitlines()
+    end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), -1) if lines and lines[0].strip() == "---" else -1
+    if end < 0:
+        return text
+    pat = re.compile(r"^name\s*:", re.I)
+    replaced = False
+    kept: list[str] = []
+    for i, line in enumerate(lines):
+        if 0 < i < end and pat.match(line):
+            if not replaced:
+                kept.append(f"name: {name}")
+                replaced = True
+            continue
+        kept.append(line)
+    if not replaced:
+        kept.insert(1, f"name: {name}")
+    return "\n".join(kept) + ("\n" if trailing_nl else "")
+
+
+def set_auto_invoke(text: str, enabled: bool) -> str:
+    trailing_nl = text.endswith("\n")
+    lines = text.splitlines()
+    end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), -1) if lines and lines[0].strip() == "---" else -1
+    if end < 0:
+        if enabled:
+            return text
+        return "---\ndisable-model-invocation: true\n---\n" + text
+    pat = re.compile(r"^disable-model-invocation\s*:", re.I)
+    kept: list[str] = []
+    for i, line in enumerate(lines):
+        if 0 < i < end and pat.match(line):
+            continue
+        if not enabled and i == end:
+            kept.append("disable-model-invocation: true")
+        kept.append(line)
+    return "\n".join(kept) + ("\n" if trailing_nl else "")
+
+
+def parse_frontmatter(text: str) -> tuple[str, bool]:
+    if not text.startswith("---\n") and not text.startswith("---\r\n"):
+        return "", True
+    lines = text.splitlines()
+    end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+    if end is None:
+        return "", True
+    desc, auto_invoke, idx = "", True, 1
+    while idx < end:
+        m = re.match(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$", lines[idx])
+        if not m:
+            idx += 1
+            continue
+        key, val = m.group(1).strip().lower(), m.group(2).strip()
+        if key == "disable-model-invocation":
+            clean = re.sub(r"\s+#.*$", "", val).strip().strip("\"'").lower()
+            if clean in ("true", "yes", "1"):
+                auto_invoke = False
+            elif clean in ("false", "no", "0"):
+                auto_invoke = True
+            idx += 1
+            continue
+        if key == "description":
+            if val in (">", ">-", "|", "|-"):
+                parts = []
+                idx += 1
+                while idx < end and (lines[idx].startswith(" ") or lines[idx].startswith("\t") or lines[idx].strip() == ""):
+                    if lines[idx].strip():
+                        parts.append(lines[idx].strip())
+                    idx += 1
+                desc = " ".join(parts)
+                continue
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                if val[0] == '"':
+                    try:
+                        val = json.loads(val)
+                    except Exception:
+                        val = val[1:-1]
+                else:
+                    val = val[1:-1].replace("''", "'")
+            desc = val
+        idx += 1
+    return desc[:400], auto_invoke
+
+
+def inspect_skill(name: str, include_content: bool = False, strict: bool = False) -> dict | None:
+    sdir = os.path.join(skills_dir, name)
+    try:
+        st = os.lstat(sdir)
+        mst = os.lstat(os.path.join(sdir, "SKILL.md"))
+    except OSError:
+        return None
+    if not stat.S_ISDIR(st.st_mode) or not stat.S_ISREG(mst.st_mode):
+        return None
+    try:
+        content = read_regular_text(os.path.join(sdir, "SKILL.md"))
+    except ValueError as exc:
+        if strict:
+            die(str(exc), 3)
+        sys.stderr.write(f"devbox-workspace: skipping invalid skill '{name}': {exc}\n")
+        return None
+    desc, auto_invoke = parse_frontmatter(content)
+    extra_files, file_count, total_bytes, max_mtime = [], 0, 0, mst.st_mtime
+    for cur_root, dirs, files in os.walk(sdir, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not os.path.islink(os.path.join(cur_root, d)))
+        for fn in sorted(files):
+            if fn.startswith("."):
+                continue
+            fp = os.path.join(cur_root, fn)
+            try:
+                fst = os.lstat(fp)
+            except OSError:
+                continue
+            if not stat.S_ISREG(fst.st_mode):
+                continue
+            rel = os.path.relpath(fp, sdir).replace(os.sep, "/")
+            file_count += 1
+            total_bytes += fst.st_size
+            if fst.st_mtime > max_mtime:
+                max_mtime = fst.st_mtime
+            if rel != "SKILL.md":
+                extra_files.append(rel)
+    updated_at = datetime.datetime.fromtimestamp(max_mtime, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    out = {
+        "name": name,
+        "description": desc,
+        "autoInvoke": auto_invoke,
+        "fileCount": file_count,
+        "totalBytes": total_bytes,
+        "updatedAt": updated_at,
+    }
+    if include_content:
+        out["content"] = content
+        out["extraFiles"] = extra_files
+    return out
+
+
+def list_skill_names() -> list[str]:
+    try:
+        entries = sorted(os.listdir(skills_dir))
+    except OSError:
+        return []
+    out = []
+    for entry in entries:
+        if not NAME_RE.fullmatch(entry):
+            continue
+        p = os.path.join(skills_dir, entry)
+        try:
+            st = os.lstat(p)
+            mst = os.lstat(os.path.join(p, "SKILL.md"))
+        except OSError:
+            continue
+        if stat.S_ISDIR(st.st_mode) and stat.S_ISREG(mst.st_mode):
+            out.append(entry)
+    return out
+
+
+def validate_files_dict(raw_files) -> dict[str, bytes]:
+    if not isinstance(raw_files, dict) or not raw_files:
+        die("'files' must be a non-empty object of relative path -> text")
+    if len(raw_files) > MAX_FILES:
+        die(f"skill exceeds maximum of {MAX_FILES} files")
+    files_map: dict[str, bytes] = {}
+    total_size = 0
+    for k, v in raw_files.items():
+        rel = validate_rel_path(k)
+        if not isinstance(v, str):
+            die(f"file '{rel}' content must be a string")
+        b = v.encode("utf-8")
+        if len(b) > MAX_FILE_BYTES:
+            die(f"file '{rel}' exceeds {MAX_FILE_BYTES} bytes")
+        total_size += len(b)
+        if total_size > MAX_SKILL_BYTES:
+            die(f"skill exceeds total size limit of {MAX_SKILL_BYTES} bytes")
+        files_map[rel] = b
+    if "SKILL.md" not in files_map or not files_map["SKILL.md"].strip():
+        die("skill must include a non-empty SKILL.md")
+    for rel in files_map:
+        parts = rel.split("/")
+        for depth in range(1, len(parts)):
+            if "/".join(parts[:depth]) in files_map:
+                die(f"conflicting file/directory path '{rel}'", 2)
+    return files_map
+
+
+def commit_batch(staged: list[tuple[str, dict[str, bytes]]], create_only: bool = False) -> list[dict]:
+    existing_names = set(list_skill_names())
+    target_exists: dict[str, bool] = {}
+    seen: set[str] = set()
+    for name, _ in staged:
+        if name in seen:
+            die(f"duplicate skill name '{name}' in batch", 2)
+        seen.add(name)
+        target = os.path.join(skills_dir, name)
+        try:
+            st = os.lstat(target)
+            if not stat.S_ISDIR(st.st_mode):
+                die(f"target '{name}' is not a directory", 2)
+            if create_only:
+                die(f"skill '{name}' already exists", 2)
+            target_exists[name] = True
+        except FileNotFoundError:
+            target_exists[name] = False
+
+    new_count = sum(1 for n, _ in staged if n not in existing_names)
+    if len(existing_names) + new_count > MAX_SKILLS:
+        die(f"would exceed maximum of {MAX_SKILLS} skills", 2)
+
+    summaries = []
+    for name, files_map in staged:
+        target = os.path.join(skills_dir, name)
+        stage = tempfile.mkdtemp(prefix=f".skill-stage-{name}-", dir=skills_dir)
+        backup = None
+        try:
+            for rel, raw_bytes in files_map.items():
+                dst = os.path.join(stage, rel)
+                parent = os.path.dirname(dst)
+                try:
+                    if parent and parent != stage:
+                        os.makedirs(parent, mode=0o755, exist_ok=True)
+                        cur_p = parent
+                        while cur_p != stage:
+                            os.chmod(cur_p, 0o755)
+                            cur_p = os.path.dirname(cur_p)
+                    fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+                except (FileExistsError, IsADirectoryError, NotADirectoryError) as exc:
+                    die(f"conflicting file/directory path '{rel}': {exc}", 2)
+                try:
+                    os.fchmod(fd, 0o644)
+                    with os.fdopen(fd, "wb") as fh:
+                        fd = -1
+                        fh.write(raw_bytes)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                except BaseException:
+                    if fd >= 0:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    raise
+            os.chmod(stage, 0o755)
+            if target_exists[name]:
+                backup = tempfile.mkdtemp(prefix=f".skill-bak-{name}-", dir=skills_dir)
+                os.rmdir(backup)
+                os.rename(target, backup)
+            try:
+                os.rename(stage, target)
+            except BaseException:
+                if backup and os.path.isdir(backup) and not os.path.exists(target):
+                    os.rename(backup, target)
+                raise
+            if backup:
+                shutil.rmtree(backup, ignore_errors=True)
+        except BaseException:
+            shutil.rmtree(stage, ignore_errors=True)
+            raise
+        info = inspect_skill(name, include_content=False, strict=True)
+        if info:
+            summaries.append(info)
+    return summaries
+
+
+if action == "list":
+    skills = [info for n in list_skill_names() if (info := inspect_skill(n, include_content=False, strict=False))]
+    print(json.dumps({"skills": skills}))
+    sys.exit(0)
+
+if action == "get":
+    payload = read_stdin_json(4096)
+    unknown = set(payload) - {"name"}
+    if unknown:
+        die(f"unknown field(s): {', '.join(sorted(unknown))}")
+    name = validate_name(payload.get("name"))
+    info = inspect_skill(name, include_content=True, strict=True)
+    if not info:
+        die(f"skill '{name}' not found", 2)
+    print(json.dumps(info))
+    sys.exit(0)
+
+if action == "rm":
+    payload = read_stdin_json(4096)
+    unknown = set(payload) - {"name"}
+    if unknown:
+        die(f"unknown field(s): {', '.join(sorted(unknown))}")
+    name = validate_name(payload.get("name"))
+    target = os.path.join(skills_dir, name)
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        die(f"skill '{name}' not found", 2)
+    if not stat.S_ISDIR(st.st_mode):
+        die(f"refusing to remove non-directory '{name}'", 2)
+    trash = tempfile.mkdtemp(prefix=f".skill-rm-{name}-", dir=skills_dir)
+    os.rmdir(trash)
+    os.rename(target, trash)
+    shutil.rmtree(trash, ignore_errors=True)
+    print(json.dumps({"deleted": name}))
+    sys.exit(0)
+
+if action == "import-clone":
+    clone_dir, repo, subpath, custom_name, allow_auto_s, exact_only_s = extra_args[:6]
+    allow_auto = allow_auto_s == "1"
+    exact_only = exact_only_s == "1"
+    git_base = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.sshCommand=/bin/false", "-C", clone_dir]
+    res = subprocess.run([*git_base, "ls-tree", "-r", "-l", "-z", "HEAD"], capture_output=True, check=False)
+    if res.returncode != 0:
+        die("repository has no readable HEAD tree", 3)
+    blobs: list[tuple[str, str, int]] = []
+    for entry in res.stdout.split(b"\x00"):
+        if not entry:
+            continue
+        try:
+            hdr, raw_path = entry.split(b"\t", 1)
+            mode, obj_type, oid, size_s = hdr.decode("ascii").split()
+            if obj_type != "blob" or mode not in ("100644", "100755"):
+                continue
+            blobs.append((raw_path.decode("utf-8", errors="strict"), oid, int(size_s)))
+        except Exception:
+            continue
+    all_skill_dirs = sorted({
+        (p.rsplit("/", 1)[0] if "/" in p else "")
+        for p, _, _ in blobs
+        if p.rsplit("/", 1)[-1] == "SKILL.md"
+    })
+    prefix = f"{subpath}/" if subpath else ""
+    skill_dirs = [
+        d for d in all_skill_dirs
+        if (d == subpath if exact_only else (d == subpath or d.startswith(prefix)))
+    ]
+    if not skill_dirs:
+        die(f"no SKILL.md found in {repo}{('/' + subpath) if subpath else ''}", 2)
+    if len(skill_dirs) > MAX_IMPORT_SKILLS:
+        die(f"found {len(skill_dirs)} skills (max {MAX_IMPORT_SKILLS} per import); specify a narrower subpath", 2)
+    if custom_name and len(skill_dirs) > 1:
+        die("custom name can only be used when importing a single skill", 2)
+
+    repo_leaf = repo.split("/", 1)[1]
+    staged: list[tuple[str, dict[str, bytes]]] = []
+    seen_names: set[str] = set()
+    for sdir in skill_dirs:
+        dprefix = f"{sdir}/" if sdir else ""
+        nested = [f"{other}/" for other in all_skill_dirs if other != sdir and other.startswith(dprefix)]
+        name = custom_name or slugify(sdir.rsplit("/", 1)[-1] if sdir else repo_leaf)
+        if name in seen_names:
+            die(f"duplicate skill name '{name}' in imported folder; import subfolders separately", 2)
+        seen_names.add(name)
+        cands = sorted(
+            (path[len(dprefix):], oid, size)
+            for path, oid, size in blobs
+            if path.startswith(dprefix)
+            and not any(path.startswith(np) for np in nested)
+            and path[len(dprefix):] != "agents/openai.yaml"
+            and is_safe_rel(path[len(dprefix):])
+        )
+        if len(cands) > MAX_FILES:
+            die(f"skill '{name}' has {len(cands)} files (max {MAX_FILES})", 2)
+        files_map: dict[str, bytes] = {}
+        total_size = 0
+        for rel, oid, size in cands:
+            if size > MAX_FILE_BYTES:
+                if rel == "SKILL.md":
+                    die(f"skill '{name}' SKILL.md exceeds {MAX_FILE_BYTES} bytes", 2)
+                continue
+            blob_res = subprocess.run([*git_base, "cat-file", "blob", oid], capture_output=True, check=False)
+            if blob_res.returncode != 0:
+                die(f"failed to read git blob for '{rel}'", 3)
+            raw_bytes = blob_res.stdout
+            if len(raw_bytes) > MAX_FILE_BYTES or b"\x00" in raw_bytes:
+                if rel == "SKILL.md":
+                    die(f"skill '{name}' SKILL.md is invalid or too large", 2)
+                continue
+            try:
+                text = raw_bytes.decode("utf-8", errors="strict")
+            except UnicodeDecodeError:
+                if rel == "SKILL.md":
+                    die(f"skill '{name}' SKILL.md is not valid UTF-8 text", 2)
+                continue
+            if rel == "SKILL.md":
+                text = set_auto_invoke(text, allow_auto)
+                if custom_name:
+                    text = set_frontmatter_name(text, custom_name)
+                raw_bytes = text.encode("utf-8")
+                if len(raw_bytes) > MAX_FILE_BYTES:
+                    die(f"skill '{name}' SKILL.md exceeds {MAX_FILE_BYTES} bytes", 2)
+            total_size += len(raw_bytes)
+            if total_size > MAX_SKILL_BYTES:
+                die(f"skill '{name}' exceeds total size limit ({MAX_SKILL_BYTES} bytes)", 2)
+            files_map[rel] = raw_bytes
+        if "SKILL.md" not in files_map or not files_map["SKILL.md"].strip():
+            die(f"skill '{name}' is missing a valid SKILL.md", 2)
+        staged.append((name, files_map))
+    print(json.dumps({"skills": commit_batch(staged)}))
+    sys.exit(0)
+
+if action != "set":
+    die(f"unknown skill subcommand '{action}'")
+
+payload = read_stdin_json()
+if "skills" in payload:
+    unknown = set(payload) - {"skills"}
+    if unknown:
+        die(f"unknown field(s): {', '.join(sorted(unknown))}")
+    items = payload["skills"]
+    if not isinstance(items, list) or not items or len(items) > MAX_IMPORT_SKILLS:
+        die(f"'skills' must be a list of 1..{MAX_IMPORT_SKILLS} entries")
+    staged = []
+    for entry in items:
+        if not isinstance(entry, dict) or set(entry) - {"name", "files"}:
+            die("each batch skill entry must have only 'name' and 'files'")
+        staged.append((validate_name(entry.get("name")), validate_files_dict(entry.get("files"))))
+    print(json.dumps({"skills": commit_batch(staged)}))
+    sys.exit(0)
+
+unknown = set(payload) - {"name", "content", "files", "preserveExtraFiles", "createOnly"}
+if unknown:
+    die(f"unknown field(s): {', '.join(sorted(unknown))}")
+name = validate_name(payload.get("name"))
+preserve = payload.get("preserveExtraFiles", False)
+create_only = payload.get("createOnly", False)
+if not isinstance(preserve, bool):
+    die("'preserveExtraFiles' must be a boolean")
+if not isinstance(create_only, bool):
+    die("'createOnly' must be a boolean")
+if preserve and create_only:
+    die("cannot pass both 'preserveExtraFiles' and 'createOnly'")
+
+if preserve:
+    if "files" in payload:
+        die("cannot pass both 'files' and 'preserveExtraFiles'")
+    content = payload.get("content")
+    if not isinstance(content, str) or not content.strip():
+        die("SKILL.md content must be a non-empty string")
+    raw_bytes = content.encode("utf-8")
+    if len(raw_bytes) > MAX_FILE_BYTES:
+        die(f"SKILL.md exceeds {MAX_FILE_BYTES} bytes")
+    target = os.path.join(skills_dir, name)
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        die(f"skill '{name}' not found", 2)
+    if not stat.S_ISDIR(st.st_mode):
+        die(f"skill '{name}' is not a directory", 2)
+    fd, tmp = tempfile.mkstemp(prefix=f".skill-md-{name}-", dir=skills_dir)
+    try:
+        os.fchmod(fd, 0o644)
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(raw_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, os.path.join(target, "SKILL.md"))
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    print(json.dumps({"skill": inspect_skill(name, include_content=False, strict=True)}))
+    sys.exit(0)
+
+if "files" in payload:
+    files_map = validate_files_dict(payload["files"])
+elif "content" in payload:
+    content = payload["content"]
+    if not isinstance(content, str) or not content.strip():
+        die("SKILL.md content must be a non-empty string")
+    raw_bytes = content.encode("utf-8")
+    if len(raw_bytes) > MAX_FILE_BYTES:
+        die(f"SKILL.md exceeds {MAX_FILE_BYTES} bytes")
+    files_map = {"SKILL.md": raw_bytes}
+else:
+    die("provide 'content' or 'files'")
+
+summaries = commit_batch([(name, files_map)], create_only=create_only)
+print(json.dumps({"skill": summaries[0]}))
+PY
+  python3 -c "$py_script" "$action" "$SKILLS_DIR" "$@" 8>&-
+}
+
+cmd_skill_import() {
+  [ "$GIT_BROKER_ENABLED" = "1" ] || die "git-broker is disabled on this host" 2
+  mkdir -p "$ROOT" "$IMPORTS_DIR" "$SKILLS_DIR"
+  chmod 700 "$SKILLS_DIR" 2>/dev/null || true
+
+  local meta_py parsed_meta
+  read -r -d '' meta_py <<'PY' || true
+import json, re, sys
+
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+FORGE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
+PART_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def die(msg: str) -> None:
+    sys.stderr.write(f"devbox-workspace: {msg}\n")
+    sys.exit(2)
+
+
+raw = sys.stdin.buffer.read(4097)
+if len(raw) > 4096:
+    die("skill import payload exceeds 4 KiB")
+try:
+    data = json.loads(raw.decode("utf-8", errors="strict"))
+except Exception as exc:
+    die(f"invalid JSON payload: {exc}")
+if not isinstance(data, dict):
+    die("skill import payload must be a JSON object")
+unknown = set(data) - {"forge", "repo", "path", "ref", "name", "allowAutoInvoke"}
+if unknown:
+    die(f"unknown field(s): {', '.join(sorted(unknown))}")
+
+forge = data.get("forge")
+if not isinstance(forge, str) or not FORGE_RE.fullmatch(forge):
+    die("forge must match [a-z0-9][a-z0-9-]{0,31}")
+repo = data.get("repo")
+if not isinstance(repo, str):
+    die("repo must be owner/name")
+repo = repo.strip()
+if repo.endswith(".git"):
+    repo = repo[:-4]
+if not REPO_RE.fullmatch(repo) or any(p in (".", "..") for p in repo.split("/")):
+    die("repo must be owner/name")
+
+subpath = data.get("path", "")
+if subpath is None:
+    subpath = ""
+if not isinstance(subpath, str) or len(subpath) > 200 or "\\" in subpath:
+    die("invalid subpath")
+parts = [p for p in subpath.strip().strip("/").split("/") if p]
+exact_only = bool(parts and parts[-1] == "SKILL.md")
+if exact_only:
+    parts.pop()
+for p in parts:
+    if p in (".", "..") or p.startswith(".") or not PART_RE.fullmatch(p):
+        die(f"invalid subpath segment '{p}'")
+clean_path = "/".join(parts)
+
+ref = data.get("ref", "")
+if ref is None:
+    ref = ""
+if not isinstance(ref, str):
+    die("ref must be a string")
+ref = ref.strip()
+if ref:
+    ref_parts = ref.split("/")
+    if len(ref) > 200 or ref.startswith("-") or any(not p or p in (".", "..") or not PART_RE.fullmatch(p) for p in ref_parts):
+        die(f"invalid git ref '{ref}'")
+
+custom_name = data.get("name", "")
+if custom_name is None:
+    custom_name = ""
+if not isinstance(custom_name, str):
+    die("name must be a string")
+custom_name = custom_name.strip()
+if custom_name and not NAME_RE.fullmatch(custom_name):
+    die("skill name must match [a-z0-9][a-z0-9-]{0,63}")
+
+allow_auto = data.get("allowAutoInvoke", True)
+if not isinstance(allow_auto, bool):
+    die("'allowAutoInvoke' must be a boolean")
+
+print(json.dumps({
+    "forge": forge,
+    "repo": repo,
+    "path": clean_path,
+    "exactOnly": exact_only,
+    "ref": ref,
+    "name": custom_name,
+    "allowAutoInvoke": allow_auto,
+}))
+PY
+  parsed_meta="$(python3 -c "$meta_py")" || exit $?
+
+  local forge repo subpath ref custom_name allow_auto exact_only
+  forge="$(printf '%s' "$parsed_meta" | jq -r '.forge')"
+  repo="$(printf '%s' "$parsed_meta" | jq -r '.repo')"
+  subpath="$(printf '%s' "$parsed_meta" | jq -r '.path')"
+  ref="$(printf '%s' "$parsed_meta" | jq -r '.ref')"
+  custom_name="$(printf '%s' "$parsed_meta" | jq -r '.name')"
+  allow_auto="$(printf '%s' "$parsed_meta" | jq -r 'if .allowAutoInvoke then "1" else "0" end')"
+  exact_only="$(printf '%s' "$parsed_meta" | jq -r 'if .exactOnly then "1" else "0" end')"
+
+  forge_name_ok "$forge" || die "invalid forge name '$forge'" 2
+  forge_exists "$forge" || die "forge '$forge' is not declared" 2
+
+  local slug="sk$(date +%s)$$"; slug="${slug:0:28}"
+  local staging="$IMPORTS_DIR/$slug" key="$IMPORTS_DIR/$slug/id_ecdsa" clone="$IMPORTS_DIR/$slug/repo"
+  mkdir -p "$staging"
+  chmod 0700 "$staging"
+  ROLLBACK=1; MADE_DIR="$staging"
+
+  ssh-keygen -q -t ecdsa -b 384 -N '' -C "devbox-skill-import:$slug" -f "$key"
+  sudo -n "$RELAY_KEY_HELPER" add --readonly "$slug" "$forge" "$repo.git" < "$key.pub" >&2 || die "could not register import key" 3
+  MADE_SESSION="$slug"
+
+  local ssh_cmd="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RELAY_KNOWN_HOSTS -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 -p $RELAY_PORT"
+  local -a clone_args=(clone --quiet --depth 1 --no-checkout)
+  [ -n "$ref" ] && clone_args+=(--branch "$ref")
+  local clone_rc=0
+  GIT_LFS_SKIP_SMUDGE=1 GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$ssh_cmd" \
+    timeout --kill-after=3 18 git "${SAFE_GIT_ARGS[@]}" "${clone_args[@]}" -- "ssh://git-broker@$RELAY_HOST:$RELAY_PORT/$repo.git" "$clone" >&2 || clone_rc=$?
+
+  sudo -n "$RELAY_KEY_HELPER" rm "$slug" >/dev/null 2>&1 || true
+  MADE_SESSION=""
+  rm -f "$key" "$key.pub"
+  if [ "$clone_rc" -eq 124 ] || [ "$clone_rc" -eq 137 ]; then
+    die "clone timed out for $forge:$repo" 3
+  fi
+  [ "$clone_rc" -eq 0 ] || die "clone failed for $forge:$repo${ref:+ (ref '$ref')}" 3
+
+  # Read blobs directly from Git's object DB (--no-checkout) so symlinks/filters never touch disk.
+  exec 8>"$SKILLS_LOCK"; flock 8
+  local py_rc=0
+  run_skill_py import-clone "$clone" "$repo" "$subpath" "$custom_name" "$allow_auto" "$exact_only" || py_rc=$?
+  exec 8>&-
+  rm -rf "$staging"
+  MADE_DIR=""
+  ROLLBACK=0
+  [ "$py_rc" -eq 0 ] || exit "$py_rc"
+}
+
+cmd_skill() {
+  local sub="${1:-}"; [ -n "$sub" ] || usage; shift
+  [ "$#" -eq 0 ] || usage
+  if [ "$sub" = "import" ]; then
+    cmd_skill_import
+    return $?
+  fi
+  mkdir -p "$ROOT" "$SKILLS_DIR"
+  chmod 700 "$SKILLS_DIR" 2>/dev/null || true
+  exec 8>"$SKILLS_LOCK"; flock 8
+  local rc=0
+  run_skill_py "$sub" || rc=$?
+  exec 8>&-
+  [ "$rc" -eq 0 ] || exit "$rc"
+}
+
 cmd_exec() {
   local instance="${1:-}"; shift || usage
   instance_ok "$instance" || die "instance must match [a-z0-9][a-z0-9-]*" 2
@@ -3332,6 +4083,7 @@ case "${1:-}" in
   doctor)         cmd_doctor ;;
   diag)           shift; cmd_diag "$@" ;;
   settings)       shift; cmd_settings "$@" ;;
+  skill)          shift; cmd_skill "$@" ;;
   exec)           shift; cmd_exec "$@" ;;
   serve)
     instance="${2:-}"; [ -n "$instance" ] || usage

@@ -59,7 +59,7 @@ ansible-playbook -i inventory/inventory.yml playbook.yml --tags image -e workspa
 ## Day-1 (Ansible) vs Day-2 (Paseo UI)
 
 - **Ansible (re-run to change):** `nftables` & direct access CIDRs (`paseo_server_direct_cidrs`, `devbox_workspace_forward_direct_cidrs`, `inference_gateway_allowed_lan_bases`, `devbox_workspace_lan_enabled`), custom root CAs (`system_ca_certs`), admin SSH keys (`dev_ssh_keys`), pinned runtime versions (`msb`, `LiteLLM`, `Node`), disk/capacity limits, and `image/workspace/Dockerfile`. All 3 agents (`pi`, `antigravity`, `mistral-vibe`) are installed by default.
-- **Optional upsert kickstart:** declaring `git_broker_forges`, `inference_gateway_models`, `devbox_workspace_secrets`, or Day-2 defaults (`devbox_git_user_*`, `devbox_workspace_idle_stop_minutes`, `devbox_workspace_memory_mb`, `pi_default_thinking_level`) in `all.yml` inserts/updates declared entries **without deleting items created in Paseo**. Leave them empty/commented in `all.yml` to manage everything from the UI.
+- **Optional upsert kickstart:** declaring `git_broker_forges`, `inference_gateway_models`, `devbox_workspace_secrets`, `ansible/files/skills/<name>/`, or Day-2 defaults (`devbox_git_user_*`, `devbox_workspace_idle_stop_minutes`, `devbox_workspace_memory_mb`, `pi_default_thinking_level`) in `all.yml` inserts/updates declared entries **without deleting items created in Paseo**. Leave them empty/commented in `all.yml` to manage everything from the UI.
 
 ### Devbox Screen in Paseo
 
@@ -69,6 +69,7 @@ ansible-playbook -i inventory/inventory.yml playbook.yml --tags image -e workspa
 | **Forges** | Add Git forges (live SSH host-key scan + ECDSA P-384 keygen in `git-broker`), rotate SSH keys / `$FORGE_TOKEN`, delete unused forges. |
 | **Secrets** | Add, rotate, or delete write-only host-proxied API secrets (`msb --secret`, substituted outside KVM; opt-in per workspace). |
 | **Agents** | Sign in/out of Antigravity, Mistral Vibe (auto-refreshed every 5 min), and Ollama Cloud; add/edit/delete LiteLLM Gateway / Pi models (`ollama.com` catalog or external endpoints). Enable/disable providers in Paseo **Settings → Providers**. |
+| **Skills** | Add, edit, import (public GitHub or configured SSH forges), or delete global Worker skills mounted read-only at `/root/.agents/skills` (Pi, Antigravity, Mistral Vibe). |
 | **Health** | Host RAM/CPU/disks, pending kernel reboot notice, systemd services & brokers, 24h secret-violation count, Top 3 RAM (with **Sleep**) & Disk, **Update / Rebuild** (bots or all workspaces), **Purge archives**, **Refresh image**, and **Reboot**. |
 | **Settings** | Default Git author, Worker idle auto-sleep timeout (`0` = off), default Worker RAM preset, and Pi default thinking level. |
 

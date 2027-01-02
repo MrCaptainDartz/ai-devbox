@@ -12,6 +12,7 @@ import { readLivePiModelAliases, registerAgentsAndGateway } from "./server/agent
 import { RUNTIME_CONFIG } from "./server/config";
 import { registerHealth } from "./server/health";
 import { registerSettings } from "./server/settings";
+import { registerSkills } from "./server/skills";
 import { registerOllamaUsageSource } from "./server/ollama-usage";
 import { WORKER_MEMORY_DEFAULT_GB, WORKER_MEMORY_PRESETS_GB } from "./shared/config";
 import { branchNameFromRef, sanitizeBranchName } from "./shared/git";
@@ -2198,6 +2199,10 @@ export default function contribute(server: PluginServerContext) {
       paseoUserHome: RUNTIME_CONFIG.paseoUserHome,
       gatewayEnabled: RUNTIME_CONFIG.gatewayEnabled,
       gatewayHelperBin: RUNTIME_CONFIG.gatewayHelperBin,
+      runHelper,
+      runHelperWithStdin,
+    }),
+    registerSkills(server, {
       runHelper,
       runHelperWithStdin,
     }),

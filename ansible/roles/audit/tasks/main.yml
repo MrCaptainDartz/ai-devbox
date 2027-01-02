@@ -822,6 +822,25 @@
       rc=0
       printf '{"idleStopMinutes":3}\n' | sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} settings set >/dev/null 2>&1 || rc=$?
       [ "$rc" -eq 2 ] || { echo "expected rc=2 for invalid idleStopMinutes, got $rc" >&2; exit 1; }
+      skills_out="$(sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} skill list)"
+      printf '%s\n' "$skills_out" | jq -e '.skills | type == "array"' >/dev/null
+      for bad_skill_sub in get rm; do
+        rc=0
+        printf '{"name":"../evil"}\n' | sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} skill "$bad_skill_sub" >/dev/null 2>&1 || rc=$?
+        [ "$rc" -eq 2 ] || { echo "expected rc=2 for skill $bad_skill_sub path traversal, got $rc" >&2; exit 1; }
+      done
+      rc=0
+      printf '{"name":"../evil","content":"x"}\n' | sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} skill set >/dev/null 2>&1 || rc=$?
+      [ "$rc" -eq 2 ] || { echo "expected rc=2 for skill set path traversal, got $rc" >&2; exit 1; }
+      rc=0
+      imp_err="$(printf '{"forge":"nonexistent-forge-1","repo":"owner/repo"}\n' | sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} skill import 2>&1 >/dev/null)" || rc=$?
+      {% if git_broker_enabled | default(false) %}
+      [ "$rc" -eq 2 ] && printf '%s\n' "$imp_err" | grep -q "is not declared" \
+        || { echo "expected rc=2 + undeclared forge error for skill import, got rc=$rc err=$imp_err" >&2; exit 1; }
+      {% else %}
+      [ "$rc" -eq 2 ] && printf '%s\n' "$imp_err" | grep -q "git-broker is disabled" \
+        || { echo "expected rc=2 + git-broker disabled error for skill import, got rc=$rc err=$imp_err" >&2; exit 1; }
+      {% endif %}
       for bad_env in FORGE_TOKEN LD_PRELOAD PATH MSB_HOME; do
         rc=0
         printf 'x' | sudo -n -u {{ audit_sandbox_user | quote }} {{ audit_workspace_helper | quote }} \

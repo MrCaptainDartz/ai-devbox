@@ -17,6 +17,9 @@ devbox_msb_disk_label: devbox-msb
 devbox_workspace_root: "/home/{{ devbox_msb_dev_name }}/work"
 devbox_workspace_trees_root: "/home/{{ devbox_msb_dev_name }}/work_trees"
 devbox_workspace_sessions_root: "/home/{{ devbox_msb_dev_name }}/pi_sessions"
+devbox_skills_dir: "/home/{{ devbox_msb_dev_name }}/skills"
+# Optional local kickstart skills directory (ansible/files/skills/<name>/SKILL.md); upsert-only.
+devbox_skills_kickstart_dir: "{{ playbook_dir }}/files/skills"
 paseo_workspace_mount_dir: "{{ paseo_server_user_home | default('/home/' ~ dev_name) }}/work"
 paseo_pi_sessions_mount_dir: "{{ paseo_server_user_home | default('/home/' ~ dev_name) }}/pi_sessions"
 devbox_workspace_helper: /usr/local/bin/devbox-workspace

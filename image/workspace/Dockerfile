@@ -144,6 +144,8 @@ RUN set -eu; \
 COPY devbox-warmup.sh /usr/local/bin/devbox-warmup
 COPY verify-tools.sh /usr/local/bin/verify-tools
 RUN chmod 0755 /usr/local/bin/devbox-warmup /usr/local/bin/verify-tools \
+ && mkdir -p /root/.agents/skills /root/.gemini/config \
+ && ln -sfn /root/.agents/skills /root/.gemini/config/skills \
  && git config --system init.defaultBranch main \
  && git config --system pull.rebase false \
  && git config --system core.editor nano \

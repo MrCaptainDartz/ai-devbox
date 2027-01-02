@@ -348,6 +348,7 @@
   loop:
     - { path: "{{ devbox_workspace_trees_root }}", mode: '0700' }
     - { path: "{{ devbox_workspace_sessions_root }}", mode: '0700' }
+    - { path: "{{ devbox_skills_dir }}", mode: '0700' }
     - { path: "{{ devbox_workspace_trees_root }}/_scratch/ws", mode: '0700' }
     # 0500 blocks direct mkdir in ~/.paseo/workspaces/ while _scratch/ws stays 0700 for devbox-workspace.
     - { path: "{{ devbox_workspace_trees_root }}/_scratch", mode: '0500' }
@@ -452,6 +453,48 @@
   register: devbox_kickstart_settings
   changed_when: (devbox_kickstart_settings.stdout | default('{}') | from_json).changed | default(false)
   when: (_settings_patch | length) > 0
+
+- name: Check for local kickstart Worker skills directory on the control node
+  ansible.builtin.stat:
+    path: "{{ devbox_skills_kickstart_dir }}"
+  register: devbox_kickstart_skills_root
+  delegate_to: localhost
+  become: false
+
+- name: Discover local kickstart Worker skill directories
+  ansible.builtin.find:
+    paths: "{{ devbox_skills_kickstart_dir }}"
+    file_type: directory
+    depth: 1
+  register: devbox_kickstart_skills_found
+  delegate_to: localhost
+  become: false
+  when: (devbox_kickstart_skills_root.stat.exists | default(false)) and (devbox_kickstart_skills_root.stat.isdir | default(false))
+
+- name: Validate local kickstart Worker skill folder names and SKILL.md presence
+  ansible.builtin.assert:
+    that:
+      - (item.path | basename) is match('^[a-z0-9][a-z0-9-]{0,63}$')
+      - (item.path ~ '/SKILL.md') is file
+    fail_msg: "Invalid kickstart skill directory '{{ item.path }}' (name must match [a-z0-9][a-z0-9-]{0,63} and contain SKILL.md)."
+  loop: "{{ devbox_kickstart_skills_found.files | default([]) }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
+  delegate_to: localhost
+  become: false
+
+- name: Seed or update kickstart Worker skills (upsert-only; UI-added skills preserved)
+  ansible.builtin.copy:
+    src: "{{ item.path }}/"
+    dest: "{{ devbox_skills_dir }}/{{ item.path | basename }}/"
+    owner: "{{ devbox_msb_dev_name }}"
+    group: "{{ devbox_msb_dev_name }}"
+    directory_mode: '0755'
+    mode: '0644'
+    local_follow: false
+  loop: "{{ devbox_kickstart_skills_found.files | default([]) }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
 
 - name: Deploy the narrow host control helper (refresh-image and reboot only)
   ansible.builtin.template:

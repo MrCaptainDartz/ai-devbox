@@ -682,6 +682,7 @@
     - client/devbox-forges.tsx
     - client/devbox-secrets.tsx
     - client/devbox-agents.tsx
+    - client/devbox-skills.tsx
     - client/devbox-health.tsx
     - client/devbox-settings.tsx
     - client/devbox-screen.tsx
@@ -689,6 +690,7 @@
     - server/agents.ts
     - server/health.ts
     - server/settings.ts
+    - server/skills.ts
     - shared/projects.ts
     - shared/git.ts
     - shared/lan.ts
@@ -698,6 +700,7 @@
     - shared/agents.ts
     - shared/health.ts
     - shared/settings.ts
+    - shared/skills.ts
     - index.client.tsx
     - index.server.ts
   notify: Reload paseo-msb plugin
